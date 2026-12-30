@@ -153,7 +153,7 @@ final class WorkoutController: NSObject {
             Task { [weak self] in await self?.runFinish(generation: gen, at: date) }
 
         case .startRouteIfGPS:
-            if activity?.usesGPS == true, routeBuilder == nil, let builder {
+            if activity != nil, routeBuilder == nil, let builder {
                 startRoute(builder)
             }
 

@@ -68,7 +68,7 @@ private let t0 = Date(timeIntervalSince1970: 1_763_726_400)
 }
 
 @Test func locationFillsCoordinatesAndAltitude() throws {
-    var builder = FrameBuilder(activity: "hiking")
+    var builder = FrameBuilder(activity: "running")
     builder.apply(.location(latitude: 39.9042, longitude: 116.4074, altitudeMeters: 845), at: t0)
     let first = builder.frame(state: .running, elapsed: 1, at: t0)
     let frame = try #require(first)

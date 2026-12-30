@@ -129,14 +129,14 @@ import Testing
     let oldDiscGen = sm.sessionGeneration
 
     // A brand-new workout (also with nil startDate) attaches before the old reattach timer fires.
-    let effects = sm.handle(.sessionAttached(activity: "walking", startedAt: nil, state: .running))
+    let effects = sm.handle(.sessionAttached(activity: "cycling", startedAt: nil, state: .running))
     #expect(effects.contains(.notifySessionEnded))
-    #expect(effects.contains(.notifySessionStarted(activity: "walking")))
-    #expect(sm.activeActivity == "walking")
+    #expect(effects.contains(.notifySessionStarted(activity: "cycling")))
+    #expect(sm.activeActivity == "cycling")
 
-    // The old reattach timer fires: must NOT close the new walking workout!
+    // The old reattach timer fires: must NOT close the new cycling workout!
     #expect(sm.handle(.reattachTimerFired(generation: oldDiscGen)).isEmpty)
-    #expect(sm.isActive && sm.activeActivity == "walking")
+    #expect(sm.isActive && sm.activeActivity == "cycling")
 }
 
 @Test func mirrorNeverStartsZombieWorkoutFromAlreadyEndedSession() {

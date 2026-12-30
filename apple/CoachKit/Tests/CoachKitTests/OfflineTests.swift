@@ -105,13 +105,13 @@ import Testing
 }
 
 @Test func offlineCoachWithoutSensorsSaysNothing() {
-    var w = SynthWorkout(activity: "other", config: .init(splitKm: nil))
+    var w = SynthWorkout(activity: "running", config: .init(splitKm: nil))
     w.run(1800, speed: nil, hr: nil)
     #expect(w.kinds.isEmpty)
 }
 
 @Test func offlineCoachMarksTimeForActivitiesWithoutDistance() {
-    var w = SynthWorkout(activity: "other", config: .init(splitKm: nil, timeMarkS: 600))
+    var w = SynthWorkout(activity: "running", config: .init(splitKm: nil, timeMarkS: 600))
     w.run(1250, speed: nil, hr: 120)
     #expect(w.kinds == ["time:1", "time:2"])
     #expect(w.cues[1].speech == "已经运动 20 分钟了，继续加油。")

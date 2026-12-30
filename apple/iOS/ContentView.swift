@@ -102,7 +102,7 @@ struct ContentView: View {
     private var liveBody: some View {
         if isWorkoutActive {
             WorkoutDashboardView(
-                activity: mirror.isActive ? mirror.activity ?? .other : mirror.awaitingActivity ?? .other,
+                activity: mirror.isActive ? mirror.activity ?? .running : mirror.awaitingActivity ?? .running,
                 frame: mirror.latest,
                 stats: mirror.stats,
                 isRunning: mirror.isRunning || !mirror.isActive,
@@ -295,21 +295,6 @@ private enum UIPreviewFixtures {
             kmSplitsS: [],
             lines: [
                 CoachLine(at: Date().addingTimeInterval(-88_200), text: "已骑行 15 公里，当前均速每小时 24.8 公里，前方路口注意控速。", source: .coach),
-            ]
-        ),
-        WorkoutRecord(
-            activity: "walking",
-            startedAt: Date().addingTimeInterval(-176_000),
-            endedAt: Date().addingTimeInterval(-173_900),
-            durationS: 2100,
-            distanceM: 3120,
-            energyKcal: 168,
-            avgHrBpm: 108,
-            maxHrBpm: 119,
-            avgSpeedMps: 1.49,
-            kmSplitsS: [680, 672, 665],
-            lines: [
-                CoachLine(at: Date().addingTimeInterval(-174_500), text: "已经走了 2 公里，顺口提醒一下记得补充几口水。", source: .local),
             ]
         ),
     ]

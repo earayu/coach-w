@@ -116,9 +116,9 @@ def test_inbox_routes_metrics():
     s = Session()
     inbox = AthleteInbox()
     inbox.attach(s.brain, "athlete")
-    frame = {"v": 1, "seq": 1, "ts": 1, "activity": "walking", "state": "running", "elapsed_s": 1}
+    frame = {"v": 1, "seq": 1, "ts": 1, "activity": "cycling", "state": "running", "elapsed_s": 1}
     inbox.on_data(packet(frame, METRICS_TOPIC))
-    assert s.brain.profile.name == "walking"
+    assert s.brain.profile.name == "cycling"
 
 
 def test_greeting_waits_for_resume_then_falls_back(monkeypatch):
