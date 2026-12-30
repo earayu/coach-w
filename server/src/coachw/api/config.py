@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 from coachw.api.invites import InviteBook
+from coachw.api.running_page import RunningPageSettings
 from coachw.providers import DEFAULT_PROVIDER, ProviderStatus, default_provider, provider_catalog
 from coachw.session import DEFAULT_WRITER_MODELS, writer_models
 
@@ -26,6 +27,7 @@ class ApiSettings:
     writer_models: tuple[str, ...] = DEFAULT_WRITER_MODELS
     default_provider: str = DEFAULT_PROVIDER
     providers: tuple[ProviderStatus, ...] = ()
+    running_page: RunningPageSettings = RunningPageSettings()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ApiSettings:
@@ -50,4 +52,5 @@ class ApiSettings:
             writer_models=writer_models(env),
             default_provider=default_provider(env),
             providers=provider_catalog(env),
+            running_page=RunningPageSettings.from_env(env),
         )

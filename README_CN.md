@@ -26,6 +26,7 @@ Qwen Realtime（DashScope）
 - **模型不猜数字。** 教练说出的每个数字都来自工具调用或注入的状态。
 - **代码决定什么时候说，模型决定怎么说。** 导演、事件引擎和提示队列（优先级、冷却、过期、不打断用户）挑选时机；实时模型把每条提示说成自然的话。
 - **一个内核，多个运动档案。** `profiles/` 之外不写运动类型分支。
+- **可选的 running_page 同步。** 主人可以把 Apple 健康里的每次跑步发布到 [running_page](https://github.com/yihong0618/running_page) 主页：每次跑完 HealthKit 在后台唤醒 App，原始路线只存在服务器上，主页去掉每条路线的起点和终点后再公开（spec 11.1、`deploy/README.md`）。
 
 ## 仓库结构
 

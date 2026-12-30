@@ -27,3 +27,6 @@ artifacts/
 
 # local tools (scripts/install-livekit.sh)
 .tools/
+
+# local running_page relay data (.env.example)
+.data/

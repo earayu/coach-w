@@ -16,7 +16,7 @@ settings:
     CURRENT_PROJECT_VERSION: "15"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     GENERATE_INFOPLIST_FILE: YES
-    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your live workout metrics so the coach can follow your training."
+    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your live workout metrics so the coach can follow your training. If you turn on running_page sync, it also reads your runs and routes to publish them to your running page."
     INFOPLIST_KEY_NSHealthUpdateUsageDescription: "coach-w saves workouts recorded on your Apple Watch to Health."
 
 packages:
@@ -55,6 +55,8 @@ targets:
       properties:
         com.apple.developer.healthkit: true
         com.apple.developer.healthkit.access: []
+        # HealthKit wakes the app when a run is saved, to publish it to running_page (spec 11.1)
+        com.apple.developer.healthkit.background-delivery: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.earayu.coachw

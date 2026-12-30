@@ -649,6 +649,17 @@ docs/                文档
 - 用户交代的事和产品意见（2026-11-24，COCH-22）：开着对话记录时，教练把用户交代的要求存到 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json`（4.2.2），把口述的产品意见存到 `feedback/<日期>.jsonl`（时间、`athlete_id`、原话）。只有用户的话，没有指标值；和对话记录一样只留在主机上。
 - 客户端不持有模型 Key。LiveKit token 短期有效、限定房间。
 - 仓库公开：不提交任何凭据、`.env`、个人数据、真实运动记录。测试样例使用合成数据。
+- running_page 同步（COCH-23，11.1）：主人自己打开时，跑步记录（含原始路线）存在服务器上，供 running_page 裁剪后发布。
+
+### 11.1 running_page 同步（2026-12-30，维护者要求，COCH-23）
+
+替代付费的 Health Auto Export：把 Apple 健康里**全部跑步**（coach-w 记录的和手表自带「体能训练」记录的）发布到维护者的公开 running_page 主页（`earayu/running_page`）。这是第 11 节"健康数据不持久化"的一个例外，由维护者在 COCH-23 提出。
+
+- **链路**：iPhone 读 HealthKit → `POST /v1/running-page/workouts`（邀请码 + `athlete_id`）→ 服务端按 workout id 存到 `RUNNING_PAGE_DATA_DIR`（生产为 docker 卷 `running_page`，每次跑步一个 JSON，文件名是 id 的哈希，权限 600）→ 服务端用 `workflow_dispatch` 触发 running_page 的 `run_data_sync.yml` → workflow 用只读 token `GET /v1/running-page/workouts` 拉取 → running_page 的 `health_auto_export_sync.py` 导入，`IGNORE_START_END_RANGE: 200` 裁掉每条路线起终点 200 米后再写进公开仓库。原始路线只在服务器上，不进任何公开仓库。
+- **格式**：Health Auto Export Workouts JSON v2（`{"data": {"workouts": [...]}}`），字段 `id`（`HKWorkout.uuid`）、`name`（`Outdoor Run` / `Indoor Run`，看 `HKMetadataKeyIndoorWorkout`）、`start` / `end`（`yyyy-MM-dd HH:mm:ss Z`，跑步所在时区 `HKMetadataKeyTimeZone`，没有就用手机时区，`en_US_POSIX`）、`duration`（秒）、`distance`（米）、`isIndoor`，可选 `avgHeartRate`（bpm）、`elevationUp`（`HKMetadataKeyElevationAscended`，米）、`route`（`HKWorkoutRouteQuery` 的经纬度，室内跑不带）。样例 `protocol/running_page/workouts_hae_v2.json`（不是 LiveKit 线协议，所以不放 `protocol/fixtures/`），两端测试共用。转换在 `CoachKit/RunningPage.swift`（不依赖 HealthKit）。
+- **手机端**（`apple/iOS/RunningPage/RunningPageSync.swift`）：设置里「running_page 同步」默认关。打开时申请 HealthKit 读取权限，对 workout 和 workout route 两种类型注册 `HKObserverQuery` + `enableBackgroundDelivery(.immediate)`（entitlement `com.apple.developer.healthkit.background-delivery`），App 启动（包括被 HealthKit 后台拉起）时重新注册。每次同步：`HKAnchoredObjectQuery` 从保存的锚点取新增跑步（首次只看打开前 24 小时，更早的交给「同步全部历史跑步」），再重读最近 48 小时的跑步以补上晚到的路线；本机账本记着每个 id 已上传版本的指纹，只传服务端还没有的；按每批 25 条、从旧到新上传，只有最后一批带 `trigger_sync: true`；网络错误和 5xx 重试 3 次。处理完才回调 observer 的 `completionHandler`。手机锁屏（受保护数据不可读）时跳过，解锁或回到前台时补同步。账本、锚点存在 Application Support/running_page，只有 id 和指纹，不含坐标。
+- **服务端**（`server/src/coachw/api/running_page.py`）：不设 `RUNNING_PAGE_DATA_DIR` 时两个接口都是 404。写入要求邀请码有效且 `athlete_id` 在 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 里（空 = 谁都不能写），防止拿到邀请码的其他人把跑步写进主人的主页。逐条校验（必填字段、时间格式、时长 > 0、距离 > 0.1 米、经纬度范围、单次最多 50 条、每条路线最多 10 万点），校验错误不回显输入。按 id 合并：后来的上传缺少可选字段时保留已存的值（与 running_page 合并导出的规则一致）。读取要求 `Authorization: Bearer <RUNNING_PAGE_READ_TOKEN>`（`hmac.compare_digest`），不设 token 时 404；支持 `?since=<带时区的 ISO 8601>`。GitHub 触发：有新增或变化且请求带 `trigger_sync` 时触发，同一分钟内（`RUNNING_PAGE_DISPATCH_INTERVAL_S`）的请求合并成一次；GitHub 失败只记日志、不影响上传成功，变化留到下次上传再触发。日志只记 `athlete_id` 和条数，不记坐标、邀请码、token。
+- **待验证**（14.2）：真机上后台推送的实际延迟；锁屏时 observer 回调读不到数据后，解锁补同步是否可靠；长时间历史导入在后台被系统挂起后能否从账本续上；workflow 实跑把服务端数据导入 running_page。
 
 ## 12. 参考项目与许可
 
@@ -799,6 +810,7 @@ docs/                文档
 - 4G/5G 移动网络下的端到端延迟。
 - M4 真机：手表定位权限弹窗与 `HKWorkoutRouteBuilder` 是否把路线存进 Apple 健康；锁屏 / 后台时 iPhone 能否用 `AVSpeechSynthesizer` 播报（依赖镜像会话保持 App 运行和音频会话可激活），与 LiveKit 音频会话的切换是否有冲突；`NWPathMonitor` 在蜂窝网络切换时的触发；服务端删房间（会话时长到）在 Swift SDK 里是否报 `roomDeleted`（据此不重连）。
 - `lk.transcription` 在 Qwen 插件下是否稳定给出教练的完整文字（运动记录里"教练说过的话"依赖它；本机冒烟的 Python 客户端能收到）。
+- running_page 同步（11.1）真机：HealthKit 后台推送的延迟、锁屏后解锁补同步、后台历史导入续传，以及 running_page workflow 实际拉取导入。
 - M4 新档案的阈值与密度（散步 20 秒心率、骑行 45 秒心率 / 踏频 10% / 功率 15%、兜底 10 分钟节点）在真实运动中是否合适。
 
 ## 15. 未决问题
