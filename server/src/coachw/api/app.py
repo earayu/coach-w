@@ -5,13 +5,14 @@ spec 11.1), and serves profiles and dashboards (`profiles.py`, COCH-25)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from datetime import UTC, datetime
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from livekit import api
 from pydantic import BaseModel
@@ -24,7 +25,7 @@ from coachw.api.tokens import issue_token, new_room_name
 from coachw.db.database import Database
 from coachw.providers import PROVIDER_BY_ID
 from coachw.session import SessionMeta, parse_athlete_id
-from coachw.workouts.store import WorkoutStore
+from coachw.workouts.store import WorkoutStore, WrongInvite
 
 # Only athlete_id and room are logged; never the invite code or the person's name (spec 11).
 logger = logging.getLogger("coachw.api")
@@ -33,9 +34,7 @@ logger = logging.getLogger("coachw.api")
 class SessionRequest(BaseModel):
     invite_code: str
     athlete_id: str
-    # developer setting: text model that writes the coach's cues; "" = realtime model only
-    cue_writer: str = ""
-    # voice provider chosen in the app (qwen, openrouter, openai, gemini, xai); "" = server default
+    # voice provider chosen in the app (GET /v1/providers ids); "" = server default
     voice_provider: str = ""
 
 
@@ -114,6 +113,22 @@ def create_app(
         api.TokenVerifier(settings.livekit_api_key, settings.livekit_api_secret)
     )
 
+    async def runner_user(athlete_id: str, invite_name: str) -> str:
+        """The athlete's user id for the coach's history and memories (COCH-28), resolved under
+        their invite like every other write; "" when there is none to give."""
+        if store is None:
+            return ""
+        try:
+            return await asyncio.to_thread(store.ensure_user, athlete_id, invite_name)
+        except WrongInvite:
+            logger.info(
+                "athlete id bound to another invite, no runner memory athlete_id=%s", athlete_id
+            )
+            return ""
+        except psycopg.Error as e:  # the coach talks without the database
+            logger.warning("runner user lookup failed: %s", type(e).__name__)
+            return ""
+
     @app.get("/healthz")
     def healthz() -> dict:
         return {"ok": True}
@@ -124,7 +139,7 @@ def create_app(
             raise HTTPException(401, "unknown invite code")
         return {
             "default_provider": settings.default_provider,
-            "providers": [asdict(p) for p in settings.providers],
+            "providers": [p.as_json() for p in settings.providers],
         }
 
     # async on purpose: FastAPI runs plain `def` handlers in a thread pool, where parallel requests
@@ -148,11 +163,10 @@ def create_app(
             if status is None:
                 raise HTTPException(400, f"voice provider '{provider}' is not enabled")
             if not status.configured:
-                raise HTTPException(
-                    400,
-                    f"voice provider '{provider}' is not configured (missing {status.missing_env})",
-                )
+                # the keys live on the server only; the phone cannot fix this
+                raise HTTPException(400, f"voice provider '{provider}' is not available")
         effective_provider = provider or settings.default_provider
+        user_id = await runner_user(athlete_id, invite.name)
 
         key = (invite.code, athlete_id)
         entry = rooms.get(key)
@@ -185,12 +199,8 @@ def create_app(
             raise HTTPException(429, "daily voice minutes used up")
 
         # a live room's coach keeps the cap it started with; this one applies if it restarts
-        writer = req.cue_writer.strip()
-        if writer and writer not in settings.writer_models:
-            logger.info("unknown cue writer ignored athlete_id=%s", athlete_id)
-            writer = ""
         max_session_s = max(0, int(min(remaining, settings.session_max_s)))
-        meta = SessionMeta(athlete_id, max_session_s, writer, provider)
+        meta = SessionMeta(athlete_id, max_session_s, provider, user_id)
         issued = issue_token(
             api_key=settings.livekit_api_key,
             api_secret=settings.livekit_api_secret,

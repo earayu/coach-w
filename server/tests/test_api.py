@@ -221,15 +221,32 @@ def test_settings_require_invites():
         ApiSettings.from_env(ENV | {"COACHW_INVITES": ""})
 
 
-def test_the_phone_picks_a_cue_writer_the_server_offers(client: TestClient):
-    def writer(name: str) -> str:
-        body = {"invite_code": ALICE, "athlete_id": ATHLETE, "cue_writer": name}
-        token = client.post("/v1/session", json=body).json()["token"]
-        return SessionMeta.from_json(verify(token).metadata).cue_writer
+def test_an_old_apps_cue_writer_is_ignored(client: TestClient):
+    # COCH-28 removed the cue writer; apps that still send the field keep working
+    body = {"invite_code": ALICE, "athlete_id": ATHLETE, "cue_writer": "qwen3.8-flash"}
+    r = client.post("/v1/session", json=body)
+    assert r.status_code == 200
+    assert "cue_writer" not in json.loads(verify(r.json()["token"]).metadata)
 
-    assert writer("qwen3.8-flash") == "qwen3.8-flash"
-    assert writer("gpt-9") == ""  # not offered: the realtime model speaks alone
-    assert SessionMeta.from_json(verify(start(client).json()["token"]).metadata).cue_writer == ""
+
+def test_the_token_carries_the_athletes_user_id_for_their_memory(
+    clock: Clock, coaches: Coaches, database
+):
+    c = TestClient(
+        create_app(ApiSettings.from_env(ENV), clock=clock, has_coach=coaches, database=database)
+    )
+    meta = SessionMeta.from_json(verify(start(c).json()["token"]).metadata)
+    with database.connection() as conn:
+        row = conn.execute("SELECT id, invite_name FROM users WHERE athlete_id = %s", (ATHLETE,))
+        user = row.fetchone()
+    assert meta.user_id == str(user["id"]) and user["invite_name"] == "Alice"
+    # the same athlete id under another invite gets no access to Alice's runs or memories
+    other = SessionMeta.from_json(verify(start(c, code=BOB).json()["token"]).metadata)
+    assert other.user_id == ""
+
+
+def test_no_database_means_no_user_id(client: TestClient):
+    assert SessionMeta.from_json(verify(start(client).json()["token"]).metadata).user_id == ""
 
 
 def test_reused_room_clamps_max_session_when_quota_already_spent(client: TestClient, clock: Clock):
@@ -294,12 +311,18 @@ def test_providers_endpoint_requires_invite_and_reports_configured(clock: Clock,
     r = c.post("/v1/providers", json={"invite_code": ALICE})
     assert r.status_code == 200
     body = r.json()
-    assert body["default_provider"] == "qwen"
+    # no Magpie key: the fast Route A coach is the default and listed first (COCH-28)
+    assert body["default_provider"] == "v2_pipeline_fast"
+    assert body["providers"][0]["id"] == "v2_pipeline_fast"
     by_id = {p["id"]: p for p in body["providers"]}
+    assert by_id["v2_pipeline_sol"]["label"] == "深度教练"
+    assert by_id["v2_pipeline_fast"]["label"] == "极速教练"
     assert by_id["qwen"]["configured"] is True
     assert by_id["openrouter"]["configured"] is True
     assert by_id["openai"]["configured"] is False
-    assert by_id["openai"]["missing_env"] == "OPENAI_API_KEY"
+    # the phone never learns which key is missing: keys are the server's business
+    assert by_id["openai"]["missing_env"] == ""
+    assert "API_KEY" not in json.dumps(body)
     # Never leak actual key values
     assert "d-key" not in json.dumps(body) and "or-key" not in json.dumps(body)
 
@@ -308,7 +331,7 @@ def test_phone_switches_voice_provider_and_gets_fresh_room(clock: Clock, coaches
     env = ENV | {"DASHSCOPE_API_KEY": "d-key", "OPENROUTER_API_KEY": "or-key"}
     c = TestClient(create_app(ApiSettings.from_env(env), clock=clock, has_coach=coaches))
 
-    # Unknown provider -> 422; unconfigured provider -> 400 naming the missing env var
+    # Unknown provider -> 422; unconfigured provider -> 400 that names no key
     bad = c.post(
         "/v1/session",
         json={"invite_code": ALICE, "athlete_id": ATHLETE, "voice_provider": "bogus"},
@@ -319,9 +342,9 @@ def test_phone_switches_voice_provider_and_gets_fresh_room(clock: Clock, coaches
         json={"invite_code": ALICE, "athlete_id": ATHLETE, "voice_provider": "openai"},
     )
     assert missing.status_code == 400
-    assert "OPENAI_API_KEY" in missing.json()["detail"]
+    assert "API_KEY" not in missing.json()["detail"]
 
-    # Start on default (qwen), then switch to openrouter -> must not reuse the qwen room
+    # Start on the default, then switch to openrouter -> must not reuse the default's room
     first = c.post("/v1/session", json={"invite_code": ALICE, "athlete_id": ATHLETE}).json()
     assert SessionMeta.from_json(verify(first["token"]).metadata).voice_provider == ""
 

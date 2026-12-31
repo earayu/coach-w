@@ -70,14 +70,15 @@ def test_new_activity_starts_a_fresh_state():
     assert s.brain.queue.is_quiet(s.clock.now)
 
 
-def test_a_steady_run_gets_milestones_and_companion_but_no_alerts():
+def test_a_steady_run_gets_milestones_but_no_alerts_or_small_talk():
     s = Session()
     s.run.run(30 * 60, speed=1000 / 330, hr=150, cadence=172)  # ~5.45 km at 5'30"
     kinds = s.kinds()
     assert kinds[0] == "start"
     assert [k for k in kinds if k.startswith("split:")] == [f"split:{i}" for i in range(1, 6)]
     assert "phase:main" in kinds
-    assert "companion" in kinds
+    # COCH-28: no timed small talk between milestones
+    assert "companion" not in kinds
     priorities = {d.cue.priority for d in s.deliveries}
     assert CuePriority.EMERGENCY not in priorities and CuePriority.CORRECTION not in priorities
 
@@ -113,14 +114,6 @@ def test_missing_heart_rate_never_alerts():
     s.run.run(20 * 60, speed=1000 / 330, hr=None, cadence=None)
     assert not [k for k in s.kinds() if k.startswith(("hr_", "cadence", "gct"))]
     assert "hr_bpm" not in s.brain.get_metrics()
-
-
-def test_companion_chat_never_buzzes_the_watch():
-    s = Session()
-    s.run.run(15 * 60)
-    for d in s.deliveries:
-        if d.cue.priority is CuePriority.COMPANION:
-            assert d.watch is None
 
 
 def test_quiet_mode_mutes_all_but_emergencies():
@@ -254,23 +247,6 @@ def test_end_milestone_on_workout_end():
     s.run.run(3, state=WorkoutState.ENDED)
     assert s.kinds()[-1] == "end"
     assert s.deliveries[-1].watch.haptic is Haptic.STOP
-
-
-def companions(s):
-    return [d for d in s.deliveries if d.cue.priority is CuePriority.COMPANION]
-
-
-def test_companion_chat_waits_its_interval_after_a_conversation():
-    s = Session()
-    slow = 1.5  # splits far apart, so only companion chat fills the gaps
-    s.run.run(200, speed=slow)
-    s.user_speaking = True  # the athlete and the coach chat for a while
-    s.run.run(30, speed=slow)
-    s.user_speaking = False
-    talked_at = s.clock.now
-    s.run.run(400, speed=slow)
-    first = next(d for d in companions(s) if d.cue.created_at > talked_at)
-    assert first.cue.created_at - talked_at >= s.brain.profile.cadence.companion_s
 
 
 def test_rejected_target_pace_changes_nothing():

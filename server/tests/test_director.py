@@ -1,6 +1,3 @@
-from dataclasses import replace
-
-import pytest
 from synth import Clock, Runner
 
 from coachw.coach.director import GOAL_KEY, Director
@@ -8,29 +5,19 @@ from coachw.coach.metrics_state import MetricsState
 from coachw.profiles.running import RUNNING
 from coachw.protocol import CuePriority, Haptic, WorkoutState
 
-# no companion chat unless a test asks for it
-QUIET = replace(RUNNING, companion_topics=())
-
 
 class Harness:
-    def __init__(self, profile=QUIET, targets=None):
+    def __init__(self, profile=RUNNING, targets=None):
         self.clock = Clock()
         self.state = MetricsState(clock=self.clock, split_m=profile.split_m)
         self.director = Director(profile)
         self.targets = targets or {}
         self.kinds: list[str] = []
         self.events = []
-        self.since_spoken = 0.0
-        self.since_alert = 0.0
         self.run = Runner(self.state.update, self.clock, on_tick=self.tick)
 
     def tick(self):
-        events = self.director.evaluate(
-            self.state,
-            self.targets,
-            since_spoken_s=self.since_spoken,
-            since_alert_s=self.since_alert,
-        )
+        events = self.director.evaluate(self.state, self.targets)
         self.events += events
         self.kinds += [e.kind for e in events]
 
@@ -101,25 +88,12 @@ def test_data_lost_once_per_outage():
     assert h.kinds.count("data_lost") == 2
 
 
-def test_companion_after_interval_and_stretched_when_stable():
-    h = Harness(profile=RUNNING)
-    c = RUNNING.cadence
-    h.since_alert = 0
-    assert h.director.companion_interval_s(0) == c.companion_s
-    assert h.director.companion_interval_s(c.stable_after_s) == pytest.approx(
-        c.companion_s * c.stable_multiplier
-    )
-    h.run.run(20)
-    h.since_spoken = c.companion_s - 1
-    h.tick()
-    assert "companion" not in h.kinds
-    h.since_spoken = c.companion_s
-    h.tick()
-    assert h.kinds[-1] == "companion"
-    assert h.events[-1].priority is CuePriority.COMPANION and h.events[-1].haptic is None
-    h.since_alert = c.stable_after_s
-    h.tick()
-    assert h.kinds.count("companion") == 1
+def test_no_timed_small_talk_on_a_long_steady_run():
+    # COCH-28: the coach speaks for an insight, a milestone, safety or the athlete, never a timer
+    h = Harness()
+    h.run.run(20 * 60, speed=1000 / 330)
+    assert not any(e.priority is CuePriority.COMPANION for e in h.events)
+    assert set(h.kinds) <= {"start", "phase:main"} | {f"split:{n}" for n in range(1, 5)}
 
 
 def test_no_start_announcement_when_joining_mid_workout():
@@ -129,19 +103,6 @@ def test_no_start_announcement_when_joining_mid_workout():
     assert "start" not in h.kinds
     assert not any(k.startswith("phase:") for k in h.kinds)
     assert [k for k in h.kinds if k.startswith("split:")] == ["split:4"]
-
-
-def test_companion_topic_moves_on_only_once_spoken():
-    h = Harness(profile=RUNNING)
-    h.run.run(20)
-    h.since_spoken = RUNNING.cadence.companion_s
-    h.tick()
-    h.tick()  # offered again while the queue still holds it back
-    first, again = (e.facts for e in h.events[-2:])
-    assert first == again and RUNNING.companion_topics[0] in first
-    h.director.companion_spoken()
-    h.tick()
-    assert RUNNING.companion_topics[1] in h.events[-1].facts
 
 
 def test_a_paused_watch_going_quiet_is_not_data_loss():

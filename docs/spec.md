@@ -132,32 +132,34 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 
 ### 4.2 原则：时机由确定性代码决定，表达交给模型
 
-- **说不说、什么时候说**由 Director、EventEngine、CueQueue 决定，是可测试的普通代码。例外（维护者 2026-11-25 同意，COCH-22）：开着写稿模型时，程序还会定时唤醒教练，由写稿模型决定这次说不说（4.2.2）；安全提醒和节点播报仍由程序直接触发。
-- **怎么说**交给实时模型：CueQueue 放行一条 cue 时调用 `generate_reply`，内容里带上事实（"心率 178，已连续 25 秒高于 Z4 上限 172"）和语气要求，模型说成一句自然的话。Qwen 下以**用户角色的文字消息**（`generate_reply(user_input=...)`，以"【教练提示】"开头）传入，而不是 `instructions=`：后者被插件做成会话中途的 system 消息，Qwen 实测基本不理会，回答的是最后一条用户消息（14.1）。系统提示词说明【教练提示】不是用户说的话。
+- **说不说、什么时候说**由 Director、EventEngine、CueQueue 决定，是可测试的普通代码，没有例外。COCH-28 删掉了写稿模型、定时唤醒和按间隔的陪伴闲聊（原 4.2.1、4.2.2 的折中）；安全提醒、纠正、节点播报和用户交代的事仍由程序触发。
+- **怎么说**交给模型：CueQueue 放行一条 cue 时调用 `generate_reply`，内容里带上事实（"心率 178，已连续 25 秒高于 Z4 上限 172"）和语气要求，模型说成一句自然的话。v2 教练内核（流水线提供方，4.2.1）用 `generate_reply(instructions=...)`；旧的 Qwen Realtime（`qwen`，只为 A/B 保留）仍以**用户角色的文字消息**（`generate_reply(user_input=...)`，以"【教练提示】"开头）传入：Qwen 把 `instructions=` 做成的会话中途 system 消息基本不理会（14.1），它的系统提示词另附一段说明【运动状态】/【教练提示】不是用户说的话。
 - **常识交给模型，但要在开口那一刻提醒**：不为"骑车被当成跑步"之类的情形写专门规则（覆盖不全）。系统提示词说明教练懂运动常识、数据不合常识时直说并问用户、【教练提示】里的"鼓励"只是默认语气；除安全提醒外，每条【教练提示】还带一句"说之前先用常识想一想，这些数据放在用户正在做的某运动里说不说得通"。2026-11-22 实测（COCH-15，`qwen-audio-3.1-realtime-flash`，纯文本探针）：只写在系统提示词里时，"第 3 公里 4 分 22 秒、心率 127、步频 72"三次都照念或夸；cue 里带上这句后五次中四次指出步频不对并问用户，另一次只播报不夸；正常的 5 分 30 秒公里五次都没有误报。
 - **自由对话**是实时模型的正常行为。用户问数据时，模型必须调用工具（`get_metrics` 等），系统提示词里明确禁止估计数字。
 
-#### 4.2.1 写稿模型（开发者选项，测试阶段，COCH-15）
+#### 4.2.1 v2 教练内核与 Route A（COCH-28）
 
-- 手机设置页"开发者选项"里选"教练主动播报怎么写"：实时模型直接说，或先由文本模型写稿（默认 `qwen3.8-flash`，可选 `qwen3.8-max`、`deepseek-v4.1-flash`）。选择随 `POST /v1/session` 的 `cue_writer` 发给 token API，签进 `SessionMeta`；服务端只接受 `COACHW_WRITER_MODELS`（默认上述三个）里的，其余当作不写稿。重新连接教练后生效。
-- 写稿时机不变，仍由 CueQueue 决定。放行一条非安全类 cue 时，`agent/cue_writer.py` 把运动类型、最近 8 句对话、状态摘要、cue 事实和语气交给文本模型（`providers/writer.py`，DashScope 兼容接口，关思考，4 秒超时），要求用常识判断数据、只用给出的数字、一两句口语、不重复刚说过的分段/掉速/问题；写好的话以"【教练提示】把下面这句话自然地说给用户听…"交给实时模型说出。写稿失败、超时、写进了事实里没有的阿拉伯数字（先剥离墙钟时间再校验）或与教练上一句完全重复时，退回原 cue（可选唤醒或重复时直接跳过）。安全提醒不经过写稿。用户的提问仍由实时模型直接回答。
-- 2026-11-23 实测（纯文本，COCH-15 的两组数据，各 2–3 次）：`qwen3.8-flash` 约 1 秒、`qwen3.8-max` 约 1.6 秒、`deepseek-v4.1-flash` 约 0.6 秒，都对"4 分 22 秒、步频 72"提出质疑，对正常的 5 分 30 秒没有误报；`qwen-flash` / `qwen-plus` 照样夸，没选；`qwen3.7-plus` 免费额度已用完。
-- 每 30–60 秒向会话写入一条**不触发回复**的文本状态摘要，让对话时模型知道运动进行到哪里：阶段、大致用时和距离、目标、是否静音，以及**手表此刻的实时数据**（档案的口语读法，例如"心率 152，配速每公里 5 分 32 秒"；没有实时数据时写明没有）。用户一开口（`user_state` 变为 `speaking`，同一句话的几段 2 秒内只刷新一次）就立即替换成那一刻的摘要，所以用户话说完时模型手里就是当前数据，问心率配速可以直接答，不依赖模型记得调用工具。摘要是一条**用户角色**的文字消息（以【运动状态】开头，提示词说明它不是用户的话、不要回复），紧挨在用户下一句话之前；做成 system 消息或放在会话 instructions 末尾时，Qwen 常常不用它（14.1）。原先摘要不写心率配速，是怕模型沿用旧数字（14.2）；但真机上模型常常不调工具，结果要么沿用旧值、要么说"看不到 / 懒得查"（COCH-18）。摘要随时替换为最新一条，旧的不留在对话里。分段、目标、总结仍走工具。
+- **短人设代替提示词墙**：`agent/coach.py` 的 `INSTRUCTIONS` 不超过 400 字（数字只来自工具或注入的状态、禁止估计；不复读；数据先过常识；不是医生；结束时复盘）。具体做法写在各工具的说明里。旧 Qwen 路径额外附 `LEGACY_NOTES`。
+- **实时状态以 system 上下文注入**：v2 下，用户一句话说完（`on_user_turn_completed`），把那一刻的【运动状态】作为 `role="system"` 消息加进**这一次回复的上下文副本**，紧挨在用户的话之前；不写进会话历史，所以历史里不堆积旧读数，也没有定时刷新。旧 Qwen 路径保留原做法：用户角色的状态摘要、30–60 秒刷新和开口即刷新（`agent/loop.py`，只在 `legacy` 时开）。
+- **Qwen 绕行只留在 `qwen` 路径**：空转写打断（`TurnGuard`）、暂存用户音频等搬到 `providers/qwen_turns.py`，由 `providers.attach_workarounds` 只对 `qwen` 装上；v2 用原生工具调用。
+- **Route A 流水线**（`providers/route_a.py`）：ASR `qwen3-asr-flash-realtime`（DashScope 实时 WebSocket，`server_vad` 静音 500 ms，`providers/dashscope_asr.py`）+ Silero VAD（打断检测）→ 大脑 → 分句（`providers/sentences.py`：第一段到逗号且不少于 10 字就送出，之后按整句，单段最长有上限）→ 双工 TTS `qwen-audio-4-tts`、音色 `longanhuan_v4`（`providers/dashscope_tts.py`：连接池复用一个 WebSocket，每次回复一个 task；被打断时直接丢弃这条连接，晚到的旧音频不会播出）。
+- **两个提供方**：`v2_pipeline_sol`「深度教练」：大脑是 Magpie 的 `codex/gpt-6.2-sol`（低推理强度），用 `llm.FallbackAdapter` 兜底到极速大脑：单次尝试超时（`COACH_SOL_TIMEOUT_S`）、5xx、429、网络错误时这一轮立刻由极速大脑回答，后台探测恢复后切回。`v2_pipeline_fast`「极速教练」：DashScope `qwen4-35b-a3b`，关思考。配置了 `MAGPIE_API_KEY` 时默认深度教练，否则极速教练；`COACHW_PROVIDER` 可覆盖。`qwen`（Qwen Realtime）保留作 A/B。
+- **客户端零 Key、产品名**：所有模型 / ASR / TTS 密钥只在服务端环境变量里。`/v1/providers` 的 `label` 是面向跑者的名字（「深度教练」「极速教练」），不出现模型名、厂商名或环境变量名，`missing_env` 恒为空；服务端没配好的提供方在 `/v1/session` 返回 400。
+- 用户的提问照常由模型直接回答，必须调用工具或使用注入的状态。
 
-#### 4.2.2 用户交代的事与定时唤醒（COCH-22）
+#### 4.2.2 跑者记忆与画像卡（COCH-28）
 
-2026-11-24 跑步中用户说"每分钟给我汇报一次"，教练答应了，只报了一次。模型没有时钟，也不记得自己答应过什么。
-
-- **用户交代的事**（`coach/requests.py`）：教练调用 `remember_request(text, every_minutes, every_km, lasting)` 记下来，`forget_request(id)` 取消（0 取消全部）。支持**按时间**（`every_minutes`，最短 30 秒）和**按距离**（`every_km`，最短 0.1 公里；模型未传 `every_km` 时也会从 `text` 里解析"每公里 / 每 500 米 / 每两公里"等表达）两种周期，最多 10 条。到时间或到距离（只算运动进行中、手表数据新鲜、用户真正开始运动后）由 brain 放出一条节点优先级的 cue；与公里分段同时到达的距离要求会合并进分段播报，不连发两条。所有要求都写进【运动状态】的"用户交代过：#1「…」（每 1 分钟 / 每 1 公里）"，不带周期的（"别叫我加油"）靠这条让模型照做。
-- **长期记忆与确定性反馈捕获**（`agent/memory.py`、`agent/feedback.py`）：要求存在 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json`（含 `every_m`）。换房间、换新教练时恢复并按当前距离对齐下一次距离触发点：只管这次运动的保留 3 小时，`lasting` 的一直保留。产品意见除了模型调用 `note_feedback` 外，`FeedbackCatcher` 还直接检查用户的最终转写（"产品改进点 / 改进点 / 给开发提建议"等，支持句内、回指上一句、提示下一句，过滤否定句与追问），60 秒内与模型调用的相似内容自动去重，确保反馈不因模型只口头答应而丢失。只存用户的原话，不存指标值。
-- **定时唤醒与静默退避**：开着写稿模型（4.2.1）时，双方 `COACHW_CHECK_IN_S`（默认 75 秒）没说话就放出一条可选 cue（`CoachEvent.optional`），把运动状态、最近对话和"想一想现在要不要主动说一句：交代过的事、数据里值得提的新变化、这个阶段怎么跑，或陪他聊一句；不要重复已报过的分段、掉速或问题，没什么值得说的就只输出 SKIP"交给写稿模型。写稿模型输出 SKIP、失败或编了数字时这次就不说。用户长时间不回应时，连续未获回应的主动播报（定时唤醒和陪伴）会指数退避（每次乘 2，定时唤醒上限 7 分钟，陪伴上限 8 分钟），用户一开口立刻恢复默认频率；SKIP 不计入未回应次数。没开写稿模型时不唤醒：实时语音模型一被叫就会开口，没法选择不说。
-- 维护者原先的想法是让模型完全自己决定什么时候说；这和"时机由确定性代码决定"冲突，维护者同意了上面的折中：程序照常定时唤醒，交代过的要求和当前数据一起给模型，由它决定说不说；心率超限这类安全提醒还是由程序直接触发。
+- **跑者是谁**：token API 用邀请码和 `athlete_id` 在 PostgreSQL 里找到或建出用户（`workouts/store.ensure_user`），把 `user_id` 签进 `SessionMeta`；没有数据库、邀请码对不上或数据库出错时为空，教练照常工作，只是没有记忆。
+- **`coach_memories` 表**（迁移 `0002_coach_memories.sql`，`runner/memories.py`）：`kind` 为 `injury` / `goal` / `preference` / `note`，按用户隔离、随用户删除。教练调用 `remember_preference(kind, content)` 记下长期偏好：同一内容不重复存，同类相近内容更新原条；`forget_preference(content)` 删除。每人保留的条数有上限。
+- **RunnerProfileCard**（`runner/card.py`、`agent/runner_context.py`）：会话开始时一条只读 SQL 取跑步汇总，加上记忆，生成不超过 300 字的【跑者画像】（总次数、近 7 天、距上次多久、常见心率区间、配速变化、伤病 / 目标 / 偏好），附在系统提示词后面；新跑者给"新跑者"兜底。取卡超时 3 秒或数据库出错时不带卡。日志只记条数。
+- **`get_history`** 先直接查 PostgreSQL 的跑步记录（最近 N 次或最近 N 天），没有用户或库时退回手机 RPC。
+- **用户交代的事**（`coach/requests.py`）：教练调用 `remember_request(text, every_minutes, every_km, lasting)` 记下来，`forget_request(id)` 取消（0 取消全部）。支持**按时间**（`every_minutes`，最短 30 秒）和**按距离**（`every_km`，最短 0.1 公里；模型未传 `every_km` 时也会从 `text` 里解析"每公里 / 每 500 米 / 每两公里"等表达）两种周期，最多 10 条。到时间或到距离（只算运动进行中、手表数据新鲜、用户真正开始运动后）由 brain 放出一条节点优先级的 cue；与公里分段同时到达的距离要求会合并进分段播报。所有要求都写进【运动状态】的"用户交代过：#1「…」"，不带周期的（"别叫我加油"）靠这条让模型照做。要求和口述的产品意见仍存在 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json` 和 `feedback/<日期>.jsonl`（`agent/memory.py`、`agent/feedback.py`），只存用户的原话。
 
 ### 4.3 Director：一次运动的时间线
 
 - 阶段由运动档案定义，例如跑步：准备 → 热身 → 主训练 → 放松 → 结束。
 - 节点：开始、每公里（或每 N 分钟）分段、半程、最后一公里、结束。
-- 节点之间的"陪伴"：按档案的间隔主动搭话，例如询问感受、谈话测试（"能说完整句子吗？"）。跑步的间隔从 4 分钟改为 2 分钟、话题加了跑姿、呼吸、阶段要点（COCH-22：用户觉得比骑电瓶车陪跑的真人教练话少太多）。
+- 节点之间没有按间隔的陪伴闲聊（COCH-28 删除）：没有节点、纠正或用户交代的事时教练不主动开口，用户随时可以聊。
 - **真正开始运动的时间**（COCH-22）：手表可能早就开始计时了（那次用户先开了 6 分钟车）。档案可以给一个 `moving(读数)`，判断这一秒像不像在做这项运动（跑步：步频 ≥ 120 且速度不超过 7.5 米/秒；没有步频时速度 1.5–7.5 米/秒）。`MetricsState.moving_since_s` 记下第一次像的时刻。在那之前 Director 不播开始、分段、阶段和陪伴，期间跑过的分段以后也不补报；开始节点在真正开始时才播，晚于 60 秒的还会说明"手表已经计时 6 分钟，用户现在才真正开始跑步"。热身等阶段和规则的 `after_s` 从真正开始算（`effort_s`）。【运动状态】写明"用户从手表计时 6 分起才真正开始跑步，实际跑步了约…"，`get_progress` 多了 `moving_since_elapsed_s`、`active_s`。安全规则（心率）不受影响。
 
 ### 4.4 EventEngine：看趋势，不看瞬时值
@@ -175,7 +177,7 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 - **过期**：每条 cue 有过期时间，过期直接丢弃，不迟到播报（借鉴 aarc）。
 - **不插话**：用户在说话时不放行非紧急 cue；教练正在说话时，只有紧急 cue 可以打断。
 - **静音**：用户要求安静时，在静音时长内只放行紧急 cue。
-- **密度**：状态平稳时拉长陪伴间隔；档案定义每分钟最多说几次。
+- **密度**：档案定义每分钟最多说几次、两条至少间隔几秒。
 
 ### 4.6 三种模式
 
@@ -224,7 +226,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 
 - **`MetricsState`**（`metrics_state.py`）：时间轴用手表的 `elapsed_s`，所以手机后台恢复时批量补发的帧也落在正确位置；新鲜度用服务端收帧时间，超过 10 秒判为过期。只有 `state == running` 的帧进入窗口、分段和基线。提供任意长度的滑动窗口（均值 / 最值，至少 3 个样本、覆盖窗口 60% 才算数，例如 10 / 30 / 60 / 120 秒）、"连续满足条件多久"（缺测的样本打断连续）、按档案分段长度切分（跨分段点时线性插值）、基线（档案定义的时间段，跑步为第 5–15 分钟，用来做前后半程对比）、全程均值。只保留最近 5 分钟的样本，坐标不进入任何聚合。
 - **`EventEngine`**（`events.py`）：通用规则类型 `Sustained`（连续高于 / 低于阈值多久）、`WindowVsBaseline`（窗口均值相对基线变化）、`WindowVsTarget`（窗口均值偏离目标，可先换算成配速等单位）、`SplitTrend`（连续几个分段单向变化）。阈值可以是常数，也可以是会话目标的名字，**目标或传感器缺失时规则不触发**；数据过期或 workout 暂停时全部规则静默；规则可设起始时间（例如热身期间不提配速）。
-- **`Director`**（`director.py`）：阶段按档案定义（按用时或按目标距离比例进入）；节点：开始、阶段切换、每个分段、半程、最后一个分段、完成目标、结束，每个只触发一次；手表数据中断 30 秒提示一次（只看进行中的运动：暂停时手表不发心跳，安静是因为暂停）；没有节点时按档案间隔发陪伴 cue，间隔从上一次 cue 或上一次对话（用户或教练在说话）算起，刚聊完不会马上再找话题，话题只在陪伴 cue 真正发出后才换下一个；档案定义的时长（跑步 5 分钟）内没有纠正或紧急提醒时，间隔乘以档案的"平稳系数"。没有距离分段的档案可设时间节点（每 N 分钟，M4 兜底档案为 10 分钟），会话中途加入时不补报已过去的节点。开始节点的话术由档案的 `start_hint` 给出。结束节点即跑后一句话总结（M4）：用时、距离、档案前两个指标的全程均值（如平均心率、平均配速 / 时速）、能量、最快分段，加档案的 `end_hint`（"用一句话总结，提醒放松拉伸，再问用户这次感觉怎么样"），数据与 `end_workout_summary` 同源，不需要模型再调工具。总结之后教练进入运动后复盘：聊用户的感受，给下一次训练一条具体建议，不把数据逐项念一遍（COCH-19）。
+- **`Director`**（`director.py`）：阶段按档案定义（按用时或按目标距离比例进入）；节点：开始、阶段切换、每个分段、半程、最后一个分段、完成目标、结束，每个只触发一次；手表数据中断 30 秒提示一次（只看进行中的运动：暂停时手表不发心跳，安静是因为暂停）；没有节点时不找话题（COCH-28 删掉了按间隔的陪伴 cue）。没有距离分段的档案可设时间节点（每 N 分钟，M4 兜底档案为 10 分钟），会话中途加入时不补报已过去的节点。开始节点的话术由档案的 `start_hint` 给出。结束节点即跑后一句话总结（M4）：用时、距离、档案前两个指标的全程均值（如平均心率、平均配速 / 时速）、能量、最快分段，加档案的 `end_hint`（"用一句话总结，提醒放松拉伸，再问用户这次感觉怎么样"），数据与 `end_workout_summary` 同源，不需要模型再调工具。总结之后教练进入运动后复盘：聊用户的感受，给下一次训练一条具体建议，不把数据逐项念一遍（COCH-19）。
 - **`CueQueue`**（`cue_queue.py`）：4.5 的全部规则。同一冷却键已在队列里时不重复入队，更紧急的替换掉不那么紧急的；不那么紧急的 cue 的冷却挡不住更紧急的（心率"偏高"刚播过，"过高"照样能播），反之更紧急的播过后同键的次级提醒在其冷却期内不再出现。密度：非紧急 cue 每滚动一分钟不超过档案上限，两条之间至少间隔档案的 `min_gap_s`；紧急 cue 不受密度和静音限制。用户说话（`user_state == speaking`）或教练说话 / 思考（`agent_state` 为 `speaking` / `thinking`）时只放行紧急 cue，教练在说话时紧急 cue 先 `interrupt()` 再说。开启静音时清掉队列里的非紧急 cue。
 - **`CoachBrain`**（`brain.py`）：一个会话一个，按 `athlete_id` 区分，全部是内存态。语音会话可以跨好几场运动：上一场结束后（或结束帧丢了、运动时间倒退超过 5 秒）来的下一场运动重新载入档案、从零开始教练状态。把 cue 转成给模型的指令（"【教练提示】事实 + 语气要求 + 只用这里的数字"），有震动的紧急 / 纠正 / 节点 cue 同时生成 `coach.cue`（陪伴 cue 不震动）。也负责回答工具。
 - **Agent 接入**（`agent/loop.py`、`agent/coach.py`、`agent/worker.py`）：Agent 一进房间就注册数据回调（`AthleteInbox`），在知道运动者身份前先暂存数据包，避免手机在 Agent 加入瞬间发的 `coach.resume` 丢失；开场白最多等 2 秒的 `coach.resume`，收到则改为"语音刚连上、运动没中断（用时、距离）"的一句话，否则是首次问候。开场白先发、`CoachLoop` 后启动：开场白是 `instructions=` 回复，Qwen 只在会话里还没有用户消息时照做，而 cue 是用户消息（14.1）。`CoachLoop` 每秒调用一次 `tick`；状态摘要每 45 秒替换一次（`update_chat_ctx`，删掉上一条再加新的，对话里始终只有一条摘要），定时替换只在双方都没说话时写；用户开口时另外立即替换一次（4.2）入。日志只记 cue 的 id、类型、优先级，不记事实文本（含指标值）。
@@ -241,7 +243,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 - `metrics`：关心哪些指标、怎么读（跑步说"配速 5 分 30"）。
 - `phases`、`milestones`：Director 用。
 - `rules`：EventEngine 用。
-- `cadence`：陪伴间隔、每分钟最多几次。
+- `cadence`：每分钟最多几次、两条最小间隔。
 - `tools`：额外工具。
 - `prompt`：档案专属的系统提示片段。
 
@@ -258,7 +260,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 
 ### 5.3 实现（M3）
 
-- 结构是 `profiles/base.py` 的 `ActivityProfile`（冻结的 dataclass）：`activity_types`、`mode`、`metrics`（字段、名称、口语读法）、`phases`、`split_m` 与分段播报文案、`rules`（4.8 的通用规则实例）、`cadence`（陪伴间隔、平稳系数、每分钟上限、最小间隔）、`prompt`、陪伴话题、默认目标、`tools`、基线时间段。
+- 结构是 `profiles/base.py` 的 `ActivityProfile`（冻结的 dataclass）：`activity_types`、`mode`、`metrics`（字段、名称、口语读法）、`phases`、`split_m` 与分段播报文案、`rules`（4.8 的通用规则实例）、`cadence`（每分钟上限、最小间隔）、`prompt`、默认目标、`tools`、基线时间段。
 - 注册表 `profiles/registry.py`：按线协议 `activity` 查档案，一个运动类型只能属于一个档案；没有专属档案的运动用兜底档案。
 - 兜底档案（`fallback.py`）M3 是最小版本，M4 已补全（见下文 5.4）。
 - 测试 `tests/test_profiles.py` 检查 `coach/` 里没有出现运动类型名字。
@@ -276,7 +278,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 | 持续掉速（纠正） | 连续 2 个公里每公里都比上一公里慢 10 秒以上；每个新分段最多一次 |
 | 步频下降（纠正） | 最近 60 秒平均步频比基线（第 5–15 分钟）低 5% 以上；冷却 5 分钟 |
 | 触地时间上升（纠正） | 最近 120 秒平均触地时间比基线高 8% 以上（即后半程跑姿走样）；冷却 10 分钟 |
-| 密度 | 陪伴每 4 分钟（平稳时 6 分钟），每分钟最多 3 条，两条至少间隔 10 秒 |
+| 密度 | 不按间隔闲聊（COCH-28），每分钟最多 3 条，两条至少间隔 10 秒 |
 | 工具 | `adjust_target_pace` |
 
 阈值是按常识定的初值，要在真实跑步里调（14.2）。
@@ -429,20 +431,21 @@ Python Agent Worker（LiveKit Agents）⇄ Qwen Realtime（DashScope WebSocket�
 - 教练 Agent：`server/src/coachw/agent/`。`worker.py` 是 `AgentServer` 入口（`python -m coachw.agent dev|start`），每个房间一个会话；`coach.py` 是系统提示词和工具；`loop.py` 是 M3 的每秒教练循环（4.8）。指标状态在 `coachw.coach.MetricsState`（M2 的 `metrics.py` 只存最新一帧，M3 并入）。
 - Agent 只接受房间里那位运动者（token 的 identity）在 `coach.metrics` 上发的帧，用 `MetricsFrame` 解析；坏帧丢弃并只记错误类型。按 `(ts, seq)` 只保留更新的帧，迟到的帧不覆盖。
 - `get_metrics` 返回最新一帧里有的指标、`age_s` 和换算好的 `pace_per_km`；超过 10 秒没有新帧时返回 `available: false`。坐标不给模型。缺省的指标不出现，不报 0。
-- 语音模型与多厂商切换（COCH-22）：会话由 `coachw.providers.create_agent_session(name)` 创建（实时模型也保留 `get_realtime_model(name)`），默认取 `COACHW_PROVIDER`（默认 `qwen`），插件和厂商 SDK 只在 `server/src/coachw/providers/` 里引用。当前支持五种后端：
+- 语音模型与多厂商切换（COCH-22）：会话由 `coachw.providers.create_agent_session(name)` 创建（实时模型也保留 `get_realtime_model(name)`），默认取 `COACHW_PROVIDER`；没设时配置了 `MAGPIE_API_KEY` 用 `v2_pipeline_sol`，否则 `v2_pipeline_fast`（COCH-28，4.2.1）。插件和厂商 SDK 只在 `server/src/coachw/providers/` 里引用。当前支持七种后端：
+  - `v2_pipeline_sol`「深度教练」/ `v2_pipeline_fast`「极速教练」：Route A 流水线（4.2.1），走 v2 教练内核。
   - `qwen`：Qwen Realtime（`livekit-plugins-aliyun` 1.8.10，`DASHSCOPE_API_KEY`）。
-  - `openrouter`：OpenRouter 语音通道（`livekit-plugins-openai` 1.8.10 + `livekit-plugins-silero` 1.8.10，仅需一个 `OPENROUTER_API_KEY`）。OpenRouter 官方文档明确不提供 `/v1/realtime` WebSocket，因此用 OpenRouter 兼容 OpenAI 的 `/api/v1/audio/transcriptions`（STT，默认 `openai/gpt-4o-mini-transcribe`）、`/api/v1/chat/completions`（LLM，默认 `google/gemini-2.5-flash`）、`/api/v1/audio/speech`（TTS，默认 `google/gemini-2.5-flash-tts` / `Kore`，`mp3` 格式由 LiveKit 自动解码重采样）配本机 Silero VAD 组成实时语音会话；`TextWriter` 也支持含 `/` 的 OpenRouter 文本模型。
+  - `openrouter`：OpenRouter 语音通道（`livekit-plugins-openai` 1.8.10 + `livekit-plugins-silero` 1.8.10，仅需一个 `OPENROUTER_API_KEY`）。OpenRouter 官方文档明确不提供 `/v1/realtime` WebSocket，因此用 OpenRouter 兼容 OpenAI 的 `/api/v1/audio/transcriptions`（STT，默认 `openai/gpt-4o-mini-transcribe`）、`/api/v1/chat/completions`（LLM，默认 `google/gemini-2.5-flash`）、`/api/v1/audio/speech`（TTS，默认 `google/gemini-2.5-flash-tts` / `Kore`，`mp3` 格式由 LiveKit 自动解码重采样）配本机 Silero VAD 组成实时语音会话。
   - `openai`：OpenAI Realtime（`livekit-plugins-openai` 1.8.10，`OPENAI_API_KEY`，支持 `OPENAI_REALTIME_BASE_URL` 接兼容中转）。
   - `gemini`：Google Gemini Live（`livekit-plugins-google` 1.8.10，`GOOGLE_API_KEY` / `GEMINI_API_KEY`，开启输入与输出转写）。
   - `xai`：xAI Grok Voice（`livekit-plugins-xai` 1.8.10，`XAI_API_KEY`）。
-  - 手机端可按会话切换：`POST /v1/providers`（需邀请码）返回服务端允许（`COACHW_PROVIDERS`）的后端列表、默认后端及各后端 Key 配置状态（不返回密钥值）；`POST /v1/session` 接收 `voice_provider`（空字符串表示跟随服务端默认），服务端校验 Key 已配置后签进 `SessionMeta.voice_provider`（未配置返回 400 并说明缺少的环境变量），且切换后端时不复用旧后端的活跃房间。除 `qwen` 外的四个新后端尚未在真机/生产 Key 下做端到端语音实测（待验证）。
+  - 手机端可按会话切换：`POST /v1/providers`（需邀请码）返回服务端允许（`COACHW_PROVIDERS`）的后端列表、默认后端及各后端是否可用（产品名 `label`，不返回密钥值，也不返回模型名或缺哪个环境变量，COCH-28）；`POST /v1/session` 接收 `voice_provider`（空字符串表示跟随服务端默认），服务端校验 Key 已配置后签进 `SessionMeta.voice_provider`（未配置返回 400，只说这个后端不可用），且切换后端时不复用旧后端的活跃房间。除 `qwen` 外的四个新后端尚未在真机/生产 Key 下做端到端语音实测（待验证）。
 - 同一主机预热的空闲进程数 `COACHW_AGENT_IDLE_PROCESSES`（默认 2；LiveKit 生产默认 8，2 核 4G 吃不消）；进程初始化超时放宽到 30 秒（负载高时默认 10 秒不够，实测会导致派单失败）。
 - 本机一条命令起全套：`./scripts/dev.sh`（LiveKit 二进制 + token API + Agent，日志在 `logs/`）。`./scripts/dev.sh --lan` 让同一 Wi‑Fi 下的手机连这台 Mac：LiveKit 监听所有网卡并以 en0 地址对外宣告（`--node-ip`），token API 监听 `0.0.0.0`，发给手机的 `server_url` 是 `ws://<局域网IP>:7880`。端到端冒烟：`server/tests/e2e/smoke_voice.py`，用 macOS `say` 提问，用合成指标帧，检查回答里的数字来自工具；`server/tests/e2e/smoke_coach.py`（M3）从运动开始发合成帧，检查开始节点和心率过高时教练主动开口、`coach.cue` 下发、教练说话时紧急 cue 打断、`get_progress` / `set_quiet` 被调用、状态摘要不引起回复。
 
 ### 7.2.1 iOS 实现（M2）
 
-- 语音模块 `apple/iOS/Voice/`：`VoiceSession.swift` 是唯一引用 LiveKit Swift SDK（2.19.0，锁定版本）的文件；`TokenClient.swift` 调 `POST /v1/session`（带 `cue_writer`、`voice_provider`）和 `POST /v1/providers`（在设置页展示各后端在服务端的可用状态）。
-- 身份与配置 `apple/iOS/Settings/AppSettings.swift`：`athlete_id` 首次启动生成，存钥匙串（锁屏后仍可读，`AfterFirstUnlock`）；邀请码存钥匙串；token API 地址、`voice_provider`、`cue_writer` 存 UserDefaults，在 App 的"设置"里选择（模型 Key 不下发也不保存在手机端）。
+- 语音模块 `apple/iOS/Voice/`：`VoiceSession.swift` 是唯一引用 LiveKit Swift SDK（2.19.0，锁定版本）的文件；`TokenClient.swift` 调 `POST /v1/session`（带 `voice_provider`；旧版还带的 `cue_writer` 服务端 COCH-28 起忽略）和 `POST /v1/providers`（在设置页展示各后端在服务端的可用状态）。
+- 身份与配置 `apple/iOS/Settings/AppSettings.swift`：`athlete_id` 首次启动生成，存钥匙串（锁屏后仍可读，`AfterFirstUnlock`）；邀请码存钥匙串；token API 地址、`voice_provider`、`cue_writer`（COCH-28 起服务端忽略，设置项待 iOS 移除）存 UserDefaults，在 App 的"设置"里选择（模型 Key 不下发也不保存在手机端）。
 - 音频会话交给 LiveKit 的自动配置：开麦后是 `.playAndRecord`，选项含 `allowBluetoothHFP` 和 `allowBluetoothA2DP`（SDK 2.19.0 源码 `AudioSessionConfiguration.swift`）。Info.plist 开 `audio` 后台模式、麦克风说明、本地网络说明，ATS 只放开 `NSAllowsLocalNetworking`（开发时连局域网 http/ws）。
 - 指标转发：`MirrorReceiver.onFrames` 把镜像收到的每批帧（已带 `phone_ts`）交给 `VoiceSession.send`，以可靠模式发到 data channel 的 `coach.metrics`。按到达顺序串行发送（上一批发完再发下一批），后台恢复时补发的一批帧不会乱序。语音没连上时不发、不缓存：教练只需要最新状态。
 - 提示转发（M3）：`VoiceSession` 收 `coach.cue`，解出 `CoachKit.CoachCue`（LiveKit 类型不出语音模块），过期的丢弃，其余交给 `MirrorReceiver.sendToWatch` 经镜像会话转给手表（6.3）。手表 `WorkoutController.present` 震动（`WKInterfaceDevice.play`）并在运动表盘顶部显示文案。
@@ -576,7 +579,8 @@ server/
     workouts/        跑步记录：store（入库、合并、导出）、privacy（起终点裁剪 + polyline）、dashboard（统计）
     coach/           MetricsState、Director、EventEngine、CueQueue、CoachBrain（M3，4.8）
     profiles/        运动档案：base（结构）、registry、running、fallback（5.3、5.4）
-    providers/       实时模型注册表；qwen.py（从 voicelab 迁移，含插件缺陷绕行，4.7）
+    providers/       语音后端注册表；qwen.py、qwen_turns.py（从 voicelab 迁移，含插件缺陷绕行，4.7）；route_a.py 与 dashscope_asr / dashscope_tts / sentences（4.2.1）
+    runner/          跑者记忆与画像卡（4.2.2）
   tests/             单元测试；tests/e2e/smoke_voice.py 是需要真 Key 的端到端冒烟，不被 pytest 收集
   Dockerfile         api 和 agent 共用的镜像
 protocol/fixtures/   线协议规范样例，两端测试共用
@@ -618,13 +622,14 @@ docs/                文档
 ## 11. 隐私与密钥
 
 - 心率、位置是健康和隐私数据。教练会话里的指标流只在服务端内存里使用，不持久化；日志里不打指标原值和坐标。例外是跑步记录（11.1、11.2）。
-- 指标会随工具结果发给模型厂商（DashScope），这是实时教练的前提。坐标不发：`get_metrics`、`get_trend`、`get_history`（`coach.history` RPC，不含坐标和对话全文）都不返回 `lat` / `lon`，服务端的窗口、分段、摘要、cue 都不含坐标（有单元测试），`coach.resume` 也不带坐标。
+- 指标会随工具结果和注入的状态发给模型厂商（DashScope；深度教练另有 Magpie，4.2.1），这是实时教练的前提。坐标不发：`get_metrics`、`get_trend`、`get_history`（`coach.history` RPC，不含坐标和对话全文）都不返回 `lat` / `lon`，服务端的窗口、分段、摘要、cue 都不含坐标（有单元测试），`coach.resume` 也不带坐标。
 - GPS（M4）：手表把轨迹存进 Apple 健康（随 workout），最新坐标随指标帧经 iPhone 转给服务端，只在会话内存里；手表、iPhone、服务端都不打印坐标。
 - 本机运动记录（M4）：iPhone 在 Application Support 下每次运动存一个 JSON（指标摘要、每公里用时、教练说过的话和用户说过的话（服务端转写的最终句，2026-11-22 COCH-13 起），不含坐标），文件保护级别 `completeUntilFirstUserAuthentication`，只在本机，可在记录列表里左滑删除。运动中每分钟存一次进度（同一个文件覆盖），镜像会话断开 2 分钟内手表没有重新镜像就在手机上结束并保存：结束信号没传到手机时记录也不丢（2026-11-22 COCH-15，一小时跑步结束时镜像断开、记录全丢）。
 - 日志只记 `athlete_id` 和房间名，不记名字、邀请码、指标值；坏帧只记错误类型。iPhone 和手表各自在 Application Support/diagnostics 下留一份诊断日志（`apple/Shared/Diagnostics.swift`，每份不超过 512 KB，保留一份旧的）：按钮点击、workout / 镜像 / 语音状态变化和耗时，不含指标值、坐标和对话文本；iPhone 可在设置里分享，也可用 `xcrun devicectl device copy from` 拉取。LiveKit Agents 在 DEBUG 级别会打印对话文本（可能含说出口的心率），所以 Agent 在本机和生产都用 INFO 级别。
-- 对话全文记录（2026-11-22，维护者要求，COCH-13）：服务端 Agent 把每个会话的完整对话按 JSON Lines 写到 `COACHW_TRANSCRIPT_DIR`（生产为 docker 卷 `transcripts`，`<日期>/<房间>.jsonl`，类型 `user` 用户说的话 / `coach` 教练说的话 / `cue` 教练系统的主动提示），不设该变量则不记。iPhone 也把每句对话（不论有没有在运动）按天追加到本机 Application Support/conversations/`<日期>.jsonl`。对话文本可能含说出口的心率等数字，所以只留在主机和手机本地，不入库、不进日志；指标流本身仍不落盘。记录开启时系统提示词告诉教练对话会保存给开发团队看，用户口述产品意见时教练回答"记下了"并复述要点；关闭时教练如实说记不下来（COCH-15）。
+- 对话全文记录（2026-11-22，维护者要求，COCH-13）：服务端 Agent 把每个会话的完整对话按 JSON Lines 写到 `COACHW_TRANSCRIPT_DIR`（生产为 docker 卷 `transcripts`，`<日期>/<房间>.jsonl`，类型 `user` 用户说的话 / `coach` 教练说的话 / `cue` 教练系统的主动提示），不设该变量则不记。iPhone 也把每句对话（不论有没有在运动）按天追加到本机 Application Support/conversations/`<日期>.jsonl`。对话文本可能含说出口的心率等数字，所以只留在主机和手机本地，不入库、不进日志；指标流本身仍不落盘。用户口述产品意见时教练调用 `note_feedback`，成功后复述要点；记录关闭时工具返回失败，教练如实说记不下来（COCH-15；COCH-28 起这条写在工具说明里，不在系统提示词里）。
 - 用户交代的事和产品意见（2026-11-24，COCH-22）：开着对话记录时，教练把用户交代的要求存到 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json`（4.2.2），把口述的产品意见存到 `feedback/<日期>.jsonl`（时间、`athlete_id`、原话）。只有用户的话，没有指标值；和对话记录一样只留在主机上。
-- 客户端不持有模型 Key。LiveKit token 短期有效、限定房间。
+- 跑者记忆（COCH-28，4.2.2）：`coach_memories` 存跑者说过的伤病、目标、偏好和备注（只有文字，没有指标值），按用户隔离，随用户删除；【跑者画像】只在会话开始时读一次，日志只记条数。
+- 客户端不持有模型 Key：模型、ASR、TTS 的密钥都只在服务端环境变量里（COCH-28 起 `/v1/providers` 也不再返回缺哪个环境变量）。LiveKit token 短期有效、限定房间。
 - 仓库公开：不提交任何凭据、`.env`、个人数据、真实运动记录。测试样例使用合成数据。
 - running_page 同步（COCH-23，11.1）与跑步主页（COCH-25，11.2）：上传的跑步记录（含原始路线）存在服务器的 PostgreSQL 里；原始路线只用于 token 保护的 running_page 导出和重算裁剪，任何展示接口只给裁剪后的 polyline。
 
@@ -715,7 +720,7 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 |---|---|
 | `MetricsState`：多窗口、连续时长、分段（插值）、基线、过期检测（4.8） | 完成，有单元测试 |
 | `EventEngine` 与通用规则（`Sustained`、`WindowVsBaseline`、`WindowVsTarget`、`SplitTrend`），传感器 / 目标缺失不触发 | 完成，有单元测试 |
-| `Director`：阶段、每公里、半程、最后一公里、完成目标、结束、数据中断、陪伴间隔 | 完成，有单元测试 |
+| `Director`：阶段、每公里、半程、最后一公里、完成目标、结束、数据中断（COCH-28 删掉陪伴间隔） | 完成，有单元测试 |
 | `CueQueue`：优先级、冷却、过期、不插话、静音、密度 | 完成，有单元测试 |
 | 运动档案框架、注册表、跑步档案 P0、最小兜底档案（5.3） | 完成，有单元测试；内核无运动类型分支由测试检查 |
 | 工具：`get_metrics`、`get_progress`、`set_quiet`、`end_workout_summary`、`adjust_target_pace`（4.7） | 完成，有单元测试 |
@@ -776,7 +781,7 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 | LiveKit 生产配置（`deploy/livekit.yaml`，v1.13.11） | `use_external_ip: true` 在本机（中国内地网络）启动失败：STUN 解析公网 IP 超时。改为 `NODE_IP` 显式配置后正常启动，`bind_addresses: 127.0.0.1` 只限制 7880，7881/TCP 仍监听所有地址 |
 | 运动前的教练与语音开始（COCH-21，`server/tests/e2e/smoke_start.py`） | 通过（2026-11-23，生产，`qwen-audio-3.1-realtime-flash`）。不发指标帧进房间：开场白"嘿，我是你的教练，今天想怎么练？准备好了就在手表上点开始。"，没有数字；用 `say` 说"好，我们开始跑步吧"，教练调用 `start_workout`，假手机收到 `coach.start` 的 `running`；教练说"好，手表正在开始，抬一下手腕就亮屏了"，假手表 3 秒后从 0 秒发帧，教练接着播开始节点"开跑！先慢慢热身"。同日 `smoke_voice` 两轮：一轮 6 项全过，另一轮跑后复盘一次念了数据（`post_run_chat_not_a_metric_dump` 未过，模型波动，未改动相关提示词） |
 
-| 2026-11-24 跑步的对话与日志复盘（COCH-22，生产，iPhone 16 Pro build 12，Watch Series 8） | 用户边跑边口述了 10 条改进点，都已处理（4.2.2、4.3、4.4、7.4、7.6）。从日志查到的另外几个问题：**没人说话时教练接话**："好，收到""收到，我会继续盯着心率"都紧跟在一条 0 字的用户转写后面（杂音被 Qwen 的服务端 VAD 当成说话）。现在 `agent/turns.py` 在转写为空时打断 Qwen 自己开始的那条回复（教练系统自己放的 cue 和开场白不动；杂音打断了教练的话时允许它接着说完）。**"Item already exists"**：一次跑步 10 次，都发生在用户开口刷新状态摘要的同时（被打断的教练那句话正被 Qwen 删除、又被上下文同步重建）。条目本身还在，但插件 1.8.10 收到这个错误会让所有等待中的回复失败；`providers/qwen.py` 现在忽略这一种错误。**模型的占位符**："[ERROR: Failed to create agent for this item]""[工具调用]"被当成教练的话。现在对话记录里记为 `glitch`、不进续接和写稿的上下文，并请模型重新回答一次（20 秒内最多一次）。**37 分钟没有教练**：见 7.4。**延迟**：Agent 日志现在记"coach answered 1.2s after the athlete stopped"（只记秒数）。部署后的生产冒烟（2026-11-25，`qwen-audio-3.1-realtime-flash`）：`smoke_start.py` 加了三项，6 项全过：说"以后每半分钟给我报一次心率"，教练调用 `remember_request`（30 秒），之后两次没问就报了"心率 118"；说"帮我暂停一下"，假手机收到 `coach.control` 的 `pause`，教练说"好，已经暂停了"；"好了，继续跑"收到 `resume`。`smoke_voice.py` 第一轮两次问模型得到一字不差的同一句（提示词里写着那句原话，模型照抄），改成"用你自己的话、再问就换个角度"后 6 项全过。`smoke_coach.py` 12 项中 10 项通过，另两项（`set_quiet_called`、`profile_loaded`）是冒烟脚本经 SSH 取 Agent 日志失败，服务端日志里两条都有；同一会话里"Item already exists"被忽略了一次，会话照常。以上都没在真机上复测 |
+| 2026-11-24 跑步的对话与日志复盘（COCH-22，生产，iPhone 16 Pro build 12，Watch Series 8） | 用户边跑边口述了 10 条改进点，都已处理（4.2.2、4.3、4.4、7.4、7.6）。从日志查到的另外几个问题：**没人说话时教练接话**："好，收到""收到，我会继续盯着心率"都紧跟在一条 0 字的用户转写后面（杂音被 Qwen 的服务端 VAD 当成说话）。现在 `agent/turns.py`（COCH-28 起为 `providers/qwen_turns.py`，只用于 `qwen`）在转写为空时打断 Qwen 自己开始的那条回复（教练系统自己放的 cue 和开场白不动；杂音打断了教练的话时允许它接着说完）。**"Item already exists"**：一次跑步 10 次，都发生在用户开口刷新状态摘要的同时（被打断的教练那句话正被 Qwen 删除、又被上下文同步重建）。条目本身还在，但插件 1.8.10 收到这个错误会让所有等待中的回复失败；`providers/qwen.py` 现在忽略这一种错误。**模型的占位符**："[ERROR: Failed to create agent for this item]""[工具调用]"被当成教练的话。现在对话记录里记为 `glitch`、不进续接和写稿的上下文，并请模型重新回答一次（20 秒内最多一次）。**37 分钟没有教练**：见 7.4。**延迟**：Agent 日志现在记"coach answered 1.2s after the athlete stopped"（只记秒数）。部署后的生产冒烟（2026-11-25，`qwen-audio-3.1-realtime-flash`）：`smoke_start.py` 加了三项，6 项全过：说"以后每半分钟给我报一次心率"，教练调用 `remember_request`（30 秒），之后两次没问就报了"心率 118"；说"帮我暂停一下"，假手机收到 `coach.control` 的 `pause`，教练说"好，已经暂停了"；"好了，继续跑"收到 `resume`。`smoke_voice.py` 第一轮两次问模型得到一字不差的同一句（提示词里写着那句原话，模型照抄），改成"用你自己的话、再问就换个角度"后 6 项全过。`smoke_coach.py` 12 项中 10 项通过，另两项（`set_quiet_called`、`profile_loaded`）是冒烟脚本经 SSH 取 Agent 日志失败，服务端日志里两条都有；同一会话里"Item already exists"被忽略了一次，会话照常。以上都没在真机上复测 |
 
 ### 14.2 仍待验证
 
@@ -789,7 +794,7 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 - 工具调用带来的额外回答延迟（冒烟只验证了正确性，没测延迟）。
 - 用户开口时刷新的实时数据摘要在真机（蜂窝网络、真实说话节奏）下是否总能赶在 Qwen 开始回答之前写进会话（本机冒烟三问全部赶上，4.2、14.1）。
 - M3 规则阈值（5.3）在真实跑步里是否合适：心率默认按最大心率 190 推算，步频 / 触地时间的基线和变化比例、掉速 10 秒、配速容差 15 秒都是初值；Series 8 是否真的上报触地时间（规则缺数据时不触发）。
-- 真实跑步中的说话密度：节点、纠正、陪伴加起来是否太吵或太少；状态摘要（system 消息）是否真的被 Qwen 用作背景（实测不会引起回复，但效果没法单独验证）。
+- 真实跑步中的说话密度：去掉陪伴闲聊（COCH-28）后只剩节点、纠正和用户交代的事，是否太少；状态摘要（system 消息）是否真的被 Qwen 用作背景（实测不会引起回复，但效果没法单独验证）。
 - `coach.cue` 真机闭环：iPhone 经镜像会话转发到手表的延迟、手表震动和表盘提示（只做了模拟器构建）；手机和手表时钟偏差对过期判断的影响。
 - 用户角色的【教练提示】留在对话历史里，长时间运动后对上下文长度和模型行为的影响。
 - 多路并发会话时 2 核 4G 的 CPU / 内存余量（只测了单路），以及 LiveKit Agents 生产默认 `load_threshold` 0.7 是否会让 worker 过早拒单。
@@ -804,6 +809,9 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 - running_page 同步（11.1）真机：HealthKit 后台推送的延迟、锁屏后解锁补同步、后台历史导入续传，以及 running_page workflow 实际拉取导入。
 - M4 兜底档案的阈值与密度（10 分钟节点）在真实运动中是否合适。
 - 跑步记录库（11.2）：香港机上 112 条 running_page JSON 的导入与导出比对；`postgres` 容器与 LiveKit、Agent 同机时的内存占用。
+- Route A（4.2.1，COCH-28）全部未在线实测，只有假服务端的单元测试：DashScope `qwen3-asr-flash-realtime` 的事件名与 `server_vad` 参数、`qwen-audio-4-tts` 双工协议与音色 `longanhuan_v4` 是否可用、Magpie `codex/gpt-6.2-sol` 的 OpenAI 兼容接口与 `reasoning_effort`、`qwen4-35b-a3b` 的 `enable_thinking`；首字延迟（目标第一段 TTS 在用户说完后 1 秒内开始）、深度 → 极速兜底在真实超时下的表现、打断后旧音频是否确实不播。
+- v2 内核下 system 角色的【运动状态】是否被深度 / 极速大脑稳定使用（问心率时不再调工具也答得对），以及 400 字人设下"禁止估计""不复读"的实际遵守情况。
+- 【跑者画像】在真实跑者数据上是否准确、有用，`remember_preference` 的去重 / 更新是否符合跑者预期。
 
 ## 15. 未决问题
 

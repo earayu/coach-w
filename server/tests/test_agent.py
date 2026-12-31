@@ -182,26 +182,31 @@ def test_farewell_only_blames_the_day_when_the_day_cut_the_session_short():
     assert "用完" in SESSION_CAP_FAREWELL and "自动回来" in SESSION_LENGTH_FAREWELL
 
 
+def guidance() -> str:
+    """Everything the model is told: the persona and every tool's description (COCH-28)."""
+    agent = CoachAgent(CoachBrain(Athlete(athlete_id="a")))
+    return INSTRUCTIONS + "\n".join(f"{t.info.name}: {t.info.description}" for t in agent.tools)
+
+
 def test_prompt_forbids_guessing_numbers():
-    assert "get_metrics" in INSTRUCTIONS
     assert "禁止估计" in INSTRUCTIONS
+    assert "get_metrics" in guidance()
 
 
 def test_prompt_covers_the_feedback_from_the_coch_19_run():
     # asked "which model are you" three times, the coach gave the same sentence three times
     assert "不要复读" in INSTRUCTIONS and "绝不一字不差" in INSTRUCTIONS
     # asked to talk about how the run felt, it read every metric out instead
-    assert "运动后复盘" in INSTRUCTIONS and "不要把数据一项项念一遍" in INSTRUCTIONS
-    assert "专业" in INSTRUCTIONS and "动态拉伸" in RUNNING.prompt
+    assert "运动后复盘" in guidance() and "不要把数据一项项念一遍" in guidance()
+    assert "具体" in INSTRUCTIONS and "动态拉伸" in RUNNING.prompt
 
 
-def test_prompt_only_promises_to_note_feedback_while_transcripts_are_kept():
-    assert "记下了" in instructions(keeps_transcript=True)
-    assert "记下了" not in instructions(keeps_transcript=False)
-    assert "记不下来" in instructions(keeps_transcript=False)
-    assert CoachAgent(CoachBrain(Athlete(athlete_id="a")), keeps_transcript=True).instructions == (
-        instructions(keeps_transcript=True)
-    )
+def test_feedback_is_noted_only_when_it_can_be_kept():
+    assert "ok 为 false" in guidance() and "note_feedback" in guidance()
+    brain = CoachBrain(Athlete(athlete_id="a"))
+    assert json.loads(asyncio.run(CoachAgent(brain).note_feedback(None, "加个按钮"))) == {
+        "ok": False
+    }
 
 
 def test_turn_log_counts_without_keeping_words(caplog: pytest.LogCaptureFixture) -> None:
@@ -219,10 +224,10 @@ def test_turn_log_counts_without_keeping_words(caplog: pytest.LogCaptureFixture)
 
 
 def test_a_new_coach_continues_the_conversation_it_is_given():
-    text = instructions(True, [("user", "帮我记一下：要能查附近厕所"), ("coach", "记下了")])
+    text = instructions([("user", "帮我记一下：要能查附近厕所"), ("coach", "记下了")])
     assert "用户：帮我记一下：要能查附近厕所" in text and "教练：记下了" in text
     assert "不要重新自我介绍" in text
-    assert "刚才的对话" not in instructions(True)
+    assert "刚才的对话" not in instructions()
 
 
 def test_the_coach_answers_heartbeats():
@@ -258,7 +263,7 @@ def test_a_phone_that_cannot_answer_means_no_places():
 
 
 def test_the_coach_is_told_to_look_around_instead_of_guessing_places():
-    assert "look_around" in INSTRUCTIONS and "不要编地名" in INSTRUCTIONS
+    assert "look_around" in guidance() and "不要编地名" in guidance()
 
 
 def test_start_asks_the_athletes_phone():
@@ -295,5 +300,5 @@ def test_start_workout_tool_starts_only_when_no_workout_runs():
 
 
 def test_the_coach_starts_the_workout_only_when_asked():
-    assert "start_workout" in INSTRUCTIONS and "明确要开始" in INSTRUCTIONS
-    assert "只陪跑步" in INSTRUCTIONS
+    assert "start_workout" in guidance() and "明确要开始" in guidance()
+    assert "只陪跑步" in guidance()

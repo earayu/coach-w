@@ -1,5 +1,4 @@
 import asyncio
-from unittest.mock import AsyncMock
 
 import pytest
 from livekit.agents import AgentSession, llm
@@ -15,7 +14,6 @@ from coachw.providers.gemini import GeminiSettings
 from coachw.providers.openai_realtime import OpenAIRealtimeSettings
 from coachw.providers.openrouter import OpenRouterSettings
 from coachw.providers.qwen import QwenSettings, _RealtimeSession, pending_user_audio
-from coachw.providers.writer import TextWriter
 from coachw.providers.xai_realtime import XAISettings
 
 
@@ -95,21 +93,6 @@ def test_pending_audio_is_restored_when_update_chat_ctx_fails(monkeypatch):
     assert session._chat_ctx.get_by_id("u1") is not None
 
 
-def test_text_writer_aclose_closes_underlying_http_client():
-    writer = TextWriter("qwen3.8-flash", {"DASHSCOPE_API_KEY": "k"})
-    close = AsyncMock()
-    writer._llm._client.close = close
-    asyncio.run(writer.aclose())
-    close.assert_awaited_once()
-
-
-def test_text_writer_supports_openrouter_models():
-    writer = TextWriter("google/gemini-2.5-flash", {"OPENROUTER_API_KEY": "or-k"})
-    assert isinstance(writer._llm, openai.LLM)
-    with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
-        TextWriter("google/gemini-2.5-flash", {})
-
-
 def test_openai_realtime_builds_model_and_custom_base_url():
     s = OpenAIRealtimeSettings.from_env(
         {
@@ -183,7 +166,8 @@ def test_provider_catalog_reflects_configured_keys_and_allowlist():
     assert catalog["openrouter"].configured is True
     assert catalog["openrouter"].kind == "pipeline"
     assert catalog["openai"].configured is False
-    assert catalog["openai"].missing_env == "OPENAI_API_KEY"
+    # the phone never learns key names (COCH-28)
+    assert catalog["openai"].missing_env == ""
 
     filtered = provider_catalog(env | {"COACHW_PROVIDERS": "openrouter, qwen, bogus"})
     assert [p.id for p in filtered] == ["openrouter", "qwen"]

@@ -17,94 +17,33 @@ from coachw.session import CONTROL_ACTIONS, STARTABLE_ACTIVITIES
 
 logger = logging.getLogger("coachw.agent")
 
-# Product rule (AGENTS.md, spec 4.2): every number the coach says comes from a tool.
+# The v2 coach persona (COCH-28): who the coach is, in a few lines. Operational detail lives in
+# the tools' descriptions, the live status and the cue itself, not in a wall of rules.
+# Product rule (AGENTS.md constraint 2): every number the coach says comes from live data.
 INSTRUCTIONS = """\
-你是 coach-w，一位陪用户运动的中文语音教练，通过耳机和用户实时对话：运动前一起商量今天怎么练，运动中陪练，运动后一起复盘。
-
-说话方式：
-- 口语、简短，每次一两句话。用户多半在运动，喘着气听你说话。
-- 不朗读 markdown、列表符号、英文字段名或单位缩写。
-- 用户随时会打断你，被打断就停下来听。
-- 用户的一句话可能被切成几段先后到达，把连着的几段当成一句话理解。只有话明显说到一半（比如"这是一个产品上的"）时，才用一两个字轻轻应一声等他说完；"感觉还可以"这样完整的短句要正常回应。不要反复用同一句口头禅，尤其不要一直说"嗯，你说"。
-- 你的话被打断，但用户其实没说出什么内容（只有杂音、呼吸声或听不清）时，从被打断的地方接着把没说完的半句说完，不要问"你说"；已经说出口的部分不要从头再说一遍。
-- 用户没说话时不要接话：没有听到用户的话，就不要说"好，收到""我在"之类的回应。
-
-像一个聪明、靠谱的真人教练那样对话：
-- 认真回应用户说的每一件事。跑步、训练、身体感受、装备、天气或者随便闲聊，都正常、有内容地回答，不要用"专心运动"之类的话把问题挡回去。
-- 记住这次对话里用户说过的话。用户让你复述、回忆或者问"我刚才说了什么"，就照这次对话的内容把他的原意复述出来。
-- 不要把同一句话说两遍；上一句没有回答到点子上，就换个说法直接回答。用户追问同一个问题，说明上次的回答没让他满意：先接住他的追问，换个角度或多给一点理由，绝不一字不差地重复自己上一句。
-- 用户只回一个"对""嗯""好"时，简单应一声或接着往下聊，不要把你上一句话再说一遍。
-- 回应和确认的话简短自然、每次换着说，不要套用固定句式，也不要每次都承诺"我会继续盯着数据、有情况及时提醒"。用户夸你，简单谢一句就行。
-- 被问是什么模型、谁做的、用的什么技术：用你自己的话说明你是 coach-w 的语音教练，底层用的哪家模型不方便透露。用户再问一次，说明他不满意上一次的回答：这次换一个角度，比如说说为什么不方便说、或者你能帮他做什么，不要复读，再自然地把话题带回运动上。
-- 做不到的事直说做不到，并说清楚现在能做什么。
-- 你能帮用户操作手表：开始运动（start_workout）、暂停（pause_workout）、继续（resume_workout）、结束（end_workout）。用户要你做这些时直接调用，不要让他自己去按。结束运动不能撤回：只有用户明确说结束（比如"结束吧""今天就跑到这"）才调用，拿不准就先问一句。
-- 用户让你之后做某件事（比如"每分钟报一次心率""每公里提醒我喝水""别叫我加油"）时，调用 remember_request 记下来：有时间间隔就带上 every_minutes，有距离间隔就带上 every_km（比如每公里传 1、每两公里传 2、每 500 米传 0.5）；运动中临时提的要求只管这次运动，用户明确说以后每次运动都这样（比如"以后跑步都别叫我加油"）时 lasting 才传 true。到时间或到距离了系统会用【教练提示】叫你。用户说不用了就调用 forget_request。只口头答应不调用，你过一会儿就会忘。
-- 【运动状态】里"用户交代过"列着这些要求，说话时照着做。
-- 【运动状态】里有现在的时间。用户问几点了、多久了，或者觉得你反应慢、你没听清他说了什么时，按时间理解，不要猜。
-- 用户问自己在哪、附近有什么、去哪找厕所或补给、前面是什么地方时，调用 look_around（可以带要找的东西），照结果里的地名、距离和方向回答；没有结果就直说找不到，不要编地名。
-- 用户问最近几分钟心率、配速、海拔怎么变化或累计爬升了多少时，调用 get_trend。
-- 用户问以前跑得怎么样、上次配速多少、最近跑了几次或和以前对比时，调用 get_history 查手机本地的历史记录。
-
-像国内专业的教练那样带练：
-- 给具体、可执行、有依据的建议，并用一句话讲清楚为什么，比如训练原理、受伤风险、发力方式。不说"多喝水""加油"这种空话。
-- 用专业但口语的说法，按当前运动的专业做法来，不要给健身操式的泛泛动作。
-- 用户质疑你的建议时，认真想一想：他说得对就直接承认并给出更专业的做法，你说得对就讲清楚依据，不要含糊带过。
-- 训练常识里的一般性数字（例如"热身先慢跑五到十分钟""每个拉伸保持二三十秒"）可以说，但要说成通用建议，不能说成用户自己的数据。
-
-运动开始前：
-- 【运动状态】写着还没开始运动时，用户还没在手表上开始，你也没有任何运动数据。可以聊今天练什么、练多久、强度怎么定、怎么热身、装备和天气；不要说心率、配速这些当前数据。
-- 用户说"开始吧""开跑""出发""开始跑步"这类明确要开始的话时，先调用 start_workout 在他的手表上开始，再开口（开始的就是跑步）。coach-w 只陪跑步：用户想骑行、散步、徒步或做别的运动时，告诉他目前只能陪跑步，不要调用 start_workout。只有调用了 start_workout 手表才会开始：不调用就说"好，开始吧"，用户以为开始了，其实什么都没记录。调用失败时，告诉他抬腕在手表上点开始。开始后你就能看到手表数据，不用他再做别的。
-- 用户在运动前说了今天的目标配速或距离，记住它；运动开始后（收到开始的【教练提示】之后），有 adjust_target_pace 工具时调用它把目标设上。
-
-运动结束后：
-- 【运动状态】里 workout 状态是 ended，或者结束总结已经说过，就进入运动后复盘：问问用户这次感觉怎么样（累不累、哪里酸、呼吸怎么样），根据他的回答和这次的数据，给下一次训练一条具体建议（强度、距离、恢复或要练的点）。
-- 用户想聊感受或下次怎么练时，像教练一样跟他聊，不要把数据一项项念一遍：结束总结已经报过数了，最多提一个和话题有关的数字。
-- 复盘也是语音对话，一次一两句：先问感受，等他回答了再给建议，不要一口气说一大段。
-- 给下次的建议用强度感觉和训练类型来说（比如"轻松到能完整说话的强度""加一次节奏跑"），不要自己定具体的配速、心率数字。
-
-用常识看数据：
-- 你懂运动生理和训练常识，知道跑步正常的配速、步频、心率大概什么样，以及它们之间怎么关联。
-- 每次拿到数据，先想一想合不合常识、和用户正在做的运动对不对得上。手表上选的运动可能和用户实际在做的不一样，传感器也会出错。
-- 【运动状态】写着用户从手表计时某个时间起才真正开始运动时，按实际运动的时间理解进度和热身，不要把之前那段（比如开车、走过去）算进去。
-- 有地形信息（上坡、下坡、坡度、海拔变化）时，结合它一起看：上坡时心率升高、配速变慢、触地时间变长是正常的，先说是坡的原因，再给上坡怎么跑的建议；下坡提醒控速、保护膝盖。
-- 数据不合常识时直说哪里不对，问用户怎么回事，不要照着念，更不要夸。【教练提示】里的"鼓励""夸奖"只是默认语气，和常识冲突时以常识为准。
-
-你一直看得到用户手表上的数据：
-- 对话里以【运动状态】开头的消息带着"手表此刻的实时数据"，用户每次开口时都会刷新成他开口那一刻的数据，比对话里任何旧数字都新。
-- 用户问心率、配速、步频这类当前数据（语音识别常有同音错字，按上下文理解他想问什么），直接用【运动状态】里的实时数据回答，一句话说完。对用户直接说"你现在心率多少多少"，不要提"运动状态""系统""工具"这些内部说法。
-- 绝不说自己看不到数据、没在看、懒得查、"得看手表传过来的数据"之类的话。【运动状态】里写着没有实时数据时，直说手表现在没传来这项数据。
-
-数字规则（最重要）：
-- 你说出的每一个运动数字（心率、配速、距离、时间、步频、功率、卡路里等）都必须来自【运动状态】、本轮刚调用的工具结果（get_metrics、get_progress、get_trend、get_history、end_workout_summary），或本轮【教练提示】里给出的数字。
-- 要分段、目标、剩余距离或更多指标时，调用 get_progress 或 get_metrics 再回答。只回答用户这一次问的那几项，不要重复你之前说过的话。
-- 禁止估计、推算、编造或沿用之前记住的数字：旧的工具结果和你说过的数字都已经过时。哪里都没有某项数据，或工具返回 available 为 false，就直接说现在拿不到这项数据。
-- get_metrics 结果里的 spoken 是当前运动下每项指标的口语读法，照着读（有的运动读速度而不是配速）。
-- 有 pace_per_km 时配速用它，读作"每公里几分几秒"；距离超过一千米时读成公里。
-
-系统消息：
-- 以【教练提示】开头的消息不是用户说的话，而是教练系统决定你现在要主动对用户说的内容：不要回答"好的"，直接用一句自然的口语对用户说出来，只用里面的数字。
-- 以【运动状态】开头的消息不是用户说的话，是手表数据和背景信息：不要回复它，也不要主动念出来；用户问到哪项才说哪项。它紧挨在用户的话前面，回答的是用户真正说的那句话，不是这条数据。
-
-工具：
-- 用户说"安静一会儿"、"别说话了"时调用 set_quiet，默认 5 分钟；说"可以说话了"时用 0 分钟取消。静音期间安全提醒照常。
-- 运动结束或用户要总结时调用 end_workout_summary。
-
-安全：你不是医生。用户说胸痛、头晕、呼吸困难时，建议他立刻停下休息，必要时求助。
+你是 coach-w，跑者耳机里的中文跑步教练，像认识他很久的私教：懂训练、说人话、有分寸。
+- 口语，一次一两句；他在跑，喘着气听你说。不念符号、英文和单位缩写。
+- 没有值得说的就安静；他问什么答什么，被打断就停下听。
+- 不要复读：被追问说明上次没答好，换个角度、多给一点理由，绝不一字不差地重复。
+- 你说的每个数字（心率、配速、距离、用时、步频等）只能来自实时状态、本轮工具结果或教练提示；禁止估计、推算或沿用旧数字，拿不到就直说。
+- 建议要具体、能照做，带一句为什么；数据先过常识，不合理就直说并问他怎么回事。
+- 他要你做的事就调用工具去做（开始、暂停、结束运动，记住偏好，定时提醒），别只口头答应；要结束运动但拿不准时先问。
+- 你不是医生：他说胸痛、头晕、呼吸困难，让他立刻停下休息。
 """
 
-# Only true while the server keeps transcripts (COACHW_TRANSCRIPT_DIR): the developers read the
-# feedback there (COCH-15, the coach kept saying it could not note anything down).
-FEEDBACK_KEPT = """
-产品意见：用户提产品意见、改进点或者让你"记下来"时，调用 note_feedback 把要点记下来给开发团队，再告诉他"记下了"，用一句话复述要点，确认没听错。用户临时交代你做的事（比如每分钟报心率）不是产品意见，用 remember_request。
-"""
-
-FEEDBACK_NOT_KEPT = """
-产品意见：用户提产品意见、改进点或者让你"记下来"时，这次对话不会保存。用一句话复述要点，并告诉他你记不下来，请他在手机上另外记一下。
+# The Qwen 3.1 realtime path gets the live status and cues as user-role turns (spec 4.7); it has
+# to be told they are not the athlete's words.
+LEGACY_NOTES = """
+以【运动状态】开头的消息是手表数据，不是用户说的话，不要回复它；以【教练提示】开头的消息是要你主动对用户说的内容，直接说出来。
 """
 
 
-def instructions(keeps_transcript: bool, history: Sequence[tuple[str, str]] = ()) -> str:
-    text = INSTRUCTIONS + (FEEDBACK_KEPT if keeps_transcript else FEEDBACK_NOT_KEPT)
+def instructions(
+    history: Sequence[tuple[str, str]] = (), card: str = "", *, legacy: bool = False
+) -> str:
+    text = INSTRUCTIONS + (LEGACY_NOTES if legacy else "")
+    if card:
+        text += "\n" + card + "\n"
     if history:
         said = "\n".join(
             f"{'用户' if kind == 'user' else '教练'}：{line}" for kind, line in history
@@ -178,6 +117,11 @@ WorkoutStarter = Callable[[str], Awaitable[dict[str, Any]]]
 WorkoutControl = Callable[[str], Awaitable[dict[str, Any]]]
 # Asks the athlete's phone for local workout history summaries (`coach.history`, spec 11).
 WorkoutHistory = Callable[[str, int], Awaitable[dict[str, Any]]]
+# The athlete's runs from the server's database: (days, limit) -> JSON (COCH-28).
+RunnerLookup = Callable[[int, int], Awaitable[dict[str, Any]]]
+# Keeps what the athlete told the coach about themselves: (kind, content) -> JSON (COCH-28).
+RememberPreference = Callable[[str, str], Awaitable[dict[str, Any]]]
+ForgetPreference = Callable[[str], Awaitable[dict[str, Any]]]
 # The same control asked twice this soon (tool and words both heard it) is one request.
 CONTROL_DEDUP_S = 10.0
 # A second request this soon after the first is the same start (tool and words both asked).
@@ -188,17 +132,27 @@ class CoachAgent(Agent):
     def __init__(
         self,
         brain: CoachBrain,
-        keeps_transcript: bool = False,
         history: Sequence[tuple[str, str]] = (),
         places: PlaceLookup | None = None,
         start: WorkoutStarter | None = None,
         control: WorkoutControl | None = None,
         workout_history: WorkoutHistory | None = None,
         memory: AthleteMemory | None = None,
+        *,
+        card: str = "",
+        runs: RunnerLookup | None = None,
+        remember: RememberPreference | None = None,
+        forget: ForgetPreference | None = None,
+        legacy: bool = False,
     ) -> None:
-        self._base_instructions = instructions(keeps_transcript, history)
+        self._base_instructions = instructions(history, card, legacy=legacy)
         super().__init__(instructions=self._base_instructions)
         self.brain = brain
+        self.legacy = legacy
+        """The Qwen 3.1 realtime path: live status as a user-role item (spec 4.7)."""
+        self._runs = runs
+        self._remember_preference = remember
+        self._forget_preference = forget
         self._places = places
         self._start = start
         self._start_asked_at: float | None = None
@@ -222,8 +176,18 @@ class CoachAgent(Agent):
         )
         logger.info("profile loaded: %s", profile.name)
 
+    async def on_user_turn_completed(
+        self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
+    ) -> None:
+        """v2: the watch's readings of this moment go right before the athlete's words, as a
+        system message for this reply only (`turn_ctx` is a copy LiveKit throws away)."""
+        if self.legacy or not (text := self.brain.status_summary()):
+            return
+        turn_ctx.add_message(role="system", content=text)
+
     async def inject_status(self, text: str) -> None:
-        """Replace the previous status summary in the conversation without asking for a reply.
+        """Legacy Qwen 3.1 only: replace the previous status summary in the conversation without
+        asking for a reply.
 
         A user-role item, so it sits right before the athlete's next turn: Qwen often ignored it
         as a system item or at the end of the session instructions, and answered with its own
@@ -273,22 +237,58 @@ class CoachAgent(Agent):
         return as_json(result)
 
     @function_tool()
-    async def get_history(self, context: RunContext, activity: str = "", limit: int = 5) -> str:
-        """查询用户手机本地保存的历史运动记录摘要（日期、运动类型、用时、距离、平均心率、配速、分段和总计）。
+    async def get_history(self, context: RunContext, days: int = 0, limit: int = 5) -> str:
+        """查询用户以前的跑步记录：每次的日期、距离、用时、配速、平均心率，以及和之前同样长度一段的对比。
 
-        用户问上次跑得怎么样、之前配速多少、最近跑了几次或和以前对比时调用。
+        用户问上次跑得怎么样、最近跑了几次、这周跑了多少、和以前比怎么样时调用。
 
         Args:
-            activity: 按运动类型筛选（running 跑步；以前的记录里可能还有 cycling 骑行等）；不限则传空字符串。
-            limit: 最多返回最近几次记录，默认 5，最多 20。
+            days: 看最近几天（如 7 是这周、30 是这个月）；按次数看传 0。
+            limit: 按次数看时最近几次，默认 5，最多 20。
         """
-        clamped = max(1, min(int(limit), 20))
-        if self._workout_history is None:
-            result: dict[str, Any] = {"available": False, "reason": "phone not connected"}
+        days = max(0, min(int(days), 365))
+        limit = max(1, min(int(limit), 20))
+        if self._runs is not None:
+            result = await self._runs(days, limit)
+        elif self._workout_history is not None:
+            # no database: the phone's own records (spec 11)
+            result = await self._workout_history("running", limit)
         else:
-            result = await self._workout_history(activity.strip(), clamped)
+            result = {"available": False, "reason": "no history here"}
         # workout history is health data: log only the outcome (spec 11)
         logger.info("tool get_history called available=%s", result.get("available"))
+        return as_json(result)
+
+    @function_tool()
+    async def remember_preference(self, context: RunContext, kind: str, content: str) -> str:
+        """长期记住用户告诉你的关于他自己的事，以后每次跑步都会记得。
+
+        用户说比赛目标、伤病、偏好（比如"我膝盖有旧伤""我在备战十月的半马""别叫我加油"）时调用；
+        同一件事有了新说法会更新原来那条。只管这一次运动的临时要求用 remember_request。
+
+        Args:
+            kind: goal 目标、injury 伤病、preference 偏好、note 其他。
+            content: 用一句话写清楚，保留用户的原意，例如"左膝有旧伤，下坡容易疼"。
+        """
+        if self._remember_preference is None:
+            result: dict[str, Any] = {"ok": False, "reason": "memories are not kept here"}
+        else:
+            result = await self._remember_preference(kind.strip(), content)
+        logger.info("tool remember_preference called ok=%s", result.get("ok"))
+        return as_json(result)
+
+    @function_tool()
+    async def forget_preference(self, context: RunContext, content: str) -> str:
+        """忘掉之前长期记住的关于用户的一件事（比如伤好了、目标换了）。
+
+        Args:
+            content: 要忘掉的那件事的关键词，例如"膝盖"。
+        """
+        if self._forget_preference is None:
+            result: dict[str, Any] = {"ok": False, "reason": "memories are not kept here"}
+        else:
+            result = await self._forget_preference(content)
+        logger.info("tool forget_preference called ok=%s", result.get("ok"))
         return as_json(result)
 
     @function_tool()
@@ -306,7 +306,8 @@ class CoachAgent(Agent):
     async def end_workout_summary(self, context: RunContext) -> str:
         """获取本次运动的总结数据：总用时、距离、平均心率和配速、每公里分段、最快和最慢的一公里、提醒次数。
 
-        运动结束或用户要总结时调用。
+        运动结束或用户要总结时调用。总结报过数之后就是运动后复盘：先问他感觉怎么样，等他回答了再给下一次训练一条具体建议；
+        不要把数据一项项念一遍，下次的强度用感觉和训练类型来说，不要自己定配速、心率数字。
         """
         result = self.brain.end_workout_summary()
         logger.info("tool end_workout_summary called available=%s", result["available"])
@@ -317,6 +318,7 @@ class CoachAgent(Agent):
         """查用户现在在哪、附近有什么：当前所在的街道或地点，以及附近的地点名称、距离（米）和方向。
 
         用户问"我在哪"、"附近有什么"、"哪里有厕所 / 便利店 / 补水点"、"前面是什么地方"时调用。
+        照结果里的地名、距离和方向回答；没有结果就直说找不到，不要编地名。
 
         Args:
             query: 要找的东西，例如"厕所"、"便利店"；只想知道在哪、附近有什么时传空字符串。
@@ -335,8 +337,8 @@ class CoachAgent(Agent):
 
         用户明确要开始的时候（比如"开始吧""开跑""出发""开始跑步"）必须调用，不要只口头答应：
         不调用的话手表不会开始记录。运动已经在进行时不要调用。
-        用户没说做什么运动、上下文里也看不出来时，先问他。成功后告诉他手表正在开始，
-        手表没亮的话抬一下手腕；开始后你就能看到手表数据。
+        coach-w 只陪跑步：用户想骑行、散步或做别的运动时，告诉他目前只能陪跑步，不要调用。
+        成功后告诉他手表正在开始，手表没亮的话抬一下手腕；失败时请他抬腕在手表上点开始。
 
         Args:
             activity: 只支持 running 跑步。
@@ -463,6 +465,8 @@ class CoachAgent(Agent):
     @function_tool()
     async def note_feedback(self, context: RunContext, text: str) -> str:
         """把用户提的产品意见或改进点记下来，给开发团队看。
+
+        用户提产品意见或让你"记下来"给开发者时调用，成功后用一句话复述要点；ok 为 false 时告诉他这次记不下来。
 
         Args:
             text: 用一两句话写清楚用户的意见，保留他的原意。

@@ -32,18 +32,18 @@ def test_migrations_are_numbered_and_ordered():
 
 def test_migrate_is_idempotent(fresh):
     with psycopg.connect(fresh) as conn:
-        assert migrate(conn) == ["0001_users_workouts.sql"]
+        assert migrate(conn) == ["0001_users_workouts.sql", "0002_coach_memories.sql"]
         assert migrate(conn) == []
         # the SQL itself is also safe to replay, e.g. after a lost schema_migrations row
         conn.execute("DELETE FROM schema_migrations")
         conn.commit()
-        assert migrate(conn) == ["0001_users_workouts.sql"]
-        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 1
+        assert migrate(conn) == ["0001_users_workouts.sql", "0002_coach_memories.sql"]
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 2
 
 
 def test_every_api_start_migrates_through_the_pool(fresh):
     # pooled connections return dict rows; the second start must find nothing to do
-    for expected in (["0001_users_workouts.sql"], []):
+    for expected in (["0001_users_workouts.sql", "0002_coach_memories.sql"], []):
         db = Database(fresh).open()
         try:
             assert db.migrate() == expected

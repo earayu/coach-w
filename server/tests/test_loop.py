@@ -17,10 +17,13 @@ class FakeSession:
         self.user_state = "listening"
         self.agent_state = "listening"
         self.replies: list[str] = []
+        self.reply_kinds: list[str] = []
         self.interrupts = 0
 
-    def generate_reply(self, *, user_input):
-        self.replies.append(user_input)
+    def generate_reply(self, **kwargs):
+        [(kind, text)] = kwargs.items()
+        self.reply_kinds.append(kind)
+        self.replies.append(text)
 
     def interrupt(self):
         self.interrupts += 1
@@ -39,7 +42,7 @@ class FakeAgent:
 
 
 class Harness:
-    def __init__(self):
+    def __init__(self, legacy=False):
         self.clock = Clock()
         self.brain = CoachBrain(
             Athlete(str(uuid.uuid4())),
@@ -53,7 +56,9 @@ class Harness:
         async def publish(cue):
             self.published.append(cue)
 
-        self.loop = CoachLoop(self.brain, self.agent, self.session, publish, clock=self.clock)
+        self.loop = CoachLoop(
+            self.brain, self.agent, self.session, publish, clock=self.clock, legacy=legacy
+        )
         self.run = Runner(self.brain.on_frame, self.clock, on_tick=self.step)
 
     def step(self):
@@ -72,9 +77,23 @@ def test_cue_becomes_a_reply_and_a_watch_cue():
     h = Harness()
     h.run.run(3)
     [start] = h.session.replies
-    assert start.startswith("【教练提示】") and "只使用这里给出的数字" in start
+    assert start.startswith("【教练提示】") and "只用这里的数字" in start
+    # v2: a proactive line is an instruction for this reply, not a fake user turn (COCH-28)
+    assert h.session.reply_kinds == ["instructions"]
     [cue] = h.published
     assert cue.kind == "start" and cue.haptic == "start"
+
+
+def test_legacy_qwen_gets_cues_as_user_turns():
+    h = Harness(legacy=True)
+    h.run.run(3)
+    assert h.session.reply_kinds == ["user_input"]
+
+
+def test_v2_core_injects_no_status_into_the_conversation():
+    h = Harness()
+    h.run.run(SUMMARY_EVERY_S * 3)
+    assert h.agent.statuses == []
 
 
 def test_emergency_interrupts_a_speaking_coach():
@@ -96,7 +115,7 @@ def test_nothing_but_emergencies_while_the_coach_thinks():
 
 
 def test_status_summary_is_injected_periodically_when_idle():
-    h = Harness()
+    h = Harness(legacy=True)
     h.run.run(SUMMARY_EVERY_S + 1)
     assert len(h.agent.statuses) == 1
     assert h.agent.statuses[0].startswith("【运动状态")
@@ -109,7 +128,7 @@ def test_status_summary_is_injected_periodically_when_idle():
 
 
 def test_status_is_refreshed_when_the_athlete_starts_speaking():
-    h = Harness()
+    h = Harness(legacy=True)
     h.run.run(20, hr=140)
     asyncio.run(h.loop.athlete_started_speaking())
     assert len(h.agent.statuses) == 1 and "心率 140" in h.agent.statuses[-1]
@@ -171,14 +190,14 @@ def test_status_replaces_the_last_one_and_profiles_do_not_stack():
 
 
 def test_speaking_right_after_start_still_refreshes_status():
-    h = Harness()
+    h = Harness(legacy=True)
     h.run.run(1, hr=148)  # elapsed 1 s < SPEAKING_REFRESH_S (2 s)
     asyncio.run(h.loop.athlete_started_speaking())
     assert len(h.agent.statuses) == 1 and "心率 148" in h.agent.statuses[-1]
 
 
 def test_failed_status_or_profile_update_retries():
-    h = Harness()
+    h = Harness(legacy=True)
     h.run.run(1, hr=145)
     calls = 0
 

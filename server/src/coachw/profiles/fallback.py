@@ -72,18 +72,11 @@ FALLBACK = ActivityProfile(
             ),
         ),
     ),
-    cadence=Cadence(
-        companion_s=300, stable_multiplier=1.5, stable_after_s=300, max_per_minute=2, min_gap_s=15
-    ),
+    cadence=Cadence(max_per_minute=2, min_gap_s=15),
     prompt="""\
-当前运动没有专门的档案，你是陪伴模式：以聊天为主，偶尔关心用户的状态，几乎不纠正。
+当前运动没有专门的档案：用户问才答，几乎不纠正。
 - 只谈心率、用时和消耗的能量（千卡）；不要提距离、配速、速度，这类运动不一定有。
 """,
-    companion_topics=(
-        "问用户现在感觉怎么样。",
-        "简单鼓励用户，陪他聊两句。",
-        "提醒用户注意呼吸，累了可以歇一下。",
-    ),
     default_targets=_defaults,
     start_hint="简短地打个招呼，说你会陪着他，有需要随时说。",
     end_hint="用一句话总结，提醒放松一下，再问用户这次感觉怎么样。",

@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from test_brain import Session
 
 from coachw.agent.coach import CoachAgent
-from coachw.agent.cue_writer import CueWriter
 from coachw.agent.memory import AthleteMemory
 from coachw.coach.requests import MIN_EVERY_M, MIN_EVERY_S, Requests, parse_distance_m
 from coachw.protocol import CuePriority
@@ -58,40 +57,11 @@ def test_the_status_carries_the_time_and_the_requests():
     assert "现在时间" in status and "用户交代过：#1「每公里提醒我喝水」" in status
 
 
-def test_check_ins_only_with_a_writer_and_after_silence():
+def test_no_timed_wake_ups_on_a_quiet_run():
+    # COCH-28: no check-in timer any more; a steady run with nothing to say stays quiet
     s = Session()
-    s.run.run(300, speed=1.5)
-    assert not [d for d in s.deliveries if d.cue.event.kind == "check_in"]
-    s = Session()
-    s.brain.check_in_s = 75
-    s.run.run(300, speed=1.5)
-    checks = [d for d in s.deliveries if d.cue.event.kind == "check_in"]
-    assert checks and all(d.optional for d in checks)
-
-
-def check_in_delivery():
-    s = Session()
-    s.brain.check_in_s = 75
-    s.run.run(300, speed=1.5)
-    return s, next(d for d in s.deliveries if d.cue.event.kind == "check_in")
-
-
-def test_the_writer_may_answer_a_check_in_with_nothing():
-    s, delivery = check_in_delivery()
-
-    async def skip(_system, _prompt):
-        return "SKIP"
-
-    async def line(_system, _prompt):
-        return "上坡了，步子收小一点。"
-
-    async def fail(_system, _prompt):
-        return None
-
-    assert asyncio.run(CueWriter(s.brain, skip).instructions_for(delivery)) is None
-    assert asyncio.run(CueWriter(s.brain, fail).instructions_for(delivery)) is None
-    said = asyncio.run(CueWriter(s.brain, line).instructions_for(delivery))
-    assert "上坡了" in said
+    s.run.run(600, speed=1.5)
+    assert {d.cue.event.kind for d in s.deliveries} <= {"start"}
 
 
 class Clock:
@@ -123,7 +93,7 @@ def test_memory_keeps_lasting_requests_and_recent_workout_ones(tmp_path):
 def test_the_coach_tools_remember_forget_and_note_feedback(tmp_path):
     s = Session()
     memory = AthleteMemory(tmp_path, "athlete-1")
-    agent = CoachAgent(s.brain, keeps_transcript=True, memory=memory)
+    agent = CoachAgent(s.brain, memory=memory)
     ok = json.loads(asyncio.run(agent.remember_request(None, "报心率", every_minutes=1)))
     assert ok["ok"] and ok["every_s"] == 60
     assert [r.text for r in AthleteMemory(tmp_path, "athlete-1").load()] == ["报心率"]
@@ -155,7 +125,7 @@ def test_distance_requests_parse_persist_and_fold_into_splits(tmp_path):
     # Tool infers every_km from text even if the model leaves every_km=0, and persists it.
     s = Session()
     memory = AthleteMemory(tmp_path, "athlete-d")
-    agent = CoachAgent(s.brain, keeps_transcript=True, memory=memory)
+    agent = CoachAgent(s.brain, memory=memory)
     res = json.loads(asyncio.run(agent.remember_request(None, "每公里报心率")))
     assert res["ok"] and res["every_m"] == 1000.0
     loaded = AthleteMemory(tmp_path, "athlete-d").load()
@@ -174,24 +144,3 @@ def test_distance_requests_parse_persist_and_fold_into_splits(tmp_path):
     s2.run.run(200, speed=3.0, hr=150)  # 600m
     reqs = [d for d in s2.deliveries if d.cue.event.kind == "request"]
     assert len(reqs) == 1 and "提醒喝水" in reqs[0].instructions
-
-
-def test_check_in_backs_off_when_athlete_is_silent_and_resets_when_speaking():
-    s = Session()
-    s.brain.check_in_s = 75
-    s.run.run(700, speed=1.5)
-    checks = [d.cue.created_at for d in s.deliveries if d.cue.event.kind == "check_in"]
-    assert len(checks) >= 3
-    gaps = [b - a for a, b in zip(checks, checks[1:], strict=False)]
-    assert gaps[0] >= 150 and gaps[1] >= 300
-
-    # Athlete speaks -> backoff resets back to 75s.
-    s.brain.note_athlete_spoke()
-    spoke_at = s.clock.now
-    s.run.run(100, speed=1.5)
-    after = [
-        d.cue.created_at
-        for d in s.deliveries
-        if d.cue.event.kind == "check_in" and d.cue.created_at > spoke_at
-    ]
-    assert after and after[0] - spoke_at < 90

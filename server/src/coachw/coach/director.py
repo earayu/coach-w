@@ -1,7 +1,9 @@
 """Director: the timeline of one workout (spec 4.3).
 
 Phases and splits come from the profile; milestones (start, each split, half way, last split,
-goal reached, end) and companion chat between them are generic. Every milestone fires once.
+goal reached, end) are generic. Every milestone fires once. Between them the Director says
+nothing: no timed small talk (COCH-28). The coach speaks up for a real reason only (a rule in
+`events.py`, a milestone, a safety alert, a request the athlete made) or when spoken to.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ DATA_LOST_AFTER_S = 30.0
 LATE_START_S = 60.0
 
 MILESTONE_TTL_S = 20.0
-COMPANION_TTL_S = 30.0
 
 
 def _milestone(
@@ -49,7 +50,6 @@ class Director:
     _phase: Phase | None = None
     _splits_seen: int = 0
     _marks_seen: int | None = None
-    _topic: int = 0
 
     @property
     def phase(self) -> Phase | None:
@@ -74,15 +74,7 @@ class Director:
                 current = phase
         return current
 
-    def evaluate(
-        self,
-        state: MetricsState,
-        targets: Mapping[str, float],
-        *,
-        since_spoken_s: float,
-        since_alert_s: float,
-        quiet_backoff: float = 1.0,
-    ) -> list[CoachEvent]:
+    def evaluate(self, state: MetricsState, targets: Mapping[str, float]) -> list[CoachEvent]:
         frame = state.latest
         if frame is None:
             return []
@@ -113,8 +105,6 @@ class Director:
         events += self._split_events(state)
         events += self._time_mark_events(state)
         events += self._goal_events(state, targets)
-        if not events:
-            events += self._companion(state, since_spoken_s, since_alert_s, quiet_backoff)
         return events
 
     # -- milestones ----------------------------------------------------------------------------
@@ -245,37 +235,3 @@ class Director:
                 f"（{say_duration(best.duration_s)}）"
             )
         return f"{self.profile.label}结束了：{'，'.join(parts)}。{self.profile.end_hint}"
-
-    # -- companion -----------------------------------------------------------------------------
-
-    def companion_spoken(self) -> None:
-        """The companion cue was released: the next one takes the next topic. Offers the queue
-        held back or dropped (user speaking, expired) do not use a topic up."""
-        self._topic += 1
-
-    def companion_interval_s(self, since_alert_s: float) -> float:
-        c = self.profile.cadence
-        stable = since_alert_s >= c.stable_after_s
-        return c.companion_s * (c.stable_multiplier if stable else 1.0)
-
-    def _companion(
-        self,
-        state: MetricsState,
-        since_spoken_s: float,
-        since_alert_s: float,
-        quiet_backoff: float = 1.0,
-    ) -> list[CoachEvent]:
-        topics = self.profile.companion_topics
-        if not topics or since_spoken_s < self.companion_interval_s(since_alert_s) * quiet_backoff:
-            return []
-        topic = topics[self._topic % len(topics)]
-        return [
-            CoachEvent(
-                kind="companion",
-                priority=CuePriority.COMPANION,
-                facts=f"已经用时 {say_duration(state.elapsed_s)}。{topic}",
-                cooldown_key="companion",
-                cooldown_s=self.profile.cadence.companion_s / 2,
-                ttl_s=COMPANION_TTL_S,
-            )
-        ]

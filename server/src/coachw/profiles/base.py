@@ -57,12 +57,6 @@ class Phase:
 class Cadence:
     """How often the coach talks (spec 4.5 density)."""
 
-    companion_s: float
-    """Companion chat after this long without any cue."""
-    stable_multiplier: float
-    """Companion interval is stretched by this while nothing needed correcting."""
-    stable_after_s: float
-    """No correction or emergency for this long counts as stable."""
     max_per_minute: int
     """Non-emergency cues released per rolling minute."""
     min_gap_s: float
@@ -93,7 +87,6 @@ class ActivityProfile:
     rules: tuple[Rule, ...]
     cadence: Cadence
     prompt: str
-    companion_topics: tuple[str, ...]
     default_targets: Callable[[Athlete], dict[str, float]]
     describe_targets: Callable[[Mapping[str, float]], list[str]] = lambda _t: []
     tools: tuple[ProfileTool, ...] = ()

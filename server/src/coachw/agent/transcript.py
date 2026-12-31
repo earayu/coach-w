@@ -23,6 +23,7 @@ logger = logging.getLogger("coachw.agent")
 
 CUE_PREFIX = "【教练提示】"
 PLACEHOLDER = re.compile(r"^\s*\[(?:ERROR|工具调用)")
+_NOT_WORDS = re.compile(r"[\s\W_]+")
 # the status summary opens with "【运动状态，仅供参考，不要回复】"
 STATUS_PREFIX = "【运动状态"
 
@@ -30,6 +31,11 @@ STATUS_PREFIX = "【运动状态"
 def transcript_dir(env: dict[str, str] | os._Environ[str] = os.environ) -> Path | None:
     value = env.get("COACHW_TRANSCRIPT_DIR", "").strip()
     return Path(value) if value else None
+
+
+def is_empty_turn(text: str) -> bool:
+    """A transcript without a single word: noise the VAD took for speech."""
+    return not _NOT_WORDS.sub("", text)
 
 
 def classify(role: str | None, text: str) -> str | None:

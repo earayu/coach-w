@@ -1,4 +1,5 @@
-"""Keeps the coach from answering turns nobody said, and from saying the model's placeholders.
+"""Qwen 3.1 realtime only (COCH-28 keeps it out of the v2 core): keeps the coach from answering
+turns nobody said, and from saying the model's placeholders.
 
 Qwen's server VAD ends a "turn" on wind, traffic or breathing too. The transcript then arrives
 empty, but Qwen has already started a reply to it: the coach said "好，收到" or repeated its last
@@ -10,16 +11,13 @@ sometimes answers with a placeholder such as "[ERROR: Failed to create agent for
 from __future__ import annotations
 
 import logging
-import re
 import time
 from collections.abc import Callable
 from typing import Any
 
-from coachw.agent.transcript import PLACEHOLDER
+from coachw.agent.transcript import PLACEHOLDER, is_empty_turn
 
 logger = logging.getLogger("coachw.agent")
-
-_NOT_WORDS = re.compile(r"[\s\W_]+")
 
 # A reply Qwen started on its own this soon before an empty transcript answers that turn.
 AUTO_REPLY_WINDOW_S = 6.0
@@ -34,11 +32,6 @@ RETRY = "【教练提示】你刚才的回答没有发出去。直接回答用�
 
 def is_placeholder(text: str) -> bool:
     return bool(PLACEHOLDER.match(text))
-
-
-def is_empty_turn(text: str) -> bool:
-    """A transcript without a single word: noise the VAD took for speech."""
-    return not _NOT_WORDS.sub("", text)
 
 
 class TurnGuard:
