@@ -42,6 +42,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - audio
         NSMicrophoneUsageDescription: "coach-w uses the microphone so you can talk to your coach during a workout."
@@ -81,6 +82,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         WKBackgroundModes:
           - workout-processing
         NSLocationWhenInUseUsageDescription: "coach-w records your route during outdoor workouts and saves it to Health with the workout."

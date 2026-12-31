@@ -10,7 +10,6 @@ struct SettingsView: View {
 
     @State private var showInviteCode = false
     @State private var copiedAthleteID = false
-    @State private var coachChoices: [CoachChoice] = [.recommended]
     private let runningPage = RunningPageSync.shared
 
     var body: some View {
@@ -80,22 +79,10 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("开始跑步时叫上教练", isOn: $settings.coachJoinsWorkouts)
-                    Picker("教练", selection: $settings.voiceProvider) {
-                        ForEach(coachChoices) { choice in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(choice.title)
-                                Text(choice.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.secondaryText)
-                            }
-                            .tag(choice.id)
-                        }
-                    }
-                    .pickerStyle(.inline)
                 } header: {
                     Text("AI 教练")
                 } footer: {
-                    Text("在手机或手表上开始跑步，教练就自动陪你；跑完陪你聊几句，安静 2 分钟后自己离开。关掉后只由手表记录和震动，需要时在「AI 教练」页点「和教练聊聊」。换教练后，下次接通时生效。")
+                    Text("在手机或手表上开始跑步，教练就自动陪你；跑完陪你聊几句，安静 2 分钟后自己离开。关掉后只由手表记录和震动。换教练在「AI 教练」页左上角的「切换教练」，下次接通时生效。")
                 }
 
                 Section {
@@ -147,20 +134,6 @@ struct SettingsView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
-        .task(id: "\(settings.apiBaseURL.trimmedForSettings)|\(settings.trimmedInviteCode)") {
-            guard settings.isConfigured,
-                  let catalog = try? await TokenClient.fetchProviders(
-                      baseURL: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode
-                  )
-            else {
-                coachChoices = [.recommended]
-                return
-            }
-            coachChoices = catalog.coachChoices
-            // a coach the server no longer offers would only fail to connect
-            let effective = CoachChoice.effectiveID(saved: settings.voiceProvider, in: coachChoices)
-            if effective != settings.voiceProvider { settings.voiceProvider = effective }
-        }
     }
 
     private var runningFooter: String {

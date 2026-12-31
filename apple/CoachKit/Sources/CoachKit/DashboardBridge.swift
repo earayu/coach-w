@@ -16,12 +16,12 @@ public enum DashboardBridge {
     /// literals with `<`, `>`, `&`, U+2028 and U+2029 escaped, so no value can end the string,
     /// the statement or an enclosing `<script>` element.
     public static func authScript(inviteCode: String, athleteID: String, origin: URL) -> String {
-        let originLiteral = jsStringLiteral(CoachSite.root(origin).absoluteString.trimmingSuffix("/"))
+        let originJS = Self.originLiteral(origin)
         let invite = jsStringLiteral(inviteCode.trimmedForSettings)
         let athlete = jsStringLiteral(athleteID)
         return """
         (function () {
-          if (window.location.origin !== \(originLiteral)) { return; }
+          if (window.location.origin !== \(originJS)) { return; }
           Object.defineProperty(window, "__COACHW_AUTH__", {
             value: Object.freeze({ inviteCode: \(invite), athleteId: \(athlete) }),
             writable: false, configurable: false, enumerable: false
@@ -30,10 +30,111 @@ public enum DashboardBridge {
         """
     }
 
+    /// The event fired on `window` when the app hands the page newer cached data.
+    public static let bootDataEvent = "coachw:boot-data"
+
+    /// JavaScript for a document-start `WKUserScript` that puts the cached dashboard
+    /// (`GET /v1/me/dashboard?year=all`, COCH-35) at `window.__COACHW_BOOT_DATA__`, only when the
+    /// page is on the expected origin, so the page can draw at once and refresh behind it.
+    /// Returns nil when `json` is not a JSON object.
+    public static func bootDataScript(json: Data, origin: URL) -> String? {
+        prepareBootData(json: json, origin: origin)?.bootScript
+    }
+
+    /// JavaScript to run on an already loaded page when fresher data arrives: replaces
+    /// `window.__COACHW_BOOT_DATA__` and fires `coachw:boot-data` with the data as `detail`.
+    public static func bootDataUpdateScript(json: Data, origin: URL) -> String? {
+        prepareBootData(json: json, origin: origin)?.updateScript
+    }
+
+    /// Both boot-data scripts for one dashboard, built together so the JSON is parsed, serialized
+    /// and escaped once. Meant to be made off the main thread; installing them is then plain
+    /// string work.
+    public struct PreparedBootData: Equatable, Sendable {
+        /// For a document-start `WKUserScript`.
+        public let bootScript: String
+        /// For `evaluateJavaScript` on a page that is already open.
+        public let updateScript: String
+    }
+
+    /// Nil when `json` is not a JSON object.
+    public static func prepareBootData(json: Data, origin: URL) -> PreparedBootData? {
+        guard let literal = jsJSONLiteral(json) else { return nil }
+        let originJS = originLiteral(origin)
+        return PreparedBootData(
+            bootScript: """
+            (function () {
+              if (window.location.origin !== \(originJS)) { return; }
+              window.__COACHW_BOOT_DATA__ = \(literal);
+            })();
+            """,
+            updateScript: """
+            (function () {
+              if (window.location.origin !== \(originJS)) { return; }
+              var data = \(literal);
+              window.__COACHW_BOOT_DATA__ = data;
+              window.dispatchEvent(new CustomEvent(\(jsStringLiteral(bootDataEvent)), { detail: data }));
+            })();
+            """
+        )
+    }
+
+    static func originLiteral(_ origin: URL) -> String {
+        jsStringLiteral(CoachSite.root(origin).absoluteString.trimmingSuffix("/"))
+    }
+
+    /// A JSON object re-serialized from its parsed form (so the input cannot smuggle anything
+    /// that is not JSON) and escaped like `jsStringLiteral`: safe as a JavaScript expression and
+    /// inside an HTML `<script>` element.
+    static func jsJSONLiteral(_ json: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: json),
+              object is [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        else { return nil }
+        return escapedForScript(String(decoding: data, as: UTF8.self))
+    }
+
     /// Gives pages without the Web Share API a `navigator.share` that hands links to the app;
     /// a page that has it keeps its own. Only a link share goes through: files, or a share without
     /// a `url`, are rejected so the page falls back to `coachwShare` PNGs or a download instead of
     /// the app sharing the dashboard's own address.
+    /// The viewport the embedded dashboard is locked to: no pinch or double-tap zoom.
+    public static let lockedViewport = "width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+
+    /// JavaScript for a document-start `WKUserScript` that makes the page feel like part of the
+    /// app rather than a web page (COCH-35): the viewport is locked to scale 1, text cannot be
+    /// selected (form fields still can), long presses show no callout, and pinch / double-tap
+    /// zoom are swallowed. Ordinary vertical scrolling and horizontal poster carousels still work
+    /// (`touch-action: manipulation` keeps panning and only drops double-tap zoom).
+    public static let appFeelScript = """
+    (function () {
+      var css = "html, body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;"
+        + " -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; touch-action: manipulation; }"
+        + " input, textarea, select, [contenteditable], [contenteditable] * { -webkit-user-select: text; user-select: text; }"
+        + " img, a { -webkit-user-drag: none; -webkit-touch-callout: none; }";
+      var style = document.createElement("style");
+      style.textContent = css;
+      (document.head || document.documentElement).appendChild(style);
+      var content = \(jsStringLiteral(lockedViewport));
+      function lockViewport() {
+        var head = document.head || document.documentElement;
+        var metas = document.querySelectorAll('meta[name="viewport"]');
+        var meta = metas[0];
+        for (var i = 1; i < metas.length; i++) { metas[i].parentNode.removeChild(metas[i]); }
+        if (!meta) { meta = document.createElement("meta"); meta.name = "viewport"; head.appendChild(meta); }
+        if (meta.content !== content) { meta.content = content; }
+      }
+      lockViewport();
+      document.addEventListener("DOMContentLoaded", lockViewport);
+      ["gesturestart", "gesturechange", "gestureend"].forEach(function (name) {
+        document.addEventListener(name, function (event) { event.preventDefault(); }, { passive: false });
+      });
+      document.addEventListener("touchmove", function (event) {
+        if (event.touches && event.touches.length > 1) { event.preventDefault(); }
+      }, { passive: false });
+    })();
+    """
+
     public static let shareFallbackScript = """
     (function () {
       if (typeof navigator.share === "function") { return; }
@@ -54,11 +155,41 @@ public enum DashboardBridge {
     static func jsStringLiteral(_ value: String) -> String {
         // a lone string fragment always encodes
         let data = (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])) ?? Data("\"\"".utf8)
-        var text = String(decoding: data, as: UTF8.self)
+        return escapedForScript(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Escapes the characters that could end an HTML `<script>` element or a JavaScript line in
+    /// JSON text; all of them only ever appear inside JSON strings, where `\uXXXX` means the same.
+    static func escapedForScript(_ json: String) -> String {
+        var text = json
         for (raw, escaped) in [("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029")] {
             text = text.replacingOccurrences(of: raw, with: escaped)
         }
         return text
+    }
+}
+
+/// When fresher boot data reaches an open page (COCH-35). A page that has not finished its first
+/// load may already have run its document-start scripts with older data, so the update waits and
+/// goes out once the load finishes; only the newest one is kept.
+public struct BootDataDelivery: Equatable, Sendable {
+    public private(set) var hasShown = false
+    public private(set) var pending: String?
+
+    public init() {}
+
+    /// New data arrived: the script to run now, or nil when it has to wait for the page.
+    public mutating func update(_ script: String) -> String? {
+        if hasShown { return script }
+        pending = script
+        return nil
+    }
+
+    /// The page finished loading: the waiting update to run, if any.
+    public mutating func pageLoaded() -> String? {
+        hasShown = true
+        defer { pending = nil }
+        return pending
     }
 }
 

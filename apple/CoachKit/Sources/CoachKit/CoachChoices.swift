@@ -25,17 +25,27 @@ public struct CoachChoice: Equatable, Identifiable, Sendable {
     /// Always offered first: whatever the server recommends.
     public static let recommended = CoachChoice(id: "", title: "推荐教练", detail: "自动选当前最稳定的跑步教练")
 
-    /// The choices for the settings list: the recommended coach, then each provider the server
-    /// can actually run (the default one is already "推荐"), numbered in the server's order.
+    /// The choices for the coach picker: the recommended coach, then each provider the server
+    /// can actually run (the default one is already "推荐"). Named for how they coach: 深度教练
+    /// (speech → text → speech, steadier answers) or 极速教练 (speech-to-speech, quickest replies);
+    /// a second coach of the same style gets a number.
     public static func list(providers: [VoiceProviderInfo], defaultID: String) -> [CoachChoice] {
         var choices = [recommended]
-        var number = 1
+        var seen: [String: Int] = [:]
         for provider in providers where provider.configured && provider.id != defaultID {
-            number += 1
-            let detail = provider.kind == "pipeline" ? "回答更稳，接话稍慢一点" : "边跑边聊，接话最快"
-            choices.append(CoachChoice(id: provider.id, title: "跑步教练 \(number)", detail: detail))
+            let deep = provider.kind == "pipeline"
+            let base = deep ? "深度教练" : "极速教练"
+            let count = (seen[base] ?? 0) + 1
+            seen[base] = count
+            let detail = deep ? "想得更深，回答更稳，接话稍慢一点" : "边跑边聊，接话最快"
+            choices.append(CoachChoice(id: provider.id, title: count == 1 ? base : "\(base) \(count)", detail: detail))
         }
         return choices
+    }
+
+    /// The title to show for the saved choice; the recommended coach when it is not offered.
+    public static func title(for saved: String, in choices: [CoachChoice]) -> String {
+        choices.first { $0.id == effectiveID(saved: saved, in: choices) }?.title ?? recommended.title
     }
 
     /// The saved choice if the server still offers it, otherwise the recommended coach, so a

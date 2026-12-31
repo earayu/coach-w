@@ -12,7 +12,7 @@ private let providers = [
 @Test func listsRecommendedThenConfiguredOthers() {
     let choices = CoachChoice.list(providers: providers, defaultID: "qwen")
     #expect(choices.map(\.id) == ["", "openrouter", "gemini"])
-    #expect(choices.map(\.title) == ["推荐教练", "跑步教练 2", "跑步教练 3"])
+    #expect(choices.map(\.title) == ["推荐教练", "深度教练", "极速教练"])
     #expect(choices[1].detail.contains("稳"))
     #expect(choices[2].detail.contains("快"))
 }
@@ -37,4 +37,18 @@ private let providers = [
     #expect(CoachChoice.effectiveID(saved: "openai", in: choices) == "")
     #expect(CoachChoice.effectiveID(saved: "qwen", in: choices) == "")
     #expect(CoachChoice.effectiveID(saved: "", in: choices) == "")
+}
+
+@Test func sameStyleCoachesAreNumbered() {
+    let more = providers + [VoiceProviderInfo(id: "grok", kind: "realtime", configured: true)]
+    let choices = CoachChoice.list(providers: more, defaultID: "qwen")
+    #expect(choices.map(\.title) == ["推荐教练", "深度教练", "极速教练", "极速教练 2"])
+}
+
+@Test func titleFollowsTheSavedChoice() {
+    let choices = CoachChoice.list(providers: providers, defaultID: "qwen")
+    #expect(CoachChoice.title(for: "openrouter", in: choices) == "深度教练")
+    #expect(CoachChoice.title(for: "", in: choices) == "推荐教练")
+    // a coach the server dropped reads as the recommended one it falls back to
+    #expect(CoachChoice.title(for: "openai", in: choices) == "推荐教练")
 }

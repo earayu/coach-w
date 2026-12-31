@@ -20,6 +20,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let mirror = MirrorReceiver.shared, voice = VoiceSession.shared, recorder = WorkoutRecorder.shared
         let settings = AppSettings.shared
         mirror.install()
+        // read the cached dashboard and refresh it in the background before the first frame
+        // asks for it (COCH-35)
+        DashboardDataStore.shared.use(settings)
+        CoachCatalog.shared.refresh(settings)
         // HealthKit may have launched us in the background for a new run (spec 11.1)
         RunningPageSync.shared.install(settings: settings)
         // the coach dot on the watch (spec 7.6): on every change, at each workout start, and on
