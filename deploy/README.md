@@ -121,7 +121,7 @@ python3 -c "import json;a,b=(json.load(open(f'/root/{n}.json'))['data']['workout
 shred -u /root/before.json /root/after.json
 ```
 
-The owner is the single athlete in `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` (or `--athlete-id`). Exit code 1 means some files did not parse; they are counted, not imported. Once the comparison prints `True`, the `running_page` volume can be archived.
+The owner is the single athlete in `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` (or `--athlete-id`), bound to their invite name: the only name in `COACHW_INVITES`, otherwise pass `--invite-name <name>` (the name part of the owner's `code:name:minutes` entry) to both commands. From then on only that invite can read or change the owner's data through the API. Exit code 1 means some files did not parse; they are counted, not imported. Once the comparison prints `True`, the `running_page` volume can be archived.
 
 ## Not done yet
 

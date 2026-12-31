@@ -37,7 +37,7 @@ from pydantic import (
 
 from coachw.api.invites import InviteBook
 from coachw.session import parse_athlete_id
-from coachw.workouts.store import WorkoutStore
+from coachw.workouts.store import WorkoutStore, WrongInvite
 
 logger = logging.getLogger("coachw.api.running_page")
 
@@ -277,7 +277,8 @@ def running_page_router(
             athlete_id = parse_athlete_id(req.athlete_id)
         except ValueError:
             raise HTTPException(422, "athlete_id must be a UUID") from None
-        if invites.find(req.invite_code) is None:
+        invite = invites.find(req.invite_code)
+        if invite is None:
             logger.info("running_page rejected: unknown invite code athlete_id=%s", athlete_id)
             raise HTTPException(401, "unknown invite code")
         if athlete_id not in settings.allowed_athlete_ids:
@@ -285,7 +286,13 @@ def running_page_router(
             raise HTTPException(403, "this athlete may not publish to running_page")
 
         workouts = [w.model_dump(mode="json", exclude_none=True) for w in req.workouts]
-        counts = await asyncio.to_thread(store.merge, athlete_id, workouts)
+        try:
+            counts = await asyncio.to_thread(store.merge, athlete_id, invite.name, workouts)
+        except WrongInvite:
+            logger.info(
+                "running_page rejected: athlete bound to another invite athlete_id=%s", athlete_id
+            )
+            raise HTTPException(403, "this athlete belongs to another invite") from None
         if counts["created"] or counts["updated"]:
             trigger.changed()
         sync_requested = req.trigger_sync and trigger.request()

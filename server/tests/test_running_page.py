@@ -129,6 +129,17 @@ def test_only_allowed_athletes_may_write(client):
     assert export(client).json() == {"data": {"workouts": []}}
 
 
+def test_another_invite_cannot_write_to_a_bound_athlete(client, caplog):
+    caplog.set_level("DEBUG")
+    assert upload(client, [RUN]).status_code == 200  # binds OWNER to Alice's invite
+    # Bob's invite is valid and OWNER is on the allowlist, but OWNER is not Bob's
+    r = upload(client, [run(id="6F1C2B9E-0000-4000-8000-0000000000B0")], code=BOB)
+    assert r.status_code == 403
+    assert [w["id"] for w in export(client).json()["data"]["workouts"]] == [RUN["id"]]
+    for secret in ("Alice", "Bob", ALICE, BOB):
+        assert secret not in caplog.text and secret not in r.text
+
+
 def test_empty_allowlist_lets_nobody_write(database):
     c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=""), database)
     assert upload(c, [RUN]).status_code == 403

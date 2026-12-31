@@ -70,6 +70,7 @@ def test_schema_matches_the_spec(fresh):
     assert users["id"] == ("uuid", "NO")
     assert users["athlete_id"] == ("text", "NO")
     assert users["apple_sub"] == ("text", "YES")
+    assert users["invite_name"] == ("text", "YES")
     assert users["handle"] == ("text", "YES")
     assert users["display_name"] == ("text", "NO")
     assert users["is_public"] == ("boolean", "NO")

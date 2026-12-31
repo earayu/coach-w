@@ -5,6 +5,7 @@ import json
 import uuid
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from coachw.api import migrate_running_page as cli
@@ -38,11 +39,20 @@ def synthetic(n: int) -> list[dict]:
     return out
 
 
+NAME = "owner-invite-name"
+
+
 def args(tmp_path: Path, database_url: str, *more: str) -> list[str]:
     return [
-        *("--data-dir", str(tmp_path), "--athlete-id", OWNER),
+        *("--data-dir", str(tmp_path), "--athlete-id", OWNER, "--invite-name", NAME),
         *("--database-url", database_url, *more),
     ]
+
+
+def invite_of(url: str, athlete: str):
+    with psycopg.connect(url) as conn:
+        row = conn.execute("SELECT invite_name FROM users WHERE athlete_id = %s", (athlete,))
+        return row.fetchone()
 
 
 @pytest.fixture
@@ -75,6 +85,34 @@ def test_imports_112_runs_losslessly_and_idempotently(tmp_path, url, capsys):
         db.close()
     expected = sorted(runs, key=lambda w: (w["start"], w["id"]))
     assert exported == expected
+    assert invite_of(url, OWNER) == (NAME,)
+
+
+def test_binds_rows_that_have_no_invite_yet_and_refuses_another(tmp_path, url, capsys):
+    write_store(tmp_path, synthetic(2))
+    db = Database(url).open()
+    try:
+        db.migrate()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (athlete_id) VALUES (%s)", (OWNER,))
+    finally:
+        db.close()
+    assert cli.main(args(tmp_path, url)) == 0
+    assert invite_of(url, OWNER) == (NAME,)
+    with pytest.raises(SystemExit):  # already bound: someone else's name is refused
+        cli.main(args(tmp_path, url, "--invite-name", "someone-else"))  # the last flag wins
+    assert "another invite" in capsys.readouterr().err
+    assert invite_of(url, OWNER) == (NAME,)
+
+
+def test_invite_name_comes_from_the_invites_when_there_is_one():
+    assert cli.invite_name(" given ", "") == "given"
+    assert cli.invite_name("", "code-000000001:earayu:90") == "earayu"
+    assert cli.invite_name("", "code-000000001:earayu:90,code-000000002:earayu:30") == "earayu"
+    with pytest.raises(ValueError):
+        cli.invite_name("", "code-000000001:earayu:90,code-000000002:friend:30")
+    with pytest.raises(ValueError):
+        cli.invite_name("", "")
 
 
 def test_files_are_left_in_place(tmp_path, url, capsys):
@@ -96,7 +134,8 @@ def test_invalid_files_are_counted_not_imported(tmp_path, url, capsys):
 
 def test_dry_run_writes_nothing(tmp_path, capsys):
     write_store(tmp_path, synthetic(2))
-    assert cli.main(["--data-dir", str(tmp_path), "--athlete-id", OWNER, "--dry-run"]) == 0
+    argv = ["--data-dir", str(tmp_path), "--athlete-id", OWNER, "--invite-name", NAME]
+    assert cli.main([*argv, "--dry-run"]) == 0
     counts = json.loads(capsys.readouterr().out)
     assert counts["valid"] == 2 and counts["created"] == 0
 

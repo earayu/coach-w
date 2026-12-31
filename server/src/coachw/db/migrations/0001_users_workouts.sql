@@ -5,6 +5,9 @@ CREATE TABLE IF NOT EXISTS users (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     -- the phone's athlete id (Settings > 运动者 ID): how today's app is recognised
     athlete_id     TEXT NOT NULL UNIQUE,
+    -- PRIVATE. Name of the invite that first wrote this athlete (COACHW_INVITES): only that
+    -- invite may read or change the athlete's data. Never logged, never returned.
+    invite_name    TEXT,
     -- Sign in with Apple subject, Phase 2
     apple_sub      TEXT UNIQUE,
     -- short name of the public page /u/<handle>

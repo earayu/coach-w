@@ -8,13 +8,15 @@
 
 Both dashboards are built from display columns only (`WorkoutStore.runs`): routes appear as the
 summary line already trimmed by the owner's `privacy_trim_m`. Nothing here returns athlete_id,
-apple_sub or a raw coordinate, and nothing is logged beyond athlete_id.
+apple_sub, the invite name or a raw coordinate, and nothing is logged beyond athlete_id. An
+athlete id answers only to the invite it is bound to (`WrongInvite` → 403); GETs never write.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -29,6 +31,7 @@ from coachw.workouts.store import (
     MAX_TRIM_M,
     HandleTaken,
     WorkoutStore,
+    WrongInvite,
     handle_problem,
 )
 
@@ -85,8 +88,11 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
         # No database: these routes answer 404 like any unknown path.
         return router
 
-    def authenticate(authorization: str, invite_code: str | None, athlete_id: str | None) -> str:
-        """The athlete asking. Bearer tokens (Sign in with Apple, Phase 2) will be read here."""
+    def authenticate(
+        authorization: str, invite_code: str | None, athlete_id: str | None
+    ) -> tuple[str, str]:
+        """(athlete id, invite name) of who is asking. Bearer tokens (Sign in with Apple,
+        Phase 2) will be read here."""
         if authorization.lower().startswith("bearer "):
             raise HTTPException(401, "bearer tokens are not supported yet")
         if not invite_code or not athlete_id:
@@ -95,17 +101,25 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
             athlete = parse_athlete_id(athlete_id)
         except ValueError:
             raise HTTPException(422, "athlete_id must be a UUID") from None
-        if invites.find(invite_code) is None:
+        invite = invites.find(invite_code)
+        if invite is None:
             logger.info("profile rejected: unknown invite code athlete_id=%s", athlete)
             raise HTTPException(401, "unknown invite code")
-        return athlete
+        return athlete, invite.name
+
+    async def as_owner(fn: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return await asyncio.to_thread(fn, *args)
+        except WrongInvite:
+            logger.info("profile rejected: athlete bound to another invite athlete_id=%s", args[0])
+            raise HTTPException(403, "this athlete belongs to another invite") from None
 
     @router.get("/v1/me/profile")
     async def get_profile(
         x_invite_code: Invite = None, x_athlete_id: Athlete = None, authorization: Auth = ""
     ) -> dict[str, Any]:
-        athlete = authenticate(authorization, x_invite_code, x_athlete_id)
-        profile = await asyncio.to_thread(store.profile, athlete)
+        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
+        profile = await as_owner(store.profile, athlete, invite)
         return profile.private()
 
     @router.patch("/v1/me/profile")
@@ -115,7 +129,7 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
         x_athlete_id: Athlete = None,
         authorization: Auth = "",
     ) -> Any:
-        athlete = authenticate(authorization, x_invite_code, x_athlete_id)
+        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
         try:
             body = ProfileChanges.model_validate_json(await request.body())
         except ValidationError as e:
@@ -123,7 +137,7 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
             return JSONResponse({"detail": errors}, status_code=422)
         changes = body.model_dump(include=body.model_fields_set)
         try:
-            profile = await asyncio.to_thread(store.update_profile, athlete, changes)
+            profile = await as_owner(store.update_profile, athlete, invite, changes)
         except HandleTaken:
             raise HTTPException(409, "this handle is taken") from None
         logger.info("profile updated athlete_id=%s fields=%s", athlete, sorted(changes))
@@ -136,9 +150,9 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
         x_athlete_id: Athlete = None,
         authorization: Auth = "",
     ) -> dict[str, Any]:
-        athlete = authenticate(authorization, x_invite_code, x_athlete_id)
+        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
         chosen = _year(year)
-        user_id, profile = await asyncio.to_thread(store.own_user, athlete)
+        user_id, profile = await as_owner(store.own_user, athlete, invite)
         rows = await asyncio.to_thread(store.runs, user_id)
         return dashboard(profile.public(), rows, chosen)
 

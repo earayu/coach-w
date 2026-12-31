@@ -2,9 +2,13 @@
 
 A run usually starts and ends at home. Before a route is shown anywhere, every point within
 `trim_m` of the start or the end is dropped, together with the first and last `trim_m` metres
-along the route, so neither end of what is drawn sits near where the athlete lives. The rest is
-simplified and encoded as a Google encoded polyline (precision 5). The untrimmed route stays in
-the database only to redo this when the athlete changes `privacy_trim_m`; it is never returned.
+along the route. Dropping points is not enough on its own: two kept points on either side of home
+(an 8-shaped run through home, or sparse GPS) would be joined by a line straight across it. So the
+kept points are cut into runs wherever the line between two neighbours comes closer than `trim_m`
+to the start or the end, and only the longest run is shown. Simplifying that run never draws a
+shortcut that comes closer either. The result is encoded as a Google encoded polyline
+(precision 5). The untrimmed route stays in the database only to redo this when the athlete
+changes `privacy_trim_m`; it is never returned.
 """
 
 from __future__ import annotations
@@ -32,15 +36,34 @@ def distance_m(a: LatLon, b: LatLon) -> float:
     return 2 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(h)))
 
 
-def trim_route(points: Sequence[LatLon], trim_m: float) -> list[LatLon]:
-    """The part of a route that may be shown.
+def _local_xy(origin: LatLon, p: LatLon) -> tuple[float, float]:
+    """`p` in metres east and north of `origin` (flat projection, fine at route scale)."""
+    scale = math.radians(1) * EARTH_RADIUS_M
+    east = (p[1] - origin[1]) * scale * math.cos(math.radians(origin[0]))
+    return east, (p[0] - origin[0]) * scale
 
-    Drops the first and last `trim_m` metres along the route and every point closer than
-    `trim_m` to the start or the end, so a loop that passes home again shows nothing there
-    either. Returns [] when less than two points survive. `trim_m <= 0` keeps the route as is.
-    """
-    if trim_m <= 0:
-        return list(points)
+
+def segment_distance_m(p: LatLon, a: LatLon, b: LatLon) -> float:
+    """Shortest distance from `p` to the straight segment a-b, metres."""
+    (ax, ay), (bx, by) = _local_xy(p, a), _local_xy(p, b)
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length2))
+    return math.hypot(ax + t * dx, ay + t * dy)
+
+
+def _clear(a: LatLon, b: LatLon, avoid: Sequence[LatLon], clearance_m: float) -> bool:
+    return all(segment_distance_m(p, a, b) >= clearance_m for p in avoid)
+
+
+def _length_m(points: Sequence[LatLon]) -> float:
+    return sum(distance_m(a, b) for a, b in zip(points, points[1:], strict=False))
+
+
+def safe_runs(points: Sequence[LatLon], trim_m: float) -> list[list[LatLon]]:
+    """The pieces of a route that may be drawn: every point at least `trim_m` from the start and
+    the end and past the first / before the last `trim_m` metres along the route, cut wherever
+    the line between two neighbours passes closer than `trim_m` to the start or the end."""
     if len(points) < 2:
         return []
     start, end = points[0], points[-1]
@@ -48,15 +71,30 @@ def trim_route(points: Sequence[LatLon], trim_m: float) -> list[LatLon]:
     for prev, cur in zip(points, points[1:], strict=False):
         along.append(along[-1] + distance_m(prev, cur))
     total = along[-1]
-    kept = [
-        p
-        for p, s in zip(points, along, strict=True)
-        if s >= trim_m
-        and total - s >= trim_m
-        and distance_m(p, start) >= trim_m
-        and distance_m(p, end) >= trim_m
-    ]
-    return kept if len(kept) >= 2 else []
+    runs: list[list[LatLon]] = []
+    current: list[LatLon] = []
+    for p, s in zip(points, along, strict=True):
+        ok = (
+            s >= trim_m
+            and total - s >= trim_m
+            and distance_m(p, start) >= trim_m
+            and distance_m(p, end) >= trim_m
+        )
+        if current and (not ok or not _clear(current[-1], p, (start, end), trim_m)):
+            runs.append(current)
+            current = []
+        if ok:
+            current.append(p)
+    runs.append(current)
+    return [r for r in runs if len(r) >= 2]
+
+
+def trim_route(points: Sequence[LatLon], trim_m: float) -> list[LatLon]:
+    """The part of a route that may be shown: the longest of `safe_runs`, [] when there is none.
+    `trim_m <= 0` keeps the route as is."""
+    if trim_m <= 0:
+        return list(points)
+    return max(safe_runs(points, trim_m), key=_length_m, default=[])
 
 
 def thin(points: Sequence[LatLon], min_gap_m: float, max_points: int) -> list[LatLon]:
@@ -75,10 +113,16 @@ def thin(points: Sequence[LatLon], min_gap_m: float, max_points: int) -> list[La
     return kept
 
 
-def simplify(points: Sequence[LatLon], tolerance_m: float = SIMPLIFY_TOLERANCE_M) -> list[LatLon]:
-    """Ramer-Douglas-Peucker on a local flat projection; keeps the first and last point. The
-    input is thinned to at most `MAX_SIMPLIFY_INPUT` points first."""
-    points = thin(points, tolerance_m, MAX_SIMPLIFY_INPUT)
+def simplify(
+    points: Sequence[LatLon],
+    tolerance_m: float = SIMPLIFY_TOLERANCE_M,
+    avoid: Sequence[LatLon] = (),
+    clearance_m: float = 0.0,
+) -> list[LatLon]:
+    """Ramer-Douglas-Peucker on a local flat projection; keeps the first and last point. A
+    shortcut that would pass closer than `clearance_m` to a point of `avoid` is split further,
+    so when every segment of the input keeps that clearance, every segment of the output does.
+    Quadratic in the worst case: thin long input first (`summary_polyline` does)."""
     if len(points) < 3:
         return list(points)
     lat0 = math.radians(sum(p[0] for p in points) / len(points))
@@ -95,15 +139,18 @@ def simplify(points: Sequence[LatLon], tolerance_m: float = SIMPLIFY_TOLERANCE_M
     keep = [False] * len(points)
     keep[0] = keep[-1] = True
     stack = [(0, len(points) - 1)]
-    while stack:  # iterative: a 100k-point route would overflow recursion
+    while stack:  # iterative: a long route would overflow recursion
         a, b = stack.pop()
+        if b - a < 2:
+            continue
         far, far_i = 0.0, -1
         for i in range(a + 1, b):
             if (d := offset(i, a, b)) > far:
                 far, far_i = d, i
-        if far > tolerance_m:
-            keep[far_i] = True
-            stack += [(a, far_i), (far_i, b)]
+        if far > tolerance_m or not _clear(points[a], points[b], avoid, clearance_m):
+            split = far_i if far_i > 0 else (a + b) // 2
+            keep[split] = True
+            stack += [(a, split), (split, b)]
     return [p for p, k in zip(points, keep, strict=True) if k]
 
 
@@ -148,9 +195,12 @@ def decode_polyline(encoded: str) -> list[LatLon]:
 def summary_polyline(route: Sequence[LatLon] | None, trim_m: float) -> str | None:
     """What a public or display surface may show of a route: trimmed, simplified, encoded.
     None when there is no route (indoor) or nothing is left after trimming."""
-    if not route:
+    if not route or len(route) < 2:
         return None
-    shown = trim_route(route, trim_m)
+    # thin before cutting, so every line drawn joins two neighbours that `safe_runs` checked
+    points = thin(route, SIMPLIFY_TOLERANCE_M, MAX_SIMPLIFY_INPUT)
+    shown = trim_route(points, trim_m)
     if len(shown) < 2:
         return None
-    return encode_polyline(simplify(shown))
+    ends = (points[0], points[-1]) if trim_m > 0 else ()
+    return encode_polyline(simplify(shown, avoid=ends, clearance_m=max(trim_m, 0)))

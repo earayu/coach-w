@@ -9,6 +9,10 @@ kept twice over, on purpose:
   running_page export and its merge rule behave exactly as the JSON files did (COCH-23).
 
 Every query that feeds a display selects named columns and never `raw_route_json`.
+
+An athlete id is bound to the invite that first wrote it (`users.invite_name`): every later read
+or write must come with the same invite, so someone else's invite code cannot reach a known
+athlete id (`WrongInvite`). Reads never create a row.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ RESERVED_HANDLES = frozenset(
 )
 MAX_DISPLAY_NAME = 40
 MAX_TRIM_M = 1000
+DEFAULT_TRIM_M = 200  # the column default in 0001_users_workouts.sql
 
 Outcome = Literal["created", "updated", "unchanged"]
 
@@ -106,8 +111,16 @@ class Profile:
         return {"handle": self.handle, "display_name": self.display_name}
 
 
+# an athlete nothing has been written for yet: what the database would create
+NEW_PROFILE = Profile(None, "", False, DEFAULT_TRIM_M)
+
+
 class HandleTaken(Exception):
     pass
+
+
+class WrongInvite(Exception):
+    """The athlete id belongs to another invite (or to none, for rows not yet bound)."""
 
 
 # columns a display may read: no raw_route_json, no source_json
@@ -117,6 +130,7 @@ RUN_COLUMNS = (
 )
 KEY_COLUMNS = ("user_id", "external_id")
 PROFILE_COLUMNS = "id, handle, display_name, is_public, privacy_trim_m"
+USER_COLUMNS = f"{PROFILE_COLUMNS}, invite_name"
 
 
 class WorkoutStore:
@@ -126,34 +140,67 @@ class WorkoutStore:
     # --- athletes ---
 
     @staticmethod
-    def _user(conn: Connection, athlete_id: str) -> dict[str, Any]:
-        """The athlete's row, created on first sight."""
+    def _owned(row: Mapping[str, Any] | None, invite_name: str) -> Mapping[str, Any] | None:
+        if row is not None and row["invite_name"] != invite_name:
+            raise WrongInvite
+        return row
+
+    @classmethod
+    def _find(cls, conn: Connection, athlete_id: str, invite_name: str) -> Mapping[str, Any] | None:
+        """The athlete's row, or None; never writes."""
+        row = conn.execute(
+            f"SELECT {USER_COLUMNS} FROM users WHERE athlete_id = %s", (athlete_id,)
+        ).fetchone()
+        return cls._owned(row, invite_name)
+
+    @classmethod
+    def _user(cls, conn: Connection, athlete_id: str, invite_name: str) -> Mapping[str, Any]:
+        """The athlete's row for a write, created (and bound to the invite) on first write."""
         row = conn.execute(
             f"""
-            INSERT INTO users (athlete_id) VALUES (%s)
+            INSERT INTO users (athlete_id, invite_name) VALUES (%s, %s)
             ON CONFLICT (athlete_id) DO UPDATE SET athlete_id = EXCLUDED.athlete_id
-            RETURNING {PROFILE_COLUMNS}
+            RETURNING {USER_COLUMNS}
             """,
-            (athlete_id,),
+            (athlete_id, invite_name),
         ).fetchone()
+        row = cls._owned(row, invite_name)
         assert row is not None
         return row
+
+    def bind(self, athlete_id: str, invite_name: str) -> None:
+        """Bind an athlete to an invite, also when its row has no invite yet. Only for the
+        operator's import (`migrate_running_page`); a request never claims an unbound row."""
+        with self.db.connection() as conn, conn.transaction():
+            row = conn.execute(
+                f"""
+                INSERT INTO users (athlete_id, invite_name) VALUES (%s, %s)
+                ON CONFLICT (athlete_id) DO UPDATE
+                SET invite_name = COALESCE(users.invite_name, EXCLUDED.invite_name)
+                RETURNING {USER_COLUMNS}
+                """,
+                (athlete_id, invite_name),
+            ).fetchone()
+            self._owned(row, invite_name)
 
     @staticmethod
     def _profile(row: Mapping[str, Any]) -> Profile:
         return Profile(row["handle"], row["display_name"], row["is_public"], row["privacy_trim_m"])
 
-    def profile(self, athlete_id: str) -> Profile:
+    def profile(self, athlete_id: str, invite_name: str) -> Profile:
         with self.db.connection() as conn:
-            return self._profile(self._user(conn, athlete_id))
+            row = self._find(conn, athlete_id, invite_name)
+        return self._profile(row) if row else NEW_PROFILE
 
-    def update_profile(self, athlete_id: str, changes: Mapping[str, Any]) -> Profile:
+    def update_profile(
+        self, athlete_id: str, invite_name: str, changes: Mapping[str, Any]
+    ) -> Profile:
         """Apply validated changes. A new privacy_trim_m redoes every summary_polyline of the
         athlete in the same transaction, so no display ever reads a line cut the old way."""
         allowed = {"handle", "display_name", "is_public", "privacy_trim_m"}
         assert set(changes) <= allowed, set(changes) - allowed
         with self.db.connection() as conn, conn.transaction():
-            user = self._user(conn, athlete_id)
+            user = self._user(conn, athlete_id, invite_name)
             if changes:
                 sets = ", ".join(f"{name} = %({name})s" for name in changes)
                 try:
@@ -192,19 +239,22 @@ class WorkoutStore:
             ).fetchone()
         return (row["id"], self._profile(row)) if row else None
 
-    def own_user(self, athlete_id: str) -> tuple[Any, Profile]:
+    def own_user(self, athlete_id: str, invite_name: str) -> tuple[Any, Profile]:
+        """(user id, profile); (None, NEW_PROFILE) for an athlete with nothing stored yet."""
         with self.db.connection() as conn:
-            row = self._user(conn, athlete_id)
-        return row["id"], self._profile(row)
+            row = self._find(conn, athlete_id, invite_name)
+        return (row["id"], self._profile(row)) if row else (None, NEW_PROFILE)
 
     # --- runs ---
 
-    def merge(self, athlete_id: str, workouts: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    def merge(
+        self, athlete_id: str, invite_name: str, workouts: Iterable[Mapping[str, Any]]
+    ) -> dict[str, int]:
         """Upsert HAE workouts by (athlete, id), in one transaction. Optional fields missing
         from a later upload keep their stored value (the rule running_page applies)."""
         counts = {"created": 0, "updated": 0, "unchanged": 0}
         with self.db.connection() as conn, conn.transaction():
-            user = self._user(conn, athlete_id)
+            user = self._user(conn, athlete_id, invite_name)
             for workout in workouts:
                 counts[self._merge_one(conn, user, workout)] += 1
         return counts
@@ -271,6 +321,8 @@ class WorkoutStore:
 
     def runs(self, user_id: Any) -> list[dict[str, Any]]:
         """Every run of one athlete for a dashboard, newest first; display columns only."""
+        if user_id is None:
+            return []
         with self.db.connection() as conn:
             return conn.execute(
                 f"SELECT {RUN_COLUMNS} FROM workouts WHERE user_id = %s"

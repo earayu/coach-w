@@ -14,6 +14,7 @@ from coachw.workouts.privacy import decode_polyline, distance_m
 from coachw.workouts.store import handle_problem
 
 ALICE = "alice-invite-01"
+BOB = "bob-invite-0002"
 OWNER = str(uuid.uuid4())
 OTHER = str(uuid.uuid4())
 
@@ -21,7 +22,7 @@ ENV = {
     "LIVEKIT_API_KEY": "testkey",
     "LIVEKIT_API_SECRET": "testsecret-testsecret-testsecret-0",
     "LIVEKIT_URL": "ws://livekit:7880",
-    "COACHW_INVITES": f"{ALICE}:Alice:30",
+    "COACHW_INVITES": f"{ALICE}:invite-name-alice:30,{BOB}:invite-name-bob:30",
     "RUNNING_PAGE_ALLOWED_ATHLETE_IDS": f"{OWNER},{OTHER}",
 }
 
@@ -87,17 +88,19 @@ def me(athlete=OWNER, code=ALICE) -> dict:
     return {"X-Invite-Code": code, "X-Athlete-Id": athlete}
 
 
-def upload(client, workouts, athlete=OWNER):
+def upload(client, workouts, athlete=OWNER, code=ALICE, status=200):
     r = client.post(
         "/v1/running-page/workouts",
-        json={"invite_code": ALICE, "athlete_id": athlete, "workouts": copy.deepcopy(workouts)},
+        json={"invite_code": code, "athlete_id": athlete, "workouts": copy.deepcopy(workouts)},
     )
-    assert r.status_code == 200, r.text
+    assert r.status_code == status, r.text
+    if status != 200:
+        return r
     return r.json()
 
 
-def patch(client, athlete=OWNER, **body):
-    return client.patch("/v1/me/profile", headers=me(athlete), json=body)
+def patch(client, athlete=OWNER, code=ALICE, **body):
+    return client.patch("/v1/me/profile", headers=me(athlete, code), json=body)
 
 
 def publish(client, handle="alice", athlete=OWNER, **more):
@@ -144,6 +147,56 @@ def test_without_a_database_the_routes_do_not_exist():
     c = TestClient(create_app(ApiSettings.from_env(ENV)))
     assert c.get("/v1/me/profile", headers=me()).status_code == 404
     assert c.get("/v1/u/alice/dashboard").status_code == 404
+
+
+def user_count(database) -> int:
+    with database.connection() as conn:
+        return conn.execute("SELECT count(*) AS n FROM users").fetchone()["n"]
+
+
+def test_another_invite_cannot_reach_a_bound_athlete(client, database):
+    upload(client, RUNS)  # OWNER is bound to Alice's invite
+    publish(client, display_name="Alice")
+    mallory = me(code=BOB)  # a valid invite, someone else's athlete id
+    answers = [
+        client.get("/v1/me/profile", headers=mallory),
+        client.get("/v1/me/dashboard", headers=mallory),
+        client.patch("/v1/me/profile", headers=mallory, json={"privacy_trim_m": 0}),
+        client.patch("/v1/me/profile", headers=mallory, json={"is_public": False}),
+        upload(client, [{**RUNS[0], "id": "run-x"}], code=BOB, status=403),
+    ]
+    assert [r.status_code for r in answers] == [403] * 5
+    for r in answers:
+        assert "invite-name" not in r.text and "Alice" not in r.text and "run-" not in r.text
+    # nothing changed: still public, still trimmed, no extra run
+    assert client.get("/v1/me/profile", headers=me()).json()["privacy_trim_m"] == 200
+    assert client.get("/v1/u/alice/dashboard").json()["summary"]["run_count"] == 4
+
+
+def test_rows_without_an_invite_are_not_claimed_by_requests(client, database):
+    with database.connection() as conn:  # e.g. written before invites were bound
+        conn.execute("INSERT INTO users (athlete_id) VALUES (%s)", (OWNER,))
+    assert client.get("/v1/me/profile", headers=me()).status_code == 403
+    assert patch(client, is_public=True).status_code == 403
+    upload(client, RUNS[:1], status=403)
+
+
+def test_reads_never_create_a_user(client, database):
+    stranger = str(uuid.uuid4())
+    profile = client.get("/v1/me/profile", headers=me(stranger, BOB))
+    assert profile.json() == {
+        "handle": None,
+        "display_name": "",
+        "is_public": False,
+        "privacy_trim_m": 200,
+    }
+    d = client.get("/v1/me/dashboard", headers=me(stranger, BOB)).json()
+    assert d["summary"]["run_count"] == 0 and d["runs"] == [] and d["years"] == []
+    assert user_count(database) == 0
+    # the first write creates the row, bound to that invite
+    assert patch(client, stranger, BOB, display_name="B").status_code == 200
+    assert user_count(database) == 1
+    assert client.get("/v1/me/profile", headers=me(stranger)).status_code == 403
 
 
 # --- profile ---
@@ -347,6 +400,8 @@ def test_public_page_never_leaks_identity(client):
     text = client.get("/v1/u/alice/dashboard").text
     for secret in (OWNER, "athlete_id", "apple_sub", "privacy_trim_m", "is_public", "run-1"):
         assert secret not in text
+    for secret in ("invite_name", "invite-name"):
+        assert secret not in text
 
 
 def test_logs_carry_no_coordinates_or_invites(client, caplog):
@@ -354,6 +409,8 @@ def test_logs_carry_no_coordinates_or_invites(client, caplog):
     upload(client, RUNS)
     publish(client)
     client.get("/v1/me/dashboard", headers=me())
+    client.get("/v1/me/dashboard", headers=me(code=BOB))  # rejected: logged without names
     client.get("/v1/u/alice/dashboard")
-    for secret in (ALICE, "10.0005", "10.018"):
+    assert "another invite" in caplog.text
+    for secret in (ALICE, BOB, "invite-name", "10.0005", "10.018"):
         assert secret not in caplog.text
