@@ -14,6 +14,9 @@ from coachw.agent.coach import (
     cap_farewell,
     instructions,
 )
+from coachw.agent.feedback import FeedbackCatcher
+from coachw.agent.memory import AthleteMemory
+from coachw.agent.voice_start import VoiceStart
 from coachw.agent.worker import (
     AthleteInbox,
     TurnLog,
@@ -21,6 +24,7 @@ from coachw.agent.worker import (
     ask_phone_for_places,
     ask_phone_to_start,
     end_when_cap_reached,
+    handle_athlete_words,
     read_session_meta,
 )
 from coachw.coach.brain import CoachBrain
@@ -302,3 +306,43 @@ def test_start_workout_tool_starts_only_when_no_workout_runs():
 def test_the_coach_starts_the_workout_only_when_asked():
     assert "start_workout" in guidance() and "明确要开始" in guidance()
     assert "只陪跑步" in guidance()
+
+
+def test_handle_athlete_words_runs_voice_start_and_feedback_without_crashing(tmp_path):
+    started: list[str] = []
+    b = brain()
+    memory = AthleteMemory(tmp_path, b.athlete.athlete_id)
+
+    async def start(activity: str) -> dict:
+        started.append(activity)
+        return {"ok": True}
+
+    agent = CoachAgent(b, start=start, memory=memory)
+    tasks: list[object] = []
+
+    async def main():
+        handle_athlete_words(
+            SimpleNamespace(is_final=True, transcript="开始跑步"),
+            brain=b,
+            agent=agent,
+            memory=memory,
+            feedback=FeedbackCatcher(),
+            voice_start=VoiceStart(),
+            run=lambda coro: tasks.append(asyncio.create_task(coro)),
+            now=100.0,
+        )
+        handle_athlete_words(
+            SimpleNamespace(is_final=True, transcript="提一个产品建议：希望配速播报更清楚"),
+            brain=b,
+            agent=agent,
+            memory=memory,
+            feedback=FeedbackCatcher(),
+            voice_start=VoiceStart(),
+            run=lambda coro: tasks.append(asyncio.create_task(coro)),
+            now=200.0,
+        )
+        await asyncio.gather(*tasks)
+
+    asyncio.run(main())
+    assert started == ["running"]
+    assert list((tmp_path / "feedback").glob("*.jsonl"))

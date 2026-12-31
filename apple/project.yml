@@ -13,7 +13,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "15"
+    CURRENT_PROJECT_VERSION: "18"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your runs and routes to show your running stats, and your live metrics so the coach can follow your run."
@@ -24,7 +24,7 @@ packages:
     path: CoachKit
   LiveKit:
     url: https://github.com/livekit/client-sdk-swift
-    exactVersion: 2.19.0
+    exactVersion: 2.21.0
 
 targets:
   CoachW:

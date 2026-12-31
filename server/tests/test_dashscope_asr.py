@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import json
+import logging
+import struct
 
 import aiohttp
 import pytest
@@ -11,10 +13,12 @@ from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 
 from coachw.providers.dashscope_asr import (
     SAMPLE_RATE,
+    SILENCE_WARN_CHUNKS,
     STT,
     ASROptions,
     TranscriptEvents,
     audio_append,
+    pcm16_peak,
     session_update,
 )
 
@@ -190,3 +194,74 @@ def test_a_socket_breaking_mid_stream_is_a_connection_error():
         await stream.aclose()
 
     asyncio.run(main())
+
+
+def test_pcm16_peak_measures_silence_and_speech():
+    assert pcm16_peak(b"") == 0
+    assert pcm16_peak(b"\x00\x00" * 160) == 0
+    assert pcm16_peak(struct.pack("<3h", -500, 1200, -32768)) == 32768
+
+
+def test_48khz_audio_frames_are_resampled_to_16khz_100ms_chunks():
+    async def main():
+        ws = FakeWS()
+
+        async def connect(timeout):
+            return ws
+
+        recognizer = STT(ASROptions(api_key="k"), connect=connect)
+        stream = recognizer.stream(conn_options=APIConnectOptions(max_retry=0))
+        # iOS LiveKit sends 48 kHz mono 20 ms frames (960 samples each)
+        samples_20ms = 48000 // 50
+        tone = struct.pack(f"<{samples_20ms}h", *([2000] * samples_20ms))
+        for _ in range(18):  # 360 ms -> >= 3 chunks of 100 ms at 16 kHz
+            stream.push_frame(rtc.AudioFrame(tone, 48000, 1, samples_20ms))
+        assert await final_text(stream) == "开始吧"
+        await stream.aclose()
+        chunks = [base64.b64decode(m["audio"]) for m in ws.sent[1:]]
+        assert len(chunks) >= 3
+        assert all(len(c) == SAMPLE_RATE // 10 * 2 for c in chunks)
+        assert any(pcm16_peak(c) > 0 for c in chunks)
+
+    asyncio.run(main())
+
+
+def test_pure_digital_silence_logs_a_warning_once(caplog):
+    async def main():
+        class SilentWS(FakeWS):
+            async def send_str(self, raw: str) -> None:
+                msg = json.loads(raw)
+                self.sent.append(msg)
+                appended = sum(1 for m in self.sent if m["type"] == "input_audio_buffer.append")
+                if appended == SILENCE_WARN_CHUNKS + 2:
+                    self.inbox.put_nowait(
+                        aiohttp.WSMessage(
+                            aiohttp.WSMsgType.TEXT,
+                            ev(
+                                "conversation.item.input_audio_transcription.completed",
+                                transcript="测试语音",
+                            ),
+                            None,
+                        )
+                    )
+
+        ws = SilentWS()
+
+        async def connect(timeout):
+            return ws
+
+        recognizer = STT(ASROptions(api_key="k"), connect=connect)
+        stream = recognizer.stream(conn_options=APIConnectOptions(max_retry=0))
+        silence = b"\x00\x00" * (SAMPLE_RATE // 10)  # 100 ms
+        for _ in range(SILENCE_WARN_CHUNKS + 2):
+            stream.push_frame(rtc.AudioFrame(silence, SAMPLE_RATE, 1, SAMPLE_RATE // 10))
+        assert await final_text(stream) == "测试语音"
+        await stream.aclose()
+
+    with caplog.at_level(logging.INFO, logger="coachw.agent"):
+        asyncio.run(main())
+    warnings = [r.message for r in caplog.records if "pure digital silence" in r.message]
+    assert len(warnings) == 1
+    assert "asr final transcript chars=4" in caplog.text
+    # spec 11: never log spoken words
+    assert "测试语音" not in caplog.text
