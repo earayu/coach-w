@@ -22,6 +22,9 @@ struct RootTabView: View {
     @State private var tab: Tab = .data
     /// The account before an edit in Settings started, until the change settles.
     @State private var lastAccountKey: String?
+    /// The first ten seconds after a brand-new sign-in (COCH-50).
+    @State private var guide = FirstRunGuide(isCompleted: UserDefaults.standard.bool(forKey: FirstRunGuide.defaultsKey))
+    private let runningPage = RunningPageSync.shared
 
     var body: some View {
         Group {
@@ -30,10 +33,30 @@ struct RootTabView: View {
                 WelcomeView(settings: settings)
                     .transition(.opacity)
             } else {
+                // the tabs stay underneath the guide, so the dashboard is warm when it lifts
                 tabs
+                    .overlay {
+                        if showsGuide {
+                            HealthOnboardingView(phase: guide.phase) {
+                                diag("phone-ui", "first-run connect health tapped")
+                                send(.connectTapped)
+                            } onSkip: {
+                                diag("phone-ui", "first-run guide skipped")
+                                send(.skipped)
+                            }
+                            .transition(.opacity)
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.4), value: showsGuide)
             }
         }
         .animation(.easeInOut(duration: 0.3), value: showsWelcome)
+        // decided at once for a returning runner: no wait, no flash (COCH-50)
+        .onAppear { send(.account(guideFacts)) }
+        .onChange(of: settings.isConfigured) { _, _ in send(.account(guideFacts)) }
+        .onChange(of: runningPage.guideProgress) { _, progress in
+            if let progress { send(.progress(progress)) }
+        }
         .onChange(of: accountKey) { old, _ in
             lastAccountKey = lastAccountKey ?? old
         }
@@ -87,6 +110,49 @@ struct RootTabView: View {
         }
         .onChange(of: isWorkingOut) { _, working in
             if working { tab = .coach }
+        }
+    }
+
+    // MARK: First-run guide
+
+    /// Never over a workout in progress: the coach tab comes first.
+    private var showsGuide: Bool { guide.isPresented && !isWorkingOut }
+
+    /// What decides the guide without asking HealthKit: any run already on this phone, or sync
+    /// already on, means a returning runner.
+    private var guideFacts: FirstRunGuide.Facts {
+        FirstRunGuide.Facts(
+            isSignedIn: settings.isConfigured,
+            hasLocalRuns: runningPage.syncedCount > 0 || !store.records.isEmpty,
+            syncEnabled: runningPage.isEnabled
+        )
+    }
+
+    private func send(_ event: FirstRunGuide.Event) {
+        for effect in guide.handle(event) {
+            switch effect {
+            case .checkHealthAccess:
+                Task {
+                    let needed = await runningPage.healthAccessNeeded()
+                    send(.healthAccess(needsRequest: needed))
+                }
+            case .connectHealth:
+                Task {
+                    await runningPage.connectHealth()
+                    send(runningPage.lastError == nil ? .syncFinished(runs: runningPage.syncedCount) : .syncFailed)
+                }
+            case .markCompleted:
+                UserDefaults.standard.set(true, forKey: FirstRunGuide.defaultsKey)
+                diag("phone-ui", "first-run guide completed")
+            case .showDataTab:
+                tab = .data
+                DashboardDataStore.shared.refresh(settings, force: true)
+            case .endCelebrationLater:
+                Task {
+                    try? await Task.sleep(for: FirstRunGuide.celebration)
+                    send(.celebrationEnded)
+                }
+            }
         }
     }
 

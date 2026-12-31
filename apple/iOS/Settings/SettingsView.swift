@@ -93,20 +93,24 @@ struct SettingsView: View {
                         Label("分享诊断日志", systemImage: "square.and.arrow.up")
                     }
                 } header: {
-                    Text("帮助")
+                    Text("客服与诊断")
                 } footer: {
                     Text("上面是这台手机的随机编号，不含姓名，联系客服时点按复制。诊断日志只记录按钮和连接状态，不含心率、位置和聊天内容。")
                 }
 
+                // App Store Guideline 3.1.2 / 5.1.1: support, privacy and terms in one place (COCH-50)
                 Section {
+                    Link(destination: LegalLinks.support) {
+                        Label("帮助与支持", systemImage: "questionmark.circle")
+                    }
                     Link(destination: LegalLinks.privacyPolicy) {
                         Label("隐私政策", systemImage: "hand.raised")
                     }
                     Link(destination: LegalLinks.termsOfUse) {
-                        Label("使用条款", systemImage: "doc.text")
+                        Label("服务条款", systemImage: "doc.text")
                     }
                 } header: {
-                    Text("关于")
+                    Text("关于与帮助")
                 }
 
                 #if DEBUG

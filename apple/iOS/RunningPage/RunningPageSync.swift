@@ -108,6 +108,19 @@ final class RunningPageSync {
         needsHealthAccess = status == .shouldRequest
     }
 
+    /// For the first-run guide (COCH-50): whether HealthKit's access sheet would still appear.
+    func healthAccessNeeded() async -> Bool {
+        await refreshHealthAccess()
+        return needsHealthAccess
+    }
+
+    /// The first-run guide's progress line, in CoachKit's terms.
+    var guideProgress: FirstRunGuide.Progress? {
+        progress.map {
+            FirstRunGuide.Progress(stage: $0.stage == .reading ? .reading : .uploading, done: $0.done, total: $0.total)
+        }
+    }
+
     /// The 「数据」 tab's one button: ask for Health access, keep syncing new runs from now on, and
     /// bring in every past run right away.
     func connectHealth() async {
