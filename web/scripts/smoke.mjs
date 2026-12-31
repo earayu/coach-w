@@ -5,7 +5,8 @@
 // text in the story / poster / KPI blocks, the empty / 404 / no-credential states, the fragment
 // credentials being cleared, and that the poster gallery is already painted — three valid
 // 1080×1920 PNGs on the page without touching any "generate" button (COCH-34) — and repaints on a
-// year switch or a picked run. Screenshots go to artifacts/ (not committed).
+// year switch or a picked run; the App Store pages /terms, /support, /download (COCH-49) and the
+// growth card at the bottom of /u/{handle} (absent from /app/dashboard). Screenshots go to artifacts/ (not committed).
 
 import { createServer } from "node:http";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
@@ -24,6 +25,8 @@ const TOKEN = `${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.
 const runs = makeRuns(112);
 const leaks = [];
 
+// the exact pages deploy/Caddyfile sends to index.html besides /u/* and /app/*
+const STATIC_PAGES = ["/privacy", "/terms", "/support", "/download"];
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 
 function json(res, status, body) {
@@ -44,7 +47,7 @@ const server = createServer(async (req, res) => {
     return json(res, 200, dashboardOf(runs, year, { handle: "demo", display_name: "" }));
   }
   let file = null;
-  if (/^\/(u|app)(\/|$)/.test(url.pathname) || url.pathname === "/privacy") file = join(dist, "index.html");
+  if (/^\/(u|app)(\/|$)/.test(url.pathname) || STATIC_PAGES.includes(url.pathname)) file = join(dist, "index.html");
   else if (url.pathname.startsWith("/web-assets/")) {
     file = normalize(join(dist, url.pathname.slice("/web-assets/".length)));
     if (!file.startsWith(dist)) file = null;
@@ -308,6 +311,109 @@ try {
       await p9.screenshot({ path: join(out, `${vp.name}-privacy-en.png`), fullPage: true });
       results.push({ viewport: vp.name, privacy: res?.status() });
       await p9.close();
+    });
+
+    /** Open one static page in a fresh tab: 200, no overflow, no overlapping text, both languages. */
+    const staticPage = async (path, zh, en, check) => {
+      const p = await context.newPage();
+      p.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      const res = await p.goto(`${base}${path}?lang=zh`);
+      if (res?.status() !== 200) fail(`${vp.name}: ${path} answered ${res?.status()}`);
+      await p.getByRole("heading", { name: zh, level: 1 }).waitFor();
+      const name = path.slice(1);
+      for (const lang of ["zh", "en"]) {
+        if (lang === "en") {
+          await p.getByRole("button", { name: "English" }).click();
+          await p.getByRole("heading", { name: en, level: 1 }).waitFor();
+        }
+        const ov = await overflow(p);
+        if (ov > 0) fail(`${vp.name}: ${path} (${lang}) horizontal overflow ${ov}px`);
+        for (const t of await textProblems(p, ".doc")) fail(`${vp.name} ${path} (${lang}): ${t}`);
+        await p.screenshot({ path: join(out, `${vp.name}-${name}-${lang}.png`), fullPage: true });
+      }
+      const nav = await p.locator(".doc-nav a").evaluateAll((as) => as.map((a) => new URL(a.href).pathname));
+      if (nav.join(" ") !== "/download /privacy /terms /support") {
+        fail(`${vp.name}: ${path} footer links ${nav.join(" ")}`);
+      }
+      if (check) await check(p);
+      results.push({ viewport: vp.name, page: path, status: res?.status() });
+      await p.close();
+    };
+
+    await step("terms of service", () =>
+      staticPage("/terms", "服务条款", "Terms of Service", async (p) => {
+        const text = await p.locator("main").textContent();
+        for (const w of ["auto-renew", "24 hours", "reportaproblem.apple.com"]) if (!text.includes(w)) fail(`${vp.name}: /terms lacks "${w}"`);
+        if ((await p.locator('.privacy-card a[href^="/privacy"]').count()) !== 1) fail(`${vp.name}: /terms has no privacy policy link`);
+      }),
+    );
+
+    await step("support", () =>
+      staticPage("/support", "技术支持", "Support", async (p) => {
+        if ((await p.locator(".faq").count()) !== 5) fail(`${vp.name}: /support does not have five questions`);
+        const mail = await p.locator(".contact-btn").getAttribute("href");
+        if (!mail?.startsWith("mailto:")) fail(`${vp.name}: /support has no contact link (${mail})`);
+      }),
+    );
+
+    await step("download landing page", () =>
+      staticPage("/download", "跑过的每一步，都值得被好好看见", "Every step you run deserves to be seen", async (p) => {
+        await p.getByRole("button", { name: "中文" }).click();
+        if ((await p.locator(".dl-feature").count()) !== 3) fail(`${vp.name}: /download does not show three features`);
+        // live link or "coming soon", whichever lib/site.ts's APP_STORE_URL makes it
+        const store = await p.locator("[data-testid=app-store]").evaluate((el) => ({ state: el.dataset.state, tag: el.tagName, href: el.getAttribute("href"), text: el.textContent }));
+        const live = store.state === "live";
+        if (live ? store.tag !== "A" || !/^https:\/\/apps\.apple\.com\//.test(store.href ?? "") || store.text !== "前往 App Store 下载" : store.tag !== "SPAN" || store.text !== "即将登陆 App Store") {
+          fail(`${vp.name}: /download App Store button is inconsistent ${JSON.stringify(store)}`);
+        }
+        await p.locator("[data-testid=testflight]").waitFor();
+        const og = await p.evaluate(() => Object.fromEntries([...document.querySelectorAll("meta[property^='og:'], meta[name^='twitter:']")].map((m) => [m.getAttribute("property") ?? m.getAttribute("name"), m.content])));
+        for (const k of ["og:title", "og:description", "og:type", "twitter:card"]) if (!og[k]) fail(`${vp.name}: index.html lacks ${k}`);
+        await p.screenshot({ path: join(out, `${vp.name}-download-first-screen.png`) });
+      }),
+    );
+
+    await step("growth card at the bottom of the public page only", async () => {
+      const p = await context.newPage();
+      p.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      await p.goto(`${base}/u/demo`);
+      await p.waitForSelector(".hero .num");
+      const card = p.locator("[data-testid=growth-card]");
+      await card.waitFor();
+      const layout = await p.evaluate(() => {
+        const c = document.querySelector("[data-testid=growth-card]").getBoundingClientRect();
+        const bottomOf = (sel) => Math.max(...[...document.querySelectorAll(sel)].map((e) => e.getBoundingClientRect().bottom));
+        return {
+          top: c.top,
+          above: Math.max(bottomOf(".map-card"), bottomOf(".heatmap, .heat-scroll"), bottomOf(".gallery-card"), bottomOf(".runs")),
+          fixed: getComputedStyle(document.querySelector("[data-testid=growth-card]")).position,
+          href: document.querySelector("[data-testid=growth-card]").getAttribute("href"),
+        };
+      });
+      if (layout.top < layout.above) fail(`${vp.name}: growth card overlaps the page content ${JSON.stringify(layout)}`);
+      if (layout.fixed === "fixed" || layout.fixed === "sticky") fail(`${vp.name}: growth card floats over the page`);
+      if (layout.href !== "/download") fail(`${vp.name}: growth card links to ${layout.href}`);
+      for (const t of await textProblems(p, "[data-testid=growth-card]")) fail(`${vp.name} growth card: ${t}`);
+      await card.scrollIntoViewIfNeeded();
+      await card.screenshot({ path: join(out, `${vp.name}-growth-card.png`) });
+      await p.screenshot({ path: join(out, `${vp.name}-public-bottom.png`) });
+      await card.click();
+      await p.waitForURL(/\/download$/);
+      await p.locator(".dl-headline").waitFor();
+
+      const inApp = await context.newPage();
+      inApp.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      await inApp.addInitScript(([i, a]) => (window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a }), [INVITE, ATHLETE]);
+      await inApp.goto(`${base}/app/dashboard`);
+      await inApp.waitForSelector(".hero .num");
+      await inApp.waitForSelector(".foot");
+      if (await inApp.locator("[data-testid=growth-card]").count()) fail(`${vp.name}: the in-app page shows the download card`);
+      if ((await inApp.locator("main").textContent()).includes("10 秒生成你的专属跑步主页")) fail(`${vp.name}: the in-app page shows download copy`);
+      results.push({ viewport: vp.name, growthCard: layout });
+      await inApp.close();
+      await p.close();
     });
 
     await step("app share bridge gets the poster PNG", async () => {

@@ -2,14 +2,10 @@
 // before signing in. Plain facts about what the app and the server do today; keep it in step
 // with docs/spec.md (11, 11.2) and the account deletion in server/src/coachw/api/auth.py.
 
-import { useEffect, useState } from "preact/hooks";
+import { initialLang, type Lang } from "../lib/site";
+import { DocShell, useLang } from "./DocShell";
 
-export type Lang = "zh" | "en";
-
-interface Section {
-  title: string;
-  points: string[];
-}
+export type { Lang };
 
 interface Copy {
   heading: string;
@@ -119,45 +115,36 @@ export const PRIVACY: Record<Lang, Copy> = {
   },
 };
 
-export function initialLang(search: string, languages: readonly string[]): Lang {
-  const asked = new URLSearchParams(search).get("lang");
-  if (asked === "en" || asked === "zh") return asked;
-  return languages.some((l) => l.toLowerCase().startsWith("zh")) || !languages.length ? "zh" : languages[0].toLowerCase().startsWith("en") ? "en" : "zh";
-}
+export { initialLang };
+
+const TITLES: Record<Lang, string> = { zh: "Coach W · 隐私政策", en: "Coach W · Privacy Policy" };
 
 export function PrivacyPage() {
-  const [lang, setLang] = useState<Lang>(() => initialLang(window.location.search, navigator.languages ?? [navigator.language]));
+  const [lang, setLang] = useLang(TITLES);
   const c = PRIVACY[lang];
-
-  useEffect(() => {
-    document.title = lang === "zh" ? "Coach W · 隐私政策" : "Coach W · Privacy Policy";
-    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-  }, [lang]);
-
   return (
-    <main class="page privacy" lang={lang === "zh" ? "zh-CN" : "en"}>
-      <header class="top">
-        <div class="brand">
-          <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
-            <path d="M6 9l5 14 5-10 5 10 5-14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          COACH <span>W</span>
-        </div>
-        <div class="lang" role="group" aria-label="Language">
-          <button class={`chip ${lang === "zh" ? "on" : ""}`} aria-pressed={lang === "zh"} onClick={() => setLang("zh")}>
-            中文
-          </button>
-          <button class={`chip ${lang === "en" ? "on" : ""}`} aria-pressed={lang === "en"} onClick={() => setLang("en")}>
-            English
-          </button>
-        </div>
-      </header>
+    <DocShell lang={lang} onLang={setLang} kind="privacy">
       <section class="privacy-hero">
         <h1>{c.heading}</h1>
         <p class="muted small">{c.updated}</p>
         <p class="privacy-intro">{c.intro}</p>
       </section>
-      {c.sections.map((s) => (
+      <DocSections sections={c.sections} />
+      <p class="muted small privacy-foot">{c.footer}</p>
+    </DocShell>
+  );
+}
+
+export interface Section {
+  title: string;
+  points: string[];
+}
+
+/** Titled cards of plain sentences: the body of the privacy policy and the terms. */
+export function DocSections({ sections }: { sections: Section[] }) {
+  return (
+    <>
+      {sections.map((s) => (
         <section class="card privacy-card" key={s.title}>
           <h2>{s.title}</h2>
           <ul>
@@ -167,7 +154,6 @@ export function PrivacyPage() {
           </ul>
         </section>
       ))}
-      <p class="muted small privacy-foot">{c.footer}</p>
-    </main>
+    </>
   );
 }
