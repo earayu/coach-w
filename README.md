@@ -27,6 +27,7 @@ Qwen Realtime (DashScope)
 - **Code decides when to speak; the model decides how.** A director, an event engine and a cue queue (priority, cooldown, expiry, "don't talk over the user") pick the moments; the realtime model turns each cue into natural speech.
 - **One core, many activity profiles.** No sport-specific branches outside `profiles/`.
 - **Optional running_page sync.** The owner can publish every run in Apple Health to a [running_page](https://github.com/yihong0618/running_page) site: HealthKit wakes the app after each run, the server keeps the raw route and the site trims each route's start and end before publishing (spec 11.1, `deploy/README.md`).
+- **Running pages.** A public page `/u/{handle}` and an in-app page with yearly totals, a glowing route map, a contribution heatmap, route cards and one-tap 1080×1920 share posters, drawn in the browser from privacy-trimmed routes (spec 11.3, `web/`).
 
 ## Repository
 
@@ -34,14 +35,15 @@ Qwen Realtime (DashScope)
 apple/CoachKit/     Swift package: wire protocol and platform-free logic
 apple/iOS, Watch/   iPhone and watchOS apps (M1)
 server/             Python: coach agent, token API, profiles
+web/                running pages (Preact + Vite), static files served by Caddy
 protocol/fixtures/  canonical wire-protocol samples shared by both sides
-deploy/             docker compose: Caddy, LiveKit, token API, coach agent
+deploy/             docker compose: Caddy (+ web pages), LiveKit, token API, coach agent, PostgreSQL
 docs/               spec and setup checklist
 ```
 
 ## Development
 
-Requires macOS with Xcode (Swift 6) and [uv](https://docs.astral.sh/uv/).
+Requires macOS with Xcode (Swift 6), [uv](https://docs.astral.sh/uv/) and Node 22+ (for `web/`).
 
 ```sh
 ./scripts/check.sh      # every check, run before committing

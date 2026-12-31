@@ -23,8 +23,10 @@ x-server: &server
     LIVEKIT_PUBLIC_URL: wss://${COACHW_DOMAIN:?set COACHW_DOMAIN in deploy/.env}
 
 services:
+  # caddy:2.11.9 plus the static running pages (web/Dockerfile, COCH-27): no Node at run time
   caddy:
-    image: caddy:2.11.9
+    build: ../web
+    image: coachw-caddy:local
     restart: unless-stopped
     network_mode: host
     logging: *logging

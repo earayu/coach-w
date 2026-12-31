@@ -7,3 +7,6 @@ Third-party code incorporated into this repository is listed below with its
 original copyright and license.
 
 (none yet)
+
+web/ is visually inspired by yihong0618/running_page (MIT License) without copying its
+code; see web/THIRD_PARTY_NOTICES.md.

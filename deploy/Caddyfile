@@ -4,7 +4,27 @@
 	handle /v1/* {
 		reverse_proxy 127.0.0.1:8000
 	}
-	# LiveKit signalling (WebSocket) and server API
+	# Running pages (COCH-27): web/ is built into this Caddy image at /srv/web (web/Dockerfile).
+	# Only these exact prefixes are taken; everything else stays with LiveKit below.
+	handle /web-assets/* {
+		# Vite puts content-hashed names under assets/: cache them for good
+		header /web-assets/assets/* Cache-Control "public, max-age=31536000, immutable"
+		uri strip_prefix /web-assets
+		root * /srv/web
+		encode zstd gzip
+		file_server
+	}
+	@pages path /u/* /app/*
+	handle @pages {
+		header Cache-Control "no-cache"
+		header Referrer-Policy "no-referrer"
+		header X-Content-Type-Options "nosniff"
+		root * /srv/web
+		rewrite * /index.html
+		encode zstd gzip
+		file_server
+	}
+	# LiveKit signalling (WebSocket, /rtc), its server API (/twirp) and everything else
 	handle {
 		reverse_proxy 127.0.0.1:7880
 	}

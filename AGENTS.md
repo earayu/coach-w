@@ -41,7 +41,8 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - `server/src/coachw/providers/`：实时模型注册表；`qwen.py` 含 `livekit-plugins-aliyun` 工具调用缺陷的绕行（spec 4.7），升级插件前先跑冒烟
 - `server/src/coachw/api/`：`app.py`（`POST /v1/session`、LiveKit webhook）、`running_page.py`（`/v1/running-page/workouts` 写入 / 只读导出、按运动者和 id 入库、触发 running_page workflow，spec 11.1）、`profiles.py`（`/v1/me/profile`、`/v1/me/dashboard`、公开的 `/v1/u/{handle}/dashboard`，spec 11.2）、`migrate_running_page.py`（旧 JSON 一次导入）、`invites.py`、`quota.py`（每日分钟账本）、`tokens.py`、`config.py`（环境变量）
 - `server/src/coachw/db/`：PostgreSQL 连接池与幂等迁移（`migrations/*.sql`，`python -m coachw.db.migrate`）；`server/src/coachw/workouts/`：`store.py`（入库、合并、导出、个人资料）、`privacy.py`（起终点裁剪 + Google polyline，展示接口只用它）、`dashboard.py`（统计）
-- `deploy/`：docker compose（含 `postgres:16-alpine`）、Caddyfile、`livekit.yaml`（生产）/ `livekit.dev.yaml`（本机）、`.env.example`；`server/Dockerfile`
+- `web/`：跑步主页（spec 11.3，Preact + Vite，静态文件打进 Caddy 镜像 `web/Dockerfile`）。`src/lib/auth.ts`（App 内嵌页凭证：注入的 `window.__COACHW_AUTH__` 或 URL 片段，读完立刻清掉，绝不进 query）、`polyline.ts` / `geo.ts` / `draw.ts`（解码、墨卡托投影、自绘荧光轨迹，无底图）、`poster.ts`（分享海报 PNG）、`components/`；`scripts/fixture.mjs` 合成 112 跑样例，`scripts/smoke.mjs` 无头浏览器冒烟
+- `deploy/`：docker compose（含 `postgres:16-alpine`）、Caddyfile（`check-caddy.sh` 校验路由）、`livekit.yaml`（生产）/ `livekit.dev.yaml`（本机）、`.env.example`；`server/Dockerfile`
 
 ## 不可违背的产品约束
 
@@ -59,6 +60,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - iOS / watchOS：Swift 6、SwiftUI、HealthKit、LiveKit Swift SDK（M2）；工程由 XcodeGen 的 `apple/project.yml` 生成（M1），`.xcodeproj` 不入库
 - 共享 Swift 逻辑：SwiftPM 包 `apple/CoachKit`
 - 服务端：Python 3.12、uv、`livekit-agents` / `livekit-plugins-aliyun` 1.8.10（锁定，传递依赖按 voicelab 验证过的版本约束在 `server/pyproject.toml`）、token API 用 FastAPI
+- Web：Preact 10 + Vite 7 + TypeScript，Node 22+；检查用 ESLint、`tsc`、Vitest、Playwright（Chromium）
 - 检查：Python 用 ruff + pytest；Swift 用 `swift test`
 - 部署：docker compose + Caddy + LiveKit Server v1.13.11
 
@@ -127,6 +129,13 @@ cd server && uv run python tests/e2e/smoke_voice.py --invite dev-invite-code-01
 cd server && uv run python tests/e2e/smoke_coach.py --invite dev-invite-code-01   # M3：主动 cue、coach.cue、打断、工具
 cd server && uv run python tests/e2e/smoke_m4.py --invite dev-invite-code-01      # M4：coach.resume 续接
 cd server && uv run python tests/e2e/smoke_start.py --invite dev-invite-code-01   # 运动前：开场白不报数、说"开始吧"调用 start_workout（spec 7.6）
+
+# 跑步主页（web/）
+cd web && npm ci
+npm run dev                              # /u/<handle>、/app/dashboard；/v1 代理到本机 dev.sh
+npm run check                            # lint + typecheck + 单元测试 + 构建
+npm run smoke                            # 构建后：Chromium 390×844 + 1280×800 冒烟，截图在 web/artifacts/
+./deploy/check-caddy.sh                  # 需要 docker：校验 Caddyfile 与全部路由（CI 跑）
 
 # CoachKit
 cd apple/CoachKit

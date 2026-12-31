@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Check deploy/Caddyfile in the Caddy image built from web/Dockerfile: validate it, then serve it
+# over plain HTTP and check every route. The running pages must not take anything from LiveKit.
+#   ./deploy/check-caddy.sh [image]      (default coachw-caddy:local; needs docker and curl)
+set -euo pipefail
+
+image="${1:-coachw-caddy:local}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+caddyfile="$root/deploy/Caddyfile"
+port=18080
+
+docker run --rm -e COACHW_DOMAIN=coach.example.com -v "$caddyfile:/etc/caddy/Caddyfile:ro" \
+  "$image" caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+
+# ":18080" makes the same site block plain HTTP for any host; the upstreams are absent (502)
+cid="$(docker run -d -e COACHW_DOMAIN=":$port" -p "127.0.0.1:$port:$port" \
+  -v "$caddyfile:/etc/caddy/Caddyfile:ro" "$image")"
+trap 'docker rm -f "$cid" >/dev/null' EXIT
+base="http://127.0.0.1:$port"
+for _ in $(seq 1 50); do
+  curl -s -o /dev/null "$base/u/x" && break
+  sleep 0.2
+done
+
+fail=0
+check() { # path, expected status, [text the body or headers must contain]
+  local out status
+  out="$(curl -s -i "$base$1")"
+  status="$(printf '%s' "$out" | head -1 | awk '{print $2}')"
+  if [ "$status" != "$2" ] || { [ -n "${3:-}" ] && ! printf '%s' "$out" | grep -qi -- "$3"; }; then
+    echo "FAIL $1: status $status, want $2${3:+ with \"$3\"}"
+    fail=1
+  else
+    echo "ok   $1 → $status"
+  fi
+}
+
+check /u/demo 200 '<div id="app">'
+check /u/demo?year=2025 200 'cache-control: no-cache'
+check /app/dashboard 200 '<div id="app">'
+asset="$(curl -s "$base/u/demo" | grep -o '/web-assets/assets/[^"]*\.js' | head -1)"
+check "$asset" 200 'immutable'
+check /web-assets/assets/missing.js 404
+check /v1/me/dashboard 502   # → token API (127.0.0.1:8000)
+check / 502                  # → LiveKit (127.0.0.1:7880)
+check /rtc 502
+check /twirp/livekit.RoomService/ListRooms 502
+check /u 502                 # only /u/* is the web; the bare path stays with LiveKit
+exit "$fail"
