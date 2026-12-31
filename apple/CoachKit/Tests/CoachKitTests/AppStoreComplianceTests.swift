@@ -45,6 +45,27 @@ private func text(_ path: String) throws -> String {
     }
 }
 
+/// Guideline 5.1.2(i) (COCH-54): every way the phone can bring the voice coach goes through the
+/// consent gate, the sheet links the privacy policy, Settings can revoke, and deleting the
+/// account forgets the answer.
+@Test func aiVoiceConsentIsWiredEverywhere() throws {
+    let voice = try text("iOS/Voice/VoiceSession.swift")
+    #expect(voice.contains("AIConsentRecord.isGranted"), "VoiceSession.start must refuse without consent")
+    let sheet = try text("iOS/Settings/AIConsentSheet.swift")
+    for needle in ["LegalLinks.privacyPolicy", "AIConsentCopy.agree", "AIConsentCopy.decline", "ScrollView"] {
+        #expect(sheet.contains(needle), "consent sheet lacks \(needle)")
+    }
+    let content = try text("iOS/ContentView.swift")
+    #expect(content.contains("AIConsentRecord.gate("))
+    #expect(occurrences(of: "voice.start(", in: content) == 1, "ContentView must start the voice through the consent gate")
+    let settings = try text("iOS/Settings/SettingsView.swift")
+    for needle in ["AIConsentCopy.settingsToggle", "AIConsentCopy.settingsSection", "AIConsentRecord.revoke"] {
+        #expect(settings.contains(needle), "settings lacks \(needle)")
+    }
+    let account = try text("iOS/Account/AccountService.swift")
+    #expect(account.contains("AIConsentRecord.revoke(accountKey)"), "deleting the account must forget the consent")
+}
+
 // MARK: Info.plist
 
 @Test func exportComplianceIsDeclaredForBothApps() throws {
@@ -124,6 +145,9 @@ private func text(_ path: String) throws -> String {
     for line in [FirstRunCopy.title, FirstRunCopy.headline, FirstRunCopy.detail, FirstRunCopy.connect, FirstRunCopy.skip,
                  FirstRunCopy.skipWhileSyncing, FirstRunCopy.noRunsYet, FirstRunCopy.noRunsYetDetail] {
         for word in banned where contains(word: word, in: line.lowercased()) { hits.append("FirstRunCopy: \(line)") }
+    }
+    for line in AIConsentCopy.all {
+        for word in banned where contains(word: word, in: line.lowercased()) { hits.append("AIConsentCopy: \(line)") }
     }
     #expect(hits.isEmpty, "\(hits)")
 }

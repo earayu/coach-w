@@ -64,6 +64,8 @@ enum AccountService {
         try AuthAPI.checkDeleted(status: status)
         // the same Apple ID signed up again is a new runner and gets the first-run guide
         FirstRunRecord.forget(accountKey)
+        // and is asked again before AI voice coaching (Guideline 5.1.2(i), COCH-54)
+        AIConsentRecord.revoke(accountKey)
         settings.inviteCode = ""
         let count = await settings.auth.clear()
         await endAccount(settings: settings, count: count)

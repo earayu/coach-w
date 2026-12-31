@@ -152,6 +152,12 @@ final class VoiceSession: NSObject {
             diag("voice", "start ignored: already \(String(describing: status))")
             return
         }
+        // Guideline 5.1.2(i) (COCH-54): no network and no microphone before this account agreed,
+        // whoever asked (a tap, a workout started on the watch, a rejoin after the session cap)
+        guard AIConsentRecord.isGranted(settings.accountKey) else {
+            diag("voice", "start refused: this account has not agreed to AI voice coaching")
+            return
+        }
         micMeter.reset { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.recoverSilentMicrophone()
