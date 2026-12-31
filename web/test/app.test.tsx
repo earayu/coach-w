@@ -118,6 +118,36 @@ describe("pages", () => {
     await click("全部");
     expect(root.textContent).toContain("总计高光");
   });
+
+  it("gives each poster its own object URL and revokes it when the card goes away", async () => {
+    const { dashboardOf, makeRuns } = await import("../scripts/fixture.mjs");
+    setPosterCache(createPosterCache(async () => new Blob(["png"], { type: "image/png" }), { schedule: (t) => t() }));
+    const made: string[] = [];
+    const revoked: string[] = [];
+    const orig = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+    URL.createObjectURL = () => {
+      made.push(`blob:poster-${made.length + 1}`);
+      return made[made.length - 1];
+    };
+    URL.revokeObjectURL = (u: string) => void revoked.push(u);
+    try {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(dashboardOf(makeRuns(112), "all")), { status: 200 })));
+      await mount("/u/demo");
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      const srcs = [...root.querySelectorAll<HTMLImageElement>("[data-testid=poster-img]")].map((i) => i.getAttribute("src"));
+      expect(srcs.length).toBe(3);
+      for (const src of srcs) expect(made).toContain(src);
+      // the URLs on screen are alive
+      for (const src of srcs) expect(revoked).not.toContain(src);
+      await act(async () => render(null, root));
+      expect([...revoked].sort()).toEqual([...made].sort());
+    } finally {
+      URL.createObjectURL = orig.create;
+      URL.revokeObjectURL = orig.revoke;
+    }
+  });
 });
 
 describe("instant open in the app", () => {
@@ -206,5 +236,52 @@ describe("instant open in the app", () => {
     await act(async () => chip.click());
     expect(heroKm()).toBe("42.2");
     expect(root.querySelector(".page.is-loading")).toBeNull();
+  });
+
+  it("shows a skeleton, not last year's posters, while an uncached year loads", async () => {
+    signIn();
+    // the background prefetch of 2026 never answers, so 2026 is not cached when it is picked
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("year=2026") ? new Promise<Response>(() => {}) : new Response(JSON.stringify(dash(88.8)), { status: 200 }))));
+    await mount("/app/dashboard");
+    expect(root.textContent).toContain("我的跑步海报");
+    const chip = [...root.querySelectorAll("button")].find((b) => b.textContent === "2026")!;
+    await act(async () => chip.click());
+    await settle();
+    expect(root.querySelector("button.chip.on")?.textContent).toBe("2026");
+    expect(root.querySelector("[data-testid=year-pending]")).not.toBeNull();
+    expect(root.textContent).not.toContain("我的跑步海报");
+    expect(root.textContent).not.toContain("一键分享 / 保存海报");
+    expect(root.querySelector("[data-testid=auto-poster]")).toBeNull();
+    expect(root.querySelector(".story")).toBeNull();
+    expect(heroKm()).toBeUndefined();
+  });
+
+  it("never lets a late background prefetch overwrite what the foreground fetched", async () => {
+    signIn();
+    const late = pending();
+    let year2026 = 0;
+    // the mock ignores the abort signal, so only the takeover check can stop the stale write
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (!url.includes("year=2026")) return Promise.resolve(new Response(JSON.stringify(dash(88.8)), { status: 200 }));
+        year2026 += 1;
+        return year2026 === 1 ? late.p : Promise.resolve(new Response(JSON.stringify(dash(50.5, 2026)), { status: 200 }));
+      }),
+    );
+    await mount("/app/dashboard");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    expect(year2026).toBe(1); // the prefetch is in flight
+    const chip = [...root.querySelectorAll("button")].find((b) => b.textContent === "2026")!;
+    await act(async () => chip.click());
+    await settle();
+    expect(heroKm()).toBe("50.5");
+    late.resolve(new Response(JSON.stringify(dash(10.1, 2026)), { status: 200 }));
+    await settle();
+    const key = Object.keys(window.localStorage).find((k) => k.endsWith(".2026"))!;
+    expect(JSON.parse(window.localStorage.getItem(key)!).data.summary.total_distance_km).toBe(50.5);
+    expect(heroKm()).toBe("50.5");
   });
 });

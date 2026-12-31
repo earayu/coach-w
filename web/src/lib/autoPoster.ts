@@ -7,11 +7,6 @@ import { paintPoster, posterBlob, type PosterSpec } from "./poster";
 import { runBadge, runQuote, yearQuote, type RunRole } from "./story";
 import type { Dashboard, Run } from "./types";
 
-export interface Rendered {
-  blob: Blob;
-  url: string;
-}
-
 export type Renderer = (spec: PosterSpec) => Promise<Blob>;
 export type Schedule = (task: () => void) => void;
 
@@ -32,50 +27,63 @@ export const canvasRenderer: Renderer = (spec) => {
   return posterBlob(canvas);
 };
 
-/** Everything that changes a poster's pixels, so equal keys can share one PNG. */
-export function posterKey(spec: PosterSpec): string {
-  const tail = `${spec.shareUrl ?? ""}|${spec.quote ?? ""}|${spec.badge ?? ""}`;
-  if (spec.kind === "run") {
-    const p = spec.profile;
-    return `run|${spec.run.id}|${spec.run.distance_m}|${spec.run.duration_s}|${p.display_name}|${p.handle ?? ""}|${tail}`;
+/** cyrb53: a fast 53-bit string hash, so a long drawing input makes a short key. */
+function hash53(str: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
   }
-  const d = spec.dashboard;
-  const s = d.summary;
-  return `year|${d.year}|${s.run_count}|${s.total_distance_m}|${s.total_duration_s}|${d.runs.length}|${d.profile.display_name}|${d.profile.handle ?? ""}|${tail}`;
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/**
+ * Every input that reaches the poster's pixels, so a quiet refresh that only changes, say, a
+ * heart rate or a route repaints it. Run posters: the whole run, the profile and the options.
+ * Year posters: year, summary, profile, heatmap, monthly and every run (routes and dates).
+ */
+export function posterKey(spec: PosterSpec): string {
+  const opts = [spec.shareUrl ?? null, spec.quote ?? null, spec.badge ?? null];
+  const drawn =
+    spec.kind === "run"
+      ? ["run", spec.run, spec.profile, opts]
+      : ["year", spec.dashboard.year, spec.dashboard.summary, spec.dashboard.profile, spec.dashboard.heatmap, spec.dashboard.monthly, spec.dashboard.runs, opts];
+  const json = JSON.stringify(drawn);
+  return `${spec.kind}|${json.length}|${hash53(json)}`;
 }
 
 export interface PosterCache {
-  /** The poster for `spec`, painted once; concurrent asks share the same work. */
-  get(spec: PosterSpec): Promise<Rendered>;
-  /** An already painted poster, without waiting. */
-  peek(spec: PosterSpec): Rendered | undefined;
+  /** The PNG for `spec`, painted once; concurrent asks share the same work. */
+  get(spec: PosterSpec): Promise<Blob>;
+  /** An already painted PNG, without waiting. */
+  peek(spec: PosterSpec): Blob | undefined;
   readonly size: number;
 }
 
 export interface CacheOptions {
   schedule?: Schedule;
   limit?: number;
-  objectUrl?: (b: Blob) => string;
-  revoke?: (url: string) => void;
 }
 
+/**
+ * Holds PNG blobs only, never object URLs: whoever shows a poster makes its own URL and revokes
+ * it when done (PosterGallery), so an eviction can never break an <img> still on screen.
+ */
 export function createPosterCache(render: Renderer, opts: CacheOptions = {}): PosterCache {
   const schedule = opts.schedule ?? scheduleIdle;
   const limit = opts.limit ?? 9;
-  const objectUrl = opts.objectUrl ?? ((b: Blob) => URL.createObjectURL(b));
-  const revoke = opts.revoke ?? ((u: string) => URL.revokeObjectURL(u));
-  const pending = new Map<string, Promise<Rendered>>();
-  const done = new Map<string, Rendered>(); // insertion order = least recently used first
+  const pending = new Map<string, Promise<Blob>>();
+  const done = new Map<string, Blob>(); // insertion order = least recently used first
   let queue: Promise<unknown> = Promise.resolve();
 
-  const remember = (key: string, r: Rendered) => {
+  const remember = (key: string, b: Blob) => {
     done.delete(key);
-    done.set(key, r);
-    while (done.size > limit) {
-      const [oldKey, old] = done.entries().next().value as [string, Rendered];
-      done.delete(oldKey);
-      revoke(old.url);
-    }
+    done.set(key, b);
+    while (done.size > limit) done.delete(done.keys().next().value as string);
   };
 
   return {
@@ -91,12 +99,11 @@ export function createPosterCache(render: Renderer, opts: CacheOptions = {}): Po
       // one poster at a time, each in its own idle slot
       const job = queue.then(
         () =>
-          new Promise<Rendered>((resolve, reject) => {
+          new Promise<Blob>((resolve, reject) => {
             schedule(() => {
               render(spec).then((blob) => {
-                const r = { blob, url: objectUrl(blob) };
-                remember(key, r);
-                resolve(r);
+                remember(key, blob);
+                resolve(blob);
               }, reject);
             });
           }),
@@ -136,11 +143,11 @@ export interface GalleryCard {
   spec: PosterSpec;
 }
 
-/** Fastest pace among outdoor or indoor runs of at least 3 km, other than `exclude`. */
-function fastestRun(runs: Run[], exclude: string | null): Run | null {
+/** The fastest pace among all runs of at least 3 km. */
+export function fastestRun(runs: Run[]): Run | null {
   let best: Run | null = null;
   for (const r of runs) {
-    if (r.id === exclude || r.distance_m < 3000 || !r.avg_pace_s_per_km || r.avg_pace_s_per_km <= 0) continue;
+    if (r.distance_m < 3000 || !r.avg_pace_s_per_km || r.avg_pace_s_per_km <= 0) continue;
     if (!best || r.avg_pace_s_per_km < (best.avg_pace_s_per_km ?? Infinity)) best = r;
   }
   return best;
@@ -152,7 +159,8 @@ function runSpec(run: Run, d: Dashboard, role: RunRole, shareUrl?: string): Post
 
 /**
  * The posters shown without asking: ① the year / all-time poster, ② the picked run (or the latest
- * one), ③ the peak — the farthest run, or the fastest when the farthest is already card ②.
+ * one), ③ the peak — the farthest run, or the fastest when the farthest is already card ②;
+ * no ③ when card ② is also the fastest.
  */
 export function galleryCards(d: Dashboard, selected: Run | null, shareUrl?: string): GalleryCard[] {
   if (!d.summary.run_count) return [];
@@ -172,8 +180,9 @@ export function galleryCards(d: Dashboard, selected: Run | null, shareUrl?: stri
   if (longest && longest.id !== current?.id) {
     cards.push({ id: "peak", title: "最远的一次", spec: runSpec(longest, d, "longest", shareUrl) });
   } else {
-    const fast = fastestRun(d.runs, current?.id ?? null);
-    if (fast) cards.push({ id: "peak", title: "最快的一次", spec: runSpec(fast, d, "fastest", shareUrl) });
+    // the truly fastest run, or no third card: a slower run is never called the fastest
+    const fast = fastestRun(d.runs);
+    if (fast && fast.id !== current?.id) cards.push({ id: "peak", title: "最快的一次", spec: runSpec(fast, d, "fastest", shareUrl) });
   }
   return cards;
 }

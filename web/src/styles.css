@@ -275,3 +275,6 @@ html.in-app .gallery-img { -webkit-touch-callout: default; }
   .sk { animation: none; }
   .page { transition: none; }
 }
+
+/* the chosen year is still loading: content placeholder under the year chips */
+.year-pending { display: grid; gap: 14px; }

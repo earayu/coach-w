@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { posterCache, type GalleryCard } from "../lib/autoPoster";
 import { posterFileName, type PosterSpec } from "../lib/poster";
 import { sharePng } from "../lib/share";
@@ -60,7 +60,7 @@ export function PosterGallery({ cards, active, onActive, onToast }: Props) {
     if (!current || sharing) return;
     setSharing(true);
     try {
-      const { blob } = await posterCache().get(current.spec);
+      const blob = await posterCache().get(current.spec);
       const result = await sharePng(blob, posterFileName(current.spec));
       if (result === "download") onToast("海报已保存；在手机上也可以长按图片存到相册");
     } catch {
@@ -123,25 +123,41 @@ function PosterCard({ card, on, onPick }: { card: GalleryCard; on: boolean; onPi
   );
 }
 
-/** The PNG for `spec`: instantly when it is cached, else once its idle-time paint finishes. */
+/**
+ * An object URL for the PNG of `spec`: instantly when it is cached, else once its idle-time paint
+ * finishes. The cache only holds blobs; this card makes its own URL and revokes it when the poster
+ * changes or the card unmounts, so the URL lives exactly as long as the <img> that shows it.
+ */
 function usePosterUrl(spec: PosterSpec): { url: string | null; failed: boolean } {
   const cache = posterCache();
-  const [state, setState] = useState(() => ({ spec, url: cache.peek(spec)?.url ?? null, failed: false }));
+  const [state, setState] = useState(() => ({ spec, blob: cache.peek(spec) ?? null, failed: false }));
   useEffect(() => {
     let alive = true;
     const hit = cache.peek(spec);
-    setState({ spec, url: hit?.url ?? null, failed: false });
+    setState({ spec, blob: hit ?? null, failed: false });
     if (!hit) {
       cache.get(spec).then(
-        (r) => alive && setState({ spec, url: r.url, failed: false }),
-        () => alive && setState({ spec, url: null, failed: true }),
+        (blob) => alive && setState({ spec, blob, failed: false }),
+        () => alive && setState({ spec, blob: null, failed: true }),
       );
     }
     return () => {
       alive = false;
     };
   }, [spec]);
-  // a new spec this render: show the cached one or the placeholder, never the previous poster
-  if (state.spec !== spec) return { url: cache.peek(spec)?.url ?? null, failed: false };
-  return state;
+  // a new spec this render: the cached one or the placeholder, never the previous poster
+  const current = state.spec === spec;
+  const blob = current ? state.blob : (cache.peek(spec) ?? null);
+
+  const [link, setLink] = useState<{ blob: Blob; url: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!blob) {
+      setLink(null);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    setLink({ blob, url });
+    return () => URL.revokeObjectURL(url);
+  }, [blob]);
+  return { url: blob && link?.blob === blob ? link.url : null, failed: current && state.failed };
 }

@@ -47,20 +47,37 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
   const mapRef = useRef<HTMLElement>(null);
   const galleryRef = useRef<HTMLDivElement>(null);
 
+  // years whose cache the foreground fetch owns: a background prefetch never writes them
+  const foreground = useRef(new Set<Year>());
+  const prefetching = useRef(new Map<Year, AbortController>());
+  // a local copy read during the click, so a cached year switches in the same frame
+  const preread = useRef<{ year: Year; raw: string } | null>(null);
+
   // A year switch drops the picked run: it belongs to the data on screen.
-  const changeYear = useCallback((y: Year) => {
-    setSelected(null);
-    setActive(0);
-    setYear(y);
-  }, []);
+  const changeYear = useCallback(
+    (y: Year) => {
+      setSelected(null);
+      setActive(0);
+      const hit = cache?.read(y);
+      preread.current = hit ? { year: y, raw: hit.raw } : null;
+      if (hit) setData(hit.data);
+      setYear(y);
+    },
+    [cache],
+  );
 
   // stale-while-revalidate: show the local copy of this year at once, fetch quietly, and only
   // re-render when the fresh answer differs
   useEffect(() => {
     const ctrl = new AbortController();
+    // this year is the foreground's now: stop its background prefetch, which must not write over us
+    foreground.current.add(year);
+    prefetching.current.get(year)?.abort();
     let shownRaw: string | null = null;
     if (firstLoad.current && first) {
       shownRaw = first.raw;
+    } else if (preread.current?.year === year) {
+      shownRaw = preread.current.raw;
     } else {
       const hit = cache?.read(year);
       if (hit) {
@@ -69,6 +86,7 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
       }
     }
     firstLoad.current = false;
+    preread.current = null;
     setLoading(!shownRaw);
     setError(null);
     load(year, ctrl.signal)
@@ -102,20 +120,36 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
   }, [year, attempt]);
 
   // after the first fresh answer, fill the other years in idle time so the first switch is instant too
-  const prefetchCtrl = useRef<AbortController | null>(null);
-  useEffect(() => () => prefetchCtrl.current?.abort(), []);
+  // (a year the foreground took over is skipped, and its in-flight answer is dropped, not written)
+  const unmounted = useRef(false);
+  useEffect(
+    () => () => {
+      unmounted.current = true;
+      prefetching.current.forEach((c) => c.abort());
+    },
+    [],
+  );
   const prefetchYears = (years: Year[]) => {
     if (!cache || !years.length) return;
-    const ctrl = new AbortController();
-    prefetchCtrl.current = ctrl;
-    const next = (i: number) => {
-      if (i >= years.length || ctrl.signal.aborted) return;
+    const taken = (y: Year) => unmounted.current || foreground.current.has(y);
+    const next = (i: number): void => {
+      if (i >= years.length || unmounted.current) return;
+      const y = years[i];
+      if (taken(y)) return next(i + 1);
       scheduleIdle(() => {
-        if (ctrl.signal.aborted) return;
-        load(years[i], ctrl.signal)
-          .then((d) => void cache.write(years[i], d))
+        if (taken(y)) return next(i + 1);
+        const ctrl = new AbortController();
+        prefetching.current.set(y, ctrl);
+        load(y, ctrl.signal)
+          .then((d) => {
+            // re-check: the foreground may have taken this year while the request was in flight
+            if (!ctrl.signal.aborted && !taken(y)) cache.write(y, d);
+          })
           .catch(() => undefined)
-          .finally(() => next(i + 1));
+          .finally(() => {
+            prefetching.current.delete(y);
+            next(i + 1);
+          });
       });
     };
     next(0);
@@ -170,7 +204,7 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
     const card = cards.find((c) => c.id === "run");
     if (!card) return;
     try {
-      const { blob } = await posterCache().get(card.spec);
+      const blob = await posterCache().get(card.spec);
       if ((await sharePng(blob, posterFileName(card.spec))) === "download") setToast("海报已保存；在手机上也可以长按图片存到相册");
     } catch {
       setToast("这次没能保存，长按海报图片也可以存到相册");
@@ -189,6 +223,9 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
   const name = data.profile.display_name || (data.profile.handle ? `@${data.profile.handle}` : "我的跑步");
   const yearOptions: Year[] = ["all", ...data.years];
   const empty = data.summary.run_count === 0;
+  // switched to a year that is still on its way: keep the chips, but never show (or let anyone
+  // share) the previous year's story, numbers and posters under the new year's label
+  const pendingYear = String(data.year) !== String(year);
 
   return (
     <main class={`page ${loading ? "is-loading" : ""}`}>
@@ -224,7 +261,7 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
         </nav>
       )}
 
-      {story && !empty && !error && (
+      {story && !empty && !error && !pendingYear && (
         <section class="story" aria-label="跑步故事">
           <p class="story-headline">{story.headline}</p>
           <p class="story-sub muted">{story.subline}</p>
@@ -243,6 +280,8 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
       {error ? (
         // the chosen year failed: never leave another year's numbers under its label
         <Notice kind={error} onRetry={retry} />
+      ) : pendingYear ? (
+        <YearPending />
       ) : empty ? (
         <Notice kind="empty" />
       ) : (
@@ -308,6 +347,21 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
         </div>
       )}
     </main>
+  );
+}
+
+/** The content skeleton under the year chips while the chosen year loads. */
+function YearPending() {
+  return (
+    <div class="year-pending" aria-busy="true" aria-label="加载中" data-testid="year-pending">
+      <div class="sk sk-hero" />
+      <div class="sk-grid">
+        {Array.from({ length: 6 }, (_, i) => (
+          <div class="sk sk-card" key={i} />
+        ))}
+      </div>
+      <div class="sk sk-map" />
+    </div>
   );
 }
 
