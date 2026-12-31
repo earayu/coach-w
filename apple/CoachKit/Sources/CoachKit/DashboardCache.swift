@@ -1,21 +1,26 @@
 import CryptoKit
 import Foundation
 
-/// Who a cached dashboard belongs to: the install's athlete id and the invite code it was read
-/// with. Another invite code is another account, so its cache never shows up for this one.
-/// Only a hash of the invite code is kept on disk.
+/// Who a cached dashboard belongs to: the server it came from, the install's athlete id and the
+/// invite code it was read with. Another server or invite code is another account, so its cache
+/// never shows up for this one. Only a hash of the invite code is kept on disk.
 public struct DashboardCacheOwner: Equatable, Sendable {
+    /// Scheme, host and port of the site, e.g. `https://coach.apemind.ai`.
+    public let origin: URL
     public let athleteID: String
     public let inviteFingerprint: String
 
-    public init(athleteID: String, inviteCode: String) {
+    public init(site: URL, athleteID: String, inviteCode: String) {
+        origin = CoachSite.root(site)
         self.athleteID = athleteID
         let digest = SHA256.hash(data: Data(inviteCode.trimmedForSettings.utf8))
         inviteFingerprint = digest.map { String(format: "%02x", $0) }.joined()
     }
 
     /// No account to cache for: nothing is read or written.
-    public var isEmpty: Bool { athleteID.isEmpty || inviteFingerprint == Self.emptyInvite }
+    public var isEmpty: Bool {
+        athleteID.isEmpty || inviteFingerprint == Self.emptyInvite || origin.host == nil
+    }
 
     private static let emptyInvite = SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined()
 }
@@ -30,7 +35,7 @@ public struct DashboardCache: Sendable {
     public static let fileName = "dashboard_cache.json"
     /// A whole-history dashboard is a few hundred KB; anything far bigger is not one.
     public static let maxBytes = 8 * 1024 * 1024
-    static let version = 1
+    static let version = 2
 
     public let fileURL: URL
 
@@ -52,7 +57,8 @@ public struct DashboardCache: Sendable {
             clear()
             return nil
         }
-        guard file["athleteId"] as? String == owner.athleteID,
+        guard file["origin"] as? String == owner.origin.absoluteString,
+              file["athleteId"] as? String == owner.athleteID,
               file["invite"] as? String == owner.inviteFingerprint
         else { return nil }
         return Entry(json: json, savedAt: Date(timeIntervalSince1970: savedAt))
@@ -65,6 +71,7 @@ public struct DashboardCache: Sendable {
         let dashboard = try DashboardAPI.validatedObject(json)
         let file: [String: Any] = [
             "version": Self.version,
+            "origin": owner.origin.absoluteString,
             "athleteId": owner.athleteID,
             "invite": owner.inviteFingerprint,
             "savedAt": date.timeIntervalSince1970,

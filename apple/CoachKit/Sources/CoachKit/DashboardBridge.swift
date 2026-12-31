@@ -38,27 +38,45 @@ public enum DashboardBridge {
     /// page is on the expected origin, so the page can draw at once and refresh behind it.
     /// Returns nil when `json` is not a JSON object.
     public static func bootDataScript(json: Data, origin: URL) -> String? {
-        guard let literal = jsJSONLiteral(json) else { return nil }
-        return """
-        (function () {
-          if (window.location.origin !== \(originLiteral(origin))) { return; }
-          window.__COACHW_BOOT_DATA__ = \(literal);
-        })();
-        """
+        prepareBootData(json: json, origin: origin)?.bootScript
     }
 
     /// JavaScript to run on an already loaded page when fresher data arrives: replaces
     /// `window.__COACHW_BOOT_DATA__` and fires `coachw:boot-data` with the data as `detail`.
     public static func bootDataUpdateScript(json: Data, origin: URL) -> String? {
+        prepareBootData(json: json, origin: origin)?.updateScript
+    }
+
+    /// Both boot-data scripts for one dashboard, built together so the JSON is parsed, serialized
+    /// and escaped once. Meant to be made off the main thread; installing them is then plain
+    /// string work.
+    public struct PreparedBootData: Equatable, Sendable {
+        /// For a document-start `WKUserScript`.
+        public let bootScript: String
+        /// For `evaluateJavaScript` on a page that is already open.
+        public let updateScript: String
+    }
+
+    /// Nil when `json` is not a JSON object.
+    public static func prepareBootData(json: Data, origin: URL) -> PreparedBootData? {
         guard let literal = jsJSONLiteral(json) else { return nil }
-        return """
-        (function () {
-          if (window.location.origin !== \(originLiteral(origin))) { return; }
-          var data = \(literal);
-          window.__COACHW_BOOT_DATA__ = data;
-          window.dispatchEvent(new CustomEvent(\(jsStringLiteral(bootDataEvent)), { detail: data }));
-        })();
-        """
+        let originJS = originLiteral(origin)
+        return PreparedBootData(
+            bootScript: """
+            (function () {
+              if (window.location.origin !== \(originJS)) { return; }
+              window.__COACHW_BOOT_DATA__ = \(literal);
+            })();
+            """,
+            updateScript: """
+            (function () {
+              if (window.location.origin !== \(originJS)) { return; }
+              var data = \(literal);
+              window.__COACHW_BOOT_DATA__ = data;
+              window.dispatchEvent(new CustomEvent(\(jsStringLiteral(bootDataEvent)), { detail: data }));
+            })();
+            """
+        )
     }
 
     static func originLiteral(_ origin: URL) -> String {
@@ -148,6 +166,30 @@ public enum DashboardBridge {
             text = text.replacingOccurrences(of: raw, with: escaped)
         }
         return text
+    }
+}
+
+/// When fresher boot data reaches an open page (COCH-35). A page that has not finished its first
+/// load may already have run its document-start scripts with older data, so the update waits and
+/// goes out once the load finishes; only the newest one is kept.
+public struct BootDataDelivery: Equatable, Sendable {
+    public private(set) var hasShown = false
+    public private(set) var pending: String?
+
+    public init() {}
+
+    /// New data arrived: the script to run now, or nil when it has to wait for the page.
+    public mutating func update(_ script: String) -> String? {
+        if hasShown { return script }
+        pending = script
+        return nil
+    }
+
+    /// The page finished loading: the waiting update to run, if any.
+    public mutating func pageLoaded() -> String? {
+        hasShown = true
+        defer { pending = nil }
+        return pending
     }
 }
 

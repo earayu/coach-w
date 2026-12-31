@@ -106,14 +106,15 @@ struct DataHomeView: View {
     private var dashboard: some View {
         if settings.isConfigured {
             ZStack {
-                // the disk cache takes milliseconds to read: wait for it rather than boot empty
-                if dataStore.isReady {
+                // only once the store holds this account and has read its cache (milliseconds):
+                // never boot empty, and never with the previous account's data
+                if dataStore.isReady(for: settings) {
                     DashboardWebView(
                         site: settings.siteURL,
                         inviteCode: settings.trimmedInviteCode,
                         athleteID: settings.athleteID,
                         reloadKey: runningPage.syncGeneration + retryCount,
-                        bootJSON: dataStore.bootJSON,
+                        boot: dataStore.boot,
                         bootGeneration: dataStore.generation,
                         onState: { state in
                             loadState = state
@@ -122,15 +123,23 @@ struct DataHomeView: View {
                         onShare: { shareItem = $0 }
                     )
                     // new sign-in details need a fresh page and fresh user scripts
-                    .id("\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)")
+                    .id(accountKey)
                     .opacity(loadState == .loaded || hasShown ? 1 : 0)
                 }
                 overlay
             }
-            .onChange(of: settings.trimmedInviteCode) { _, _ in hasShown = false }
+            .onChange(of: accountKey) { _, _ in
+                hasShown = false
+                loadState = .loading
+            }
         } else {
             welcomeArt
         }
+    }
+
+    /// Site and invite code: changing either is another account.
+    private var accountKey: String {
+        "\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)"
     }
 
     @ViewBuilder

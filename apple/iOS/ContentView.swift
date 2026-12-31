@@ -10,6 +10,8 @@ struct ContentView: View {
 
     @State private var showSettings = false
     @State private var showCoachPicker = false
+    /// Set by the coach picker; Settings opens once the picker is gone (two sheets at once drop one).
+    @State private var settingsAfterPicker = false
     /// The one-time permission asks ran: `.task` runs again on every return to this tab.
     @State private var didAskPermissions = false
     private let catalog = CoachCatalog.shared
@@ -39,13 +41,17 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings, onDismiss: { settings.normalize() }) {
                 SettingsView(settings: settings)
             }
-            .sheet(isPresented: $showCoachPicker) {
+            .sheet(isPresented: $showCoachPicker, onDismiss: {
+                guard settingsAfterPicker else { return }
+                settingsAfterPicker = false
+                showSettings = true
+            }) {
                 CoachPickerSheet(
                     settings: settings,
                     catalog: catalog,
                     isVoiceActive: voice.isActive,
                     onTalkNow: { Task { await voice.start(settings: settings) } },
-                    onOpenSettings: { showSettings = true }
+                    onOpenSettings: { settingsAfterPicker = true }
                 )
             }
         }

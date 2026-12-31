@@ -19,7 +19,7 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func cacheRoundTripsForTheSameOwner() throws {
     let cache = tempCache()
     defer { cache.clear() }
-    let owner = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-1")
+    let owner = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-1")
     let savedAt = Date(timeIntervalSince1970: 1_800_000_000)
     try cache.write(dashboard, for: owner, at: savedAt)
 
@@ -32,16 +32,21 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func cacheIsIsolatedPerAthleteAndInvite() throws {
     let cache = tempCache()
     defer { cache.clear() }
-    let owner = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-1")
+    let owner = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-1")
     try cache.write(dashboard, for: owner)
 
-    #expect(cache.read(for: DashboardCacheOwner(athleteID: "a-2", inviteCode: "code-1")) == nil)
-    #expect(cache.read(for: DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-2")) == nil)
+    #expect(cache.read(for: DashboardCacheOwner(site: origin, athleteID: "a-2", inviteCode: "code-1")) == nil)
+    #expect(cache.read(for: DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-2")) == nil)
     // the invite code is compared trimmed, like everywhere else
-    #expect(cache.read(for: DashboardCacheOwner(athleteID: "a-1", inviteCode: " code-1\n")) != nil)
+    #expect(cache.read(for: DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: " code-1\n")) != nil)
+
+    // another server is another account too
+    #expect(cache.read(for: DashboardCacheOwner(site: URL(string: "http://192.168.1.10:8000")!, athleteID: "a-1", inviteCode: "code-1")) == nil)
+    // only the origin counts: a path on the same site is the same account
+    #expect(cache.read(for: DashboardCacheOwner(site: URL(string: "https://coach.apemind.ai/app/dashboard")!, athleteID: "a-1", inviteCode: "code-1")) != nil)
 
     // a new account replaces the old one's data instead of sitting next to it
-    let other = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-2")
+    let other = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-2")
     try cache.write(Data(#"{"summary":{},"runs":[]}"#.utf8), for: other)
     #expect(cache.read(for: owner) == nil)
     #expect(cache.read(for: other) != nil)
@@ -50,14 +55,14 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func cacheKeepsOnlyAHashOfTheInviteCode() throws {
     let cache = tempCache()
     defer { cache.clear() }
-    try cache.write(dashboard, for: DashboardCacheOwner(athleteID: "a-1", inviteCode: "secret-invite-42"))
+    try cache.write(dashboard, for: DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "secret-invite-42"))
     let text = String(decoding: try Data(contentsOf: cache.fileURL), as: UTF8.self)
     #expect(!text.contains("secret-invite-42"))
 }
 
 @Test func clearRemovesTheCache() throws {
     let cache = tempCache()
-    let owner = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-1")
+    let owner = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-1")
     try cache.write(dashboard, for: owner)
     cache.clear()
     #expect(cache.read(for: owner) == nil)
@@ -67,7 +72,7 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func noAccountMeansNoCache() throws {
     let cache = tempCache()
     defer { cache.clear() }
-    let anonymous = DashboardCacheOwner(athleteID: "a-1", inviteCode: "  ")
+    let anonymous = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "  ")
     #expect(anonymous.isEmpty)
     #expect(throws: DashboardCache.Problem.noOwner) { try cache.write(dashboard, for: anonymous) }
     #expect(cache.read(for: anonymous) == nil)
@@ -76,7 +81,7 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func damagedCacheIsDroppedAndNotTrusted() throws {
     let cache = tempCache()
     defer { cache.clear() }
-    let owner = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-1")
+    let owner = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-1")
     try FileManager.default.createDirectory(at: cache.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("{not json".utf8).write(to: cache.fileURL)
     #expect(cache.read(for: owner) == nil)
@@ -86,7 +91,7 @@ private func object(_ data: Data) throws -> NSDictionary {
 @Test func cacheRefusesWhatIsNotADashboard() {
     let cache = tempCache()
     defer { cache.clear() }
-    let owner = DashboardCacheOwner(athleteID: "a-1", inviteCode: "code-1")
+    let owner = DashboardCacheOwner(site: origin, athleteID: "a-1", inviteCode: "code-1")
     for bad in ["[]", "\"text\"", "{}", "{\"detail\":\"Not Found\"}", "nope"] {
         #expect(throws: (any Error).self) { try cache.write(Data(bad.utf8), for: owner) }
     }
@@ -169,4 +174,30 @@ private func object(_ data: Data) throws -> NSDictionary {
     let script = try #require(DashboardBridge.bootDataUpdateScript(json: dashboard, origin: origin))
     #expect(script.contains(#"new CustomEvent("coachw:boot-data""#))
     #expect(script.contains("window.__COACHW_BOOT_DATA__ = data"))
+}
+
+@Test func preparedBootDataMatchesTheSingleScripts() throws {
+    let prepared = try #require(DashboardBridge.prepareBootData(json: dashboard, origin: origin))
+    #expect(prepared.bootScript == DashboardBridge.bootDataScript(json: dashboard, origin: origin))
+    #expect(prepared.updateScript == DashboardBridge.bootDataUpdateScript(json: dashboard, origin: origin))
+    #expect(DashboardBridge.prepareBootData(json: Data("[]".utf8), origin: origin) == nil)
+}
+
+// MARK: Delivery to an open page
+
+@Test func updateBeforeFirstLoadIsSentWhenTheLoadFinishes() {
+    var delivery = BootDataDelivery()
+    // fresh data arrives after document start but before didFinish
+    #expect(delivery.update("old") == nil)
+    #expect(delivery.update("new") == nil)
+    #expect(delivery.pageLoaded() == "new")
+    // sent once: a later reload has nothing waiting
+    #expect(delivery.pageLoaded() == nil)
+}
+
+@Test func updateAfterFirstLoadGoesOutAtOnce() {
+    var delivery = BootDataDelivery()
+    #expect(delivery.pageLoaded() == nil)
+    #expect(delivery.update("fresh") == "fresh")
+    #expect(delivery.pending == nil)
 }

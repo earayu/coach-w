@@ -326,8 +326,9 @@ struct CoachPickerSheet: View {
                 } else {
                     Section {
                         Button("去填写邀请码") {
-                            dismiss()
+                            // asks for Settings once this sheet has gone (the parent's onDismiss)
                             onOpenSettings()
+                            dismiss()
                         }
                         .font(.body.weight(.semibold))
                     } footer: {

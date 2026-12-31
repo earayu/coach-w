@@ -26,8 +26,9 @@ struct DashboardWebView: UIViewRepresentable {
     /// Changing it reloads the page, e.g. after new runs were synced or on 「重试」. Once the page
     /// has shown, a reload keeps it on screen instead of going back to the spinner.
     let reloadKey: Int
-    /// The cached dashboard JSON (`window.__COACHW_BOOT_DATA__`), and its version.
-    let bootJSON: Data?
+    /// The scripts carrying the cached dashboard (`window.__COACHW_BOOT_DATA__`), prepared off
+    /// the main thread, and their version. Installing them here is plain string work.
+    let boot: DashboardBridge.PreparedBootData?
     let bootGeneration: Int
     let onState: @MainActor (DashboardLoadState) -> Void
     let onShare: @MainActor (ShareItem) -> Void
@@ -50,8 +51,8 @@ struct DashboardWebView: UIViewRepresentable {
         content.addUserScript(WKUserScript(
             source: DashboardBridge.appFeelScript, injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
-        if let bootJSON, let script = DashboardBridge.bootDataScript(json: bootJSON, origin: site) {
-            content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if let boot {
+            content.addUserScript(WKUserScript(source: boot.bootScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
     }
 
@@ -103,10 +104,10 @@ struct DashboardWebView: UIViewRepresentable {
         coordinator.onShare = onShare
         if coordinator.lastBootGeneration != bootGeneration {
             coordinator.lastBootGeneration = bootGeneration
-            // later loads boot with the new data; the open page gets it straight away
+            // later loads boot with the new data; the open page gets it straight away, a page
+            // still loading gets it when the load finishes
             installScripts(webView.configuration.userContentController)
-            if coordinator.hasShown, let bootJSON,
-               let script = DashboardBridge.bootDataUpdateScript(json: bootJSON, origin: site) {
+            if let boot, let script = coordinator.delivery.update(boot.updateScript) {
                 webView.evaluateJavaScript(script, completionHandler: nil)
             }
         }
@@ -129,8 +130,10 @@ struct DashboardWebView: UIViewRepresentable {
         weak var webView: WKWebView?
         var lastReloadKey = 0
         var lastBootGeneration = 0
-        /// The page has finished loading once: later reloads happen behind it.
-        private(set) var hasShown = false
+        /// Whether the page has finished loading once (later reloads happen behind it), and the
+        /// fresher data waiting for that.
+        var delivery = BootDataDelivery()
+        var hasShown: Bool { delivery.hasShown }
         private var downloads: [ObjectIdentifier: URL] = [:]
 
         init(origin: URL, onState: @escaping @MainActor (DashboardLoadState) -> Void, onShare: @escaping @MainActor (ShareItem) -> Void) {
@@ -143,7 +146,6 @@ struct DashboardWebView: UIViewRepresentable {
         private var state: DashboardLoadState = .loading
 
         private func report(_ new: DashboardLoadState) {
-            if new == .loaded { hasShown = true }
             // a quiet reload that fails keeps the page that is already showing
             if hasShown, case .failed = new, webView?.url != nil {
                 diag("dashboard", "background reload failed, keeping the page")
@@ -255,6 +257,9 @@ struct DashboardWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             Self.lockZoom(webView.scrollView)
+            if let waiting = delivery.pageLoaded() {
+                webView.evaluateJavaScript(waiting, completionHandler: nil)
+            }
             report(.loaded)
         }
 

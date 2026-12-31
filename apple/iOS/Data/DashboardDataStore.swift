@@ -6,25 +6,26 @@ import Observation
 ///
 /// Stale-while-revalidate: the cached JSON is read off the main thread at launch and handed to
 /// the web page as `window.__COACHW_BOOT_DATA__`; then `GET /v1/me/dashboard?year=all` runs in
-/// the background, and a newer answer replaces the cache and goes to the open page. Disk and
-/// network never block the main thread. The cache belongs to one athlete id and invite code; a
-/// different invite code (another account) or none clears it.
+/// the background, and a newer answer replaces the cache and goes to the open page. Disk, JSON
+/// and script building never run on the main thread. The cache belongs to one site, athlete id
+/// and invite code; another account, or none, clears it.
 @MainActor
 @Observable
 final class DashboardDataStore {
     static let shared = DashboardDataStore()
 
-    /// The dashboard JSON to boot the page with, newest known.
-    private(set) var bootJSON: Data?
-    /// Bumped whenever `bootJSON` changes, so the open page can be handed the new data.
+    /// The scripts that hand the page the newest known dashboard, built off the main thread.
+    private(set) var boot: DashboardBridge.PreparedBootData?
+    /// Bumped whenever `boot` changes, so the open page can be handed the new data.
     private(set) var generation = 0
     /// The disk cache has been looked at once for the current account; until then the page
     /// waits (a few milliseconds) so it never boots without data that was there.
     private(set) var isReady = false
 
-    private let cache = DashboardCache(directory: URL.applicationSupportDirectory)
+    private let disk = DashboardDisk(cache: DashboardCache(directory: URL.applicationSupportDirectory))
     private var owner: DashboardCacheOwner?
     private var started = false
+    private var bootJSON: Data?
     private var refreshing: Task<Void, Never>?
     private var refreshID: UUID?
     private var lastRefresh: Date?
@@ -33,41 +34,42 @@ final class DashboardDataStore {
 
     private init() {}
 
+    private static func owner(for settings: AppSettings) -> DashboardCacheOwner? {
+        settings.isConfigured
+            ? DashboardCacheOwner(site: settings.siteURL, athleteID: settings.athleteID, inviteCode: settings.trimmedInviteCode)
+            : nil
+    }
+
+    /// The store holds `settings`' account and has read its cache: only then may the page boot
+    /// with `boot`, so one account's data never reaches another account's page.
+    func isReady(for settings: AppSettings) -> Bool {
+        isReady && owner != nil && owner == Self.owner(for: settings)
+    }
+
     /// Points the store at the current account: loads its cache, or clears the cache when the
     /// account changed or was removed. Cheap to call often.
     func use(_ settings: AppSettings) {
-        let next = settings.isConfigured
-            ? DashboardCacheOwner(athleteID: settings.athleteID, inviteCode: settings.trimmedInviteCode)
-            : nil
+        let next = Self.owner(for: settings)
         guard !started || next != owner else { return }
         started = true
-        let previous = owner
         owner = next
         refreshing?.cancel()
         refreshing = nil
         lastRefresh = nil
         bootJSON = nil
+        boot = nil
         generation += 1
-        let cache = cache
-        guard let next else {
-            isReady = true
-            // signed out, or the invite code was removed: nothing of theirs stays behind
-            if previous != nil { Task.detached(priority: .utility) { cache.clear() } }
-            return
-        }
-        isReady = false
+        isReady = next == nil
+        let disk = disk
         Task { [weak self] in
-            let entry = await Task.detached(priority: .userInitiated) { () -> DashboardCache.Entry? in
-                // another account's file is useless now: drop it
-                let entry = cache.read(for: next)
-                if entry == nil { cache.clear() }
-                return entry
-            }.value
-            guard let self, self.owner == next else { return }
-            if self.bootJSON == nil, let entry {
-                self.bootJSON = entry.json
+            // the disk actor forgets the old account first, so a late write for it is refused
+            let loaded = await disk.switchTo(next)
+            guard let self, let next, self.owner == next else { return }
+            if self.bootJSON == nil, let loaded {
+                self.bootJSON = loaded.json
+                self.boot = loaded.scripts
                 self.generation += 1
-                diag("dashboard", "boot data from cache, \(entry.json.count / 1024) KB")
+                diag("dashboard", "boot data from cache, \(loaded.json.count / 1024) KB")
             }
             self.isReady = true
             self.refresh(settings)
@@ -77,36 +79,29 @@ final class DashboardDataStore {
     /// Fetches the dashboard in the background; skipped when one ran moments ago unless forced
     /// (e.g. after new runs were synced).
     func refresh(_ settings: AppSettings, force: Bool = false) {
-        guard let owner, settings.isConfigured else { return }
+        guard let owner, owner == Self.owner(for: settings) else { return }
         if !force, let lastRefresh, Date.now.timeIntervalSince(lastRefresh) < Self.minRefreshInterval { return }
         if refreshing != nil, !force { return }
         refreshing?.cancel()
-        let request: URLRequest
-        do {
-            request = try DashboardAPI.request(
-                base: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-            )
-        } catch {
-            return
-        }
-        let cache = cache
+        guard let request = try? DashboardAPI.request(
+            base: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
+        ) else { return }
+        let disk = disk
         let id = UUID()
         refreshID = id
         refreshing = Task { [weak self] in
             defer { if self?.refreshID == id { self?.refreshing = nil } }
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
+                try Task.checkCancellation()
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                let json = try await Task.detached(priority: .utility) {
-                    let json = try DashboardAPI.decode(status: status, data: data)
-                    try cache.write(json, for: owner)
-                    return json
-                }.value
-                // a late answer for an account that is no longer signed in is dropped
+                // saved only while `owner` is still the disk's account (checked inside the actor)
+                guard let fresh = try await disk.save(status: status, data: data, for: owner) else { return }
                 guard let self, !Task.isCancelled, self.owner == owner else { return }
                 self.lastRefresh = .now
-                guard json != self.bootJSON else { return }
-                self.bootJSON = json
+                guard fresh.json != self.bootJSON else { return }
+                self.bootJSON = fresh.json
+                self.boot = fresh.scripts
                 self.generation += 1
                 diag("dashboard", "boot data refreshed")
             } catch {
@@ -115,5 +110,41 @@ final class DashboardDataStore {
                 diag("dashboard", "boot data refresh failed: \((error as? ProfileError).map { "\($0)" } ?? "network")")
             }
         }
+    }
+}
+
+/// Every read, write and clear of the dashboard cache, one at a time and off the main thread.
+/// It knows whose cache it is: a write for anyone else (a late answer after an account change
+/// or sign-out) is dropped instead of putting their data back on disk.
+private actor DashboardDisk {
+    struct Loaded: Sendable {
+        let json: Data
+        let scripts: DashboardBridge.PreparedBootData
+    }
+
+    private let cache: DashboardCache
+    private var current: DashboardCacheOwner?
+
+    init(cache: DashboardCache) { self.cache = cache }
+
+    /// Makes `owner` the account on disk and returns its cached dashboard; anything else's is
+    /// removed. `nil` signs out and removes the file.
+    func switchTo(_ owner: DashboardCacheOwner?) -> Loaded? {
+        current = owner
+        guard let owner, let entry = cache.read(for: owner) else {
+            cache.clear()
+            return nil
+        }
+        guard let scripts = DashboardBridge.prepareBootData(json: entry.json, origin: owner.origin) else { return nil }
+        return Loaded(json: entry.json, scripts: scripts)
+    }
+
+    /// Checks a server answer and keeps it, unless `owner` is no longer the account on disk.
+    func save(status: Int, data: Data, for owner: DashboardCacheOwner) throws -> Loaded? {
+        guard owner == current else { return nil }
+        let json = try DashboardAPI.decode(status: status, data: data)
+        guard let scripts = DashboardBridge.prepareBootData(json: json, origin: owner.origin) else { return nil }
+        try cache.write(json, for: owner)
+        return Loaded(json: json, scripts: scripts)
     }
 }

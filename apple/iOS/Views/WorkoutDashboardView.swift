@@ -255,11 +255,14 @@ private struct HoldToEndButton: View {
         }
         .opacity(isEnabled ? 1 : 0.5)
         .contentShape(Rectangle())
+        // while saving, a hold neither fills the ring nor ends the run again
+        .allowsHitTesting(isEnabled)
         .onLongPressGesture(minimumDuration: duration, maximumDistance: 50) {
+            guard isEnabled else { return }
             ended += 1
             action()
         } onPressingChanged: { pressing in
-            if pressing {
+            if pressing, isEnabled {
                 withAnimation(.linear(duration: duration)) { progress = 1 }
             } else {
                 withAnimation(.easeOut(duration: 0.2)) { progress = 0 }
@@ -270,7 +273,7 @@ private struct HoldToEndButton: View {
         .accessibilityLabel("结束运动")
         .accessibilityHint("长按结束并保存")
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: "结束并保存", action)
+        .accessibilityAction(named: "结束并保存") { if isEnabled { action() } }
     }
 }
 

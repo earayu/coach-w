@@ -49,16 +49,21 @@ struct RootTabView: View {
         }
         .task(id: accountKey) {
             // the invite code changes with every keystroke in Settings: settle first
-            guard let previous = lastAccountKey, previous != accountKey else { return }
+            guard let previous = lastAccountKey else { return }
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
-            lastAccountKey = nil
-            // another account (or none): its cached dashboard and web data must not linger
+            if previous != accountKey {
+                // another account (or none): its web data goes first, then the store switches to
+                // the new account; until it has, the 「数据」 tab shows no page at all
+                await WKWebsiteDataStore.default().removeData(
+                    ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
+                )
+                // cancelled meanwhile: the next change picks this one up, `lastAccountKey` is kept
+                guard !Task.isCancelled else { return }
+                CoachCatalog.shared.refresh(settings, force: true)
+            }
             DashboardDataStore.shared.use(settings)
-            CoachCatalog.shared.refresh(settings, force: true)
-            await WKWebsiteDataStore.default().removeData(
-                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
-            )
+            lastAccountKey = nil
         }
     }
 
