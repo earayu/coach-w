@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
@@ -120,3 +121,49 @@ def test_payload_fields_are_type_checked(store, verifier):
         verifier.verify(store.sign(bundle=""))
     with pytest.raises(TransactionInvalid, match="expiresDate"):
         verifier.verify(store.sign(expires_in_s=None, expiresDate="tomorrow"))
+
+
+# --- certificate validity is judged at signedDate, the subscription at now ---
+
+
+def rotated_store() -> FakeAppStore:
+    """A leaf that signed transactions last year and has expired since."""
+    now = datetime.now(UTC)
+    return FakeAppStore.create(leaf_valid=(now - timedelta(days=400), now - timedelta(days=10)))
+
+
+def test_a_year_subscription_restored_after_the_leaf_rotated_verifies():
+    s = rotated_store()
+    signed = datetime.now(UTC) - timedelta(days=200)
+    txn = StoreKitVerifier(root_pem=s.root_pem).verify(
+        s.sign(signed_at=signed, expires_in_s=165 * 86400)
+    )
+    assert txn.expires_at is not None and txn.expires_at > datetime.now(UTC)
+    assert abs((txn.signed_at - signed).total_seconds()) < 1
+
+
+def test_signed_outside_the_leaf_validity_is_refused():
+    s = rotated_store()
+    v = StoreKitVerifier(root_pem=s.root_pem)
+    with pytest.raises(TransactionInvalid, match="validity"):
+        v.verify(s.sign(signed_at=datetime.now(UTC) - timedelta(days=5)))  # after it expired
+    with pytest.raises(TransactionInvalid, match="validity"):
+        v.verify(s.sign(signed_at=datetime.now(UTC) - timedelta(days=500)))  # before it began
+
+
+def test_a_signed_date_in_the_future_is_refused(store, verifier):
+    with pytest.raises(TransactionInvalid, match="future"):
+        verifier.verify(store.sign(signed_at=datetime.now(UTC) + timedelta(hours=1)))
+    # small clock skew is fine
+    verifier.verify(store.sign(signed_at=datetime.now(UTC) + timedelta(minutes=2)))
+
+
+def test_without_signed_date_the_chain_is_checked_now():
+    s = rotated_store()
+    payload_free = s.sign(signed_at=datetime.now(UTC) - timedelta(days=200))
+    head, payload, _ = payload_free.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    claims.pop("signedDate")
+    token = jwt.encode(claims, s.leaf_key, algorithm="ES256", headers={"x5c": s.x5c()})
+    with pytest.raises(TransactionInvalid, match="validity"):
+        StoreKitVerifier(root_pem=s.root_pem).verify(token)

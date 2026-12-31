@@ -160,10 +160,10 @@ def create_app(
     ledger = MinuteLedger(settings.quota_tz, usage_writer.add if usage_writer else None)
     app.state.voice_usage = usage_writer
     if database is not None:
-        try:  # today's settled minutes survive a restart or a deploy
-            ledger.restore(VoiceUsageStore(database).load(ledger.day(clock())))
-        except psycopg.Error as e:
-            logger.warning("voice usage not restored: %s", type(e).__name__)
+        # today's settled minutes survive a restart or a deploy. Like the migration, a database
+        # that cannot answer stops the start (the container restarts and tries again) rather
+        # than opening everyone's day at zero.
+        ledger.restore(VoiceUsageStore(database).load(ledger.day(clock())))
     allowances = Allowances(
         settings.billing,
         EntitlementStore(database) if database is not None else None,

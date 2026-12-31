@@ -5,8 +5,9 @@ import base64
 import hashlib
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from livekit import api
@@ -15,6 +16,7 @@ from test_auth import FakeApple, apple_token
 
 from coachw.api.app import create_app
 from coachw.api.config import ApiSettings
+from coachw.api.voice_usage import VoiceUsageStore, VoiceUsageWriter
 from coachw.auth.apple import AppleKeys
 from coachw.billing.entitlements import BillingSettings
 from coachw.billing.storekit import StoreKitVerifier
@@ -413,3 +415,101 @@ def test_yesterdays_usage_does_not_count(database, clock, appstore):
     clock.now += timedelta(days=1).total_seconds()
     tomorrow = TestClient(make_app(database, clock, appstore))
     assert entitlement(tomorrow, invite())["used_voice_minutes"] == 0
+
+
+# --- review fixes (COCH-48): no orphan rows, no silent zero, no lost seconds ---
+
+
+def test_a_call_settling_after_the_account_was_deleted_writes_no_orphan_row(
+    client, database, clock
+):
+    me = sign_in(client)
+    s = client.post("/v1/session", headers=bearer(me), json={}).json()
+    athlete = me["user"]["athlete_id"]
+    webhook(client, "participant_joined", s["room"], athlete)
+    clock.now += 5 * 60
+    assert client.delete("/v1/me", headers=bearer(me)).status_code == 204  # mid-call
+    webhook(client, "room_finished", s["room"], athlete)
+    client.app.state.voice_usage.flush()
+    assert rows(database, "SELECT * FROM users") == []
+    assert rows(database, "SELECT * FROM voice_usage_daily") == []
+    assert client.app.state.voice_usage.pending == {}  # dropped, not retried forever
+
+
+def test_store_drops_account_keys_without_an_account_but_keeps_invites(database):
+    store = VoiceUsageStore(database)
+    day = date(2027, 1, 1)
+    assert store.add(f"account:{uuid.uuid4()}", day, 60) is False
+    assert store.add("account:not-a-uuid", day, 60) is False
+    assert store.add("invite:abc", day, 60) is True
+    assert store.load(day) == {("invite:abc", day): 60.0}
+
+
+def test_start_fails_when_todays_usage_cannot_be_read(database, clock, appstore, monkeypatch):
+    def down(self, day):
+        raise psycopg.OperationalError("database is starting up")
+
+    monkeypatch.setattr(VoiceUsageStore, "load", down)
+    with pytest.raises(psycopg.OperationalError):
+        make_app(database, clock, appstore)
+
+
+class FlakyStore(VoiceUsageStore):
+    """Fails the first `failures` writes, like a database that blipped."""
+
+    def __init__(self, db, failures: int) -> None:
+        super().__init__(db)
+        self.failures = failures
+        self.calls = 0
+
+    def add(self, quota_key, day, seconds):
+        self.calls += 1
+        if self.failures:
+            self.failures -= 1
+            raise psycopg.OperationalError("connection lost")
+        return super().add(quota_key, day, seconds)
+
+
+def test_a_failed_write_is_kept_and_retried_with_the_next_settlement(database):
+    day = date(2027, 1, 1)
+    writer = VoiceUsageWriter(FlakyStore(database, failures=1))
+    writer.add("invite:k", day, 90.0)
+    assert writer.pending == {("invite:k", day): 90.0}
+    assert VoiceUsageStore(database).load(day) == {}
+    writer.add("invite:k", day, 30.0)  # the database is back: both go in, once
+    writer.flush()
+    assert writer.pending == {}
+    assert VoiceUsageStore(database).load(day) == {("invite:k", day): 120.0}
+    writer.flush()  # nothing left to write twice
+    assert VoiceUsageStore(database).load(day) == {("invite:k", day): 120.0}
+
+
+def test_flush_and_close_retry_what_is_pending(database):
+    day = date(2027, 1, 1)
+    writer = VoiceUsageWriter(FlakyStore(database, failures=2))
+    writer.add("invite:a", day, 10.0)  # fails
+    writer.flush()  # fails again
+    assert writer.pending == {("invite:a", day): 10.0}
+    writer.flush()
+    assert VoiceUsageStore(database).load(day) == {("invite:a", day): 10.0}
+
+    closing = VoiceUsageWriter(FlakyStore(database, failures=1))
+    closing.add("invite:b", day, 7.0)
+    closing.close()
+    assert VoiceUsageStore(database).load(day)[("invite:b", day)] == 7.0
+
+
+def test_seconds_lost_to_a_blip_still_count_after_a_restart(database, clock, appstore):
+    c = TestClient(make_app(database, clock, appstore))
+    flaky = FlakyStore(database, failures=1)
+    c.app.state.voice_usage._store = flaky
+    body = {"invite_code": ALICE, "athlete_id": OWNER}
+    for minutes in (4, 3):
+        s = c.post("/v1/session", json=body).json()
+        webhook(c, "participant_joined", s["room"], OWNER)
+        clock.now += minutes * 60
+        webhook(c, "room_finished", s["room"], OWNER)
+    c.app.state.voice_usage.flush()
+    assert flaky.calls >= 2
+    restarted = TestClient(make_app(database, clock, appstore))
+    assert entitlement(restarted, invite())["used_voice_minutes"] == 7

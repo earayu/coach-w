@@ -72,10 +72,13 @@ class FakeAppStore:
         leaf_marker: bool = True,
         intermediate_marker: bool = True,
         leaf_expired: bool = False,
+        leaf_valid: tuple[datetime, datetime] | None = None,
         root_key: ec.EllipticCurvePrivateKey | None = None,
     ) -> FakeAppStore:
         now = datetime.now(UTC)
         start, end = now - timedelta(days=30), now + timedelta(days=365)
+        if leaf_valid is not None:  # the CAs outlive any leaf they issued
+            start = min(start, leaf_valid[0] - timedelta(days=1))
         root_key = root_key or ec.generate_private_key(ec.SECP384R1())
         inter_key = ec.generate_private_key(ec.SECP256R1())
         leaf_key = ec.generate_private_key(ec.SECP256R1())
@@ -106,8 +109,10 @@ class FakeAppStore:
             inter_key,
             ca=False,
             marker=LEAF_MARKER if leaf_marker else None,
-            not_before=start,
-            not_after=now - timedelta(days=1) if leaf_expired else end,
+            not_before=leaf_valid[0] if leaf_valid else start,
+            not_after=(
+                leaf_valid[1] if leaf_valid else now - timedelta(days=1) if leaf_expired else end
+            ),
         )
         store = cls(root_key, root, intermediate, leaf_key, leaf)
         store._inter_key = inter_key  # type: ignore[attr-defined]
@@ -135,16 +140,18 @@ class FakeAppStore:
         app_account_token: str | None = None,
         key: ec.EllipticCurvePrivateKey | None = None,
         x5c: list[str] | None = None,
+        signed_at: datetime | None = None,
         **extra,
     ) -> str:
         now_ms = int(time.time() * 1000)
+        signed_ms = int(signed_at.timestamp() * 1000) if signed_at else now_ms
         payload = {
             "transactionId": str(uuid.uuid4().int)[:16],
             "originalTransactionId": original or "2000000000000001",
             "bundleId": bundle,
             "productId": product,
             "purchaseDate": now_ms,
-            "signedDate": now_ms,
+            "signedDate": signed_ms,
             "type": "Auto-Renewable Subscription",
             "environment": environment,
             **extra,

@@ -7,10 +7,15 @@ is trusted only after all of this holds, the way Apple's App Store Server Librar
   intermediate, root);
 - the root is byte for byte Apple Root CA - G3 (pinned below; tests pass their own root);
 - the leaf is issued by the intermediate and the intermediate by the root (signature and issuer
-  name), each valid now; the intermediate is a CA; the leaf carries Apple's App Store receipt
+  name); the intermediate is a CA; the leaf carries Apple's App Store receipt
   signing marker (OID 1.2.840.113635.100.6.11.1) and the intermediate Apple's WWDR marker
   (1.2.840.113635.100.6.2.1);
-- the JWS signature verifies with the leaf's P-256 key.
+- the JWS signature verifies with the leaf's P-256 key;
+- every certificate was valid at the transaction's `signedDate` (covered by that signature), as
+  Apple's library checks it offline: a year's subscription restored months later is still signed
+  by a leaf that may have rotated out since. A `signedDate` more than 5 minutes ahead of our clock
+  is refused; without one, the check uses now. Whether the subscription is still running
+  (`expiresDate`) is always judged against now, by the caller.
 
 Only then is the payload read. The business rules (bundle id, product, expiry, revocation) are
 the caller's (`coachw.billing.entitlements`). There is no switch that skips any of this:
@@ -26,7 +31,7 @@ import binascii
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
@@ -36,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding
 
 MAX_JWS_CHARS = 16 * 1024
+MAX_SIGNED_AHEAD = timedelta(minutes=5)
 _DER = Encoding.DER
 LEAF_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.11.1")
 INTERMEDIATE_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.2.1")
@@ -75,6 +81,7 @@ class SignedTransaction:
     transaction_id: str
     expires_at: datetime | None
     revoked_at: datetime | None
+    signed_at: datetime | None
     environment: str
     app_account_token: str | None
 
@@ -106,6 +113,7 @@ class SignedTransaction:
             transaction_id=text("transactionId") or "",
             expires_at=millis("expiresDate"),
             revoked_at=millis("revocationDate"),
+            signed_at=millis("signedDate"),
             environment=text("environment", required=False) or "",
             app_account_token=text("appAccountToken", required=False),
         )
@@ -187,9 +195,6 @@ class StoreKitVerifier:
 
         if root.public_bytes(_DER) != self._root_der:
             raise TransactionInvalid("chain does not end at the pinned Apple root")
-        now = self._clock()
-        for cert in (leaf, intermediate, root):
-            _valid_at(cert, now)
         _issued_by(intermediate, root)
         _issued_by(leaf, intermediate)
         if not _is_ca(intermediate) or _is_ca(leaf):
@@ -209,4 +214,12 @@ class StoreKitVerifier:
             )
         except jwt.PyJWTError:
             raise TransactionInvalid("signature does not verify") from None
-        return SignedTransaction.from_payload(payload)
+        txn = SignedTransaction.from_payload(payload)
+
+        now = self._clock()
+        effective = txn.signed_at or now
+        if effective > now + MAX_SIGNED_AHEAD:
+            raise TransactionInvalid("signedDate is in the future")
+        for cert in (leaf, intermediate, root):
+            _valid_at(cert, effective)
+        return txn
