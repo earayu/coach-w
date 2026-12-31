@@ -14,6 +14,9 @@ struct ContentView: View {
     @State private var settingsAfterPicker = false
     /// The one-time permission asks ran: `.task` runs again on every return to this tab.
     @State private var didAskPermissions = false
+    /// Today's free voice minutes ran out (429): Pro is offered once, never mid-run (COCH-46).
+    @State private var showPaywall = false
+    @State private var paywallAfterRun = false
     private let catalog = CoachCatalog.shared
 
     #if DEBUG
@@ -41,6 +44,9 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings, onDismiss: { settings.normalize() }) {
                 SettingsView(settings: settings)
             }
+            .sheet(isPresented: $showPaywall) {
+                ProPaywallView(reason: .quotaUsedUp, settings: settings)
+            }
             .sheet(isPresented: $showCoachPicker, onDismiss: {
                 guard settingsAfterPicker else { return }
                 settingsAfterPicker = false
@@ -57,6 +63,21 @@ struct ContentView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
+        .onChange(of: voice.quotaExhaustedAt) { _, hit in
+            guard hit != nil, !Billing.shared.isPro else { return }
+            diag("billing", "voice minutes used up: offering Pro")
+            if isWorkoutActive || mirror.isStartingWatch {
+                // the watch keeps recording; the offer waits until the run is over
+                paywallAfterRun = true
+            } else if !showSettings, !showCoachPicker {
+                showPaywall = true
+            }
+        }
+        .onChange(of: isWorkoutActive) { _, active in
+            guard !active, paywallAfterRun else { return }
+            paywallAfterRun = false
+            if !Billing.shared.isPro, !showSettings, !showCoachPicker { showPaywall = true }
+        }
         .task {
             guard !didAskPermissions else { return }
             didAskPermissions = true
@@ -107,7 +128,7 @@ struct ContentView: View {
             CoachHomeView(
                 voice: VoiceVisualState(voice: voice),
                 isConfigured: settings.isConfigured,
-                coachTitle: catalog.title(for: settings),
+                coachName: catalog.name(for: settings),
                 coachJoinsWorkouts: settings.wantsCoachForWorkout,
                 lastError: mirror.lastError,
                 isStartingWatch: mirror.isStartingWatch,
@@ -146,7 +167,7 @@ struct ContentView: View {
                     needsLocalFallback: false
                 ),
                 isConfigured: true,
-                coachTitle: "深度教练",
+                coachName: "林教练",
                 lastError: nil,
                 onStart: {},
                 onToggleMute: {},

@@ -56,6 +56,13 @@ struct WelcomeView: View {
                         .font(.caption2)
                         .foregroundStyle(Theme.tertiaryText)
                         .multilineTextAlignment(.center)
+                    Link(destination: LegalLinks.privacyPolicy) {
+                        Text("隐私政策")
+                            .font(.caption.weight(.semibold))
+                            .underline()
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                    .accessibilityHint("在浏览器中打开")
                 }
                 .padding(.bottom, 24)
             }

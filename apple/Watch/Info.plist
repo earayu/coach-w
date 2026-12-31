@@ -21,7 +21,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>coach-w records your route during outdoor workouts and saves it to Health with the workout.</string>
+	<string>户外跑步时记录你的路线，和这次跑步一起存进「健康」。</string>
 	<key>WKBackgroundModes</key>
 	<array>
 		<string>workout-processing</string>

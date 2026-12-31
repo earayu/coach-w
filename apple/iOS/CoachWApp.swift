@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // asks for it (COCH-35)
         DashboardDataStore.shared.use(settings)
         CoachCatalog.shared.refresh(settings)
+        // StoreKit 2: listen for renewals and Ask to Buy first, then ask for the plan (COCH-46)
+        Billing.shared.start()
         // HealthKit may have launched us in the background for a new run (spec 11.1)
         RunningPageSync.shared.install(settings: settings)
         // back from the background (the refresh timer does not run while suspended): an access

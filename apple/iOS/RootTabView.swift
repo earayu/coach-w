@@ -51,6 +51,7 @@ struct RootTabView: View {
                 // cancelled meanwhile: the next change picks this one up, `lastAccountKey` is kept
                 guard !Task.isCancelled else { return }
                 CoachCatalog.shared.refresh(settings, force: true)
+                Billing.shared.accountChanged()
             }
             DashboardDataStore.shared.use(settings)
             lastAccountKey = nil

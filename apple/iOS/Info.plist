@@ -26,15 +26,15 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>coach-w connects to a coach server on your local network during development.</string>
+	<string>coach-w 只在连接同一 Wi-Fi 下的教练服务时使用本地网络。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>coach-w uses your location so the coach can tell you where you are and what is nearby, like a toilet or a shop. The lookup runs on this iPhone with Apple Maps.</string>
+	<string>跑步时你问教练「附近有没有洗手间、便利店」，coach-w 会用你的位置在这台 iPhone 上用 Apple 地图查一查。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>coach-w uses the microphone so you can talk to your coach during a workout.</string>
+	<string>跑步时用麦克风和 AI 教练对话：问配速、聊状态，教练才能听见你说话。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>coach-w saves the running posters you share to your photo library.</string>
+	<string>把你生成的跑步海报保存到相册，方便分享。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>coach-w turns what you said while the coach was offline into text, so the coach still hears it once you are back online.</string>
+	<string>信号不好时你对教练说的话，会在这台 iPhone 上转成文字，等网络恢复后再告诉教练。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

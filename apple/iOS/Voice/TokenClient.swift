@@ -12,11 +12,13 @@ struct SessionGrant: Decodable, Sendable {
 /// One voice provider reported by `POST /v1/providers`.
 struct ServerProvider: Decodable, Sendable, Identifiable, Equatable {
     let id: String
-    let title: String
-    let detail: String
+    let title: String?
+    let detail: String?
     let kind: String
     let configured: Bool
-    let missingEnv: String
+    /// Only runner-facing coaches have one (COCH-42).
+    let tagline: String?
+    let isDefault: Bool?
 }
 
 /// Available voice providers and server default from `POST /v1/providers`.
@@ -27,7 +29,12 @@ struct ProviderCatalog: Decodable, Sendable, Equatable {
     /// The coaches to offer, named by CoachKit so no vendor or model name reaches the screen.
     var coachChoices: [CoachChoice] {
         CoachChoice.list(
-            providers: providers.map { VoiceProviderInfo(id: $0.id, kind: $0.kind, configured: $0.configured) },
+            providers: providers.map {
+                VoiceProviderInfo(
+                    id: $0.id, kind: $0.kind, configured: $0.configured, title: $0.title ?? "",
+                    detail: $0.detail ?? "", tagline: $0.tagline ?? "", isDefault: $0.isDefault ?? false
+                )
+            },
             defaultID: defaultProvider
         )
     }
@@ -40,7 +47,10 @@ private struct ErrorBody: Decodable {
 enum TokenError: LocalizedError {
     case invalidBaseURL
     case unknownInvite
+    /// 429 "daily voice minutes used up": the only refusal that offers Pro.
     case quotaExhausted
+    /// 429 from the request rate limit: wait a moment, no paywall.
+    case rateLimited
     case providerUnavailable(String)
     case server(Int)
 
@@ -48,8 +58,9 @@ enum TokenError: LocalizedError {
         switch self {
         case .invalidBaseURL: "服务地址不对"
         case .unknownInvite: "登录已过期，请到设置里重新登录"
-        case .quotaExhausted: "今天的教练时长已经用完，明天再来"
-        case .providerUnavailable: "这位教练暂时不在，换「推荐教练」试试"
+        case .quotaExhausted: "今天的语音陪跑时长用完了，手表照常记录"
+        case .rateLimited: "操作太快了，稍后再试"
+        case .providerUnavailable: "这位教练暂时不在，换一位教练试试"
         case .server: "服务暂时不可用，请稍后再试"
         }
     }
@@ -89,7 +100,13 @@ enum TokenClient {
             diag("voice", "session refused: \(detail)")
             throw TokenError.providerUnavailable(detail)
         case 401: throw TokenError.unknownInvite
-        case 429: throw TokenError.quotaExhausted
+        case 429:
+            switch SessionTooManyRequests.classify(body: data) {
+            case .dailyMinutesUsedUp: throw TokenError.quotaExhausted
+            case .rateLimited:
+                diag("voice", "session rate limited")
+                throw TokenError.rateLimited
+            }
         default: throw TokenError.server(status)
         }
     }
