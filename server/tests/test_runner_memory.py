@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+import threading
+from contextlib import contextmanager, suppress
 from datetime import UTC, date, timedelta
 
 import psycopg
 import pytest
 from runners import add_run, add_user
 
+from coachw.agent import coach as coach_module
 from coachw.agent.coach import CoachAgent
 from coachw.agent.runner_context import RunnerContext
 from coachw.coach.brain import CoachBrain
@@ -70,6 +73,52 @@ def test_remember_does_not_store_the_same_thing_twice(database):
     assert [m.content for m in store.active(user)] == ["左膝有旧伤，下坡容易疼，跑完要冰敷"]
     # the same words as another kind are a different memory
     assert store.remember(user, "note", "左膝有旧伤")[0] == "created"
+
+
+class PauseAfterReading:
+    """The test database, but each writer waits (up to `wait_s`) for the other right after it
+    read the athlete's memories: the worst moment for two first writes to meet."""
+
+    def __init__(self, db, writers: int, wait_s: float = 0.5) -> None:
+        self.db, self.meet, self.wait_s = db, threading.Barrier(writers), wait_s
+
+    @contextmanager
+    def connection(self):
+        with self.db.connection() as conn:
+            yield self.Conn(conn, self)
+
+    class Conn:
+        def __init__(self, conn, outer) -> None:
+            self.conn, self.outer = conn, outer
+
+        def transaction(self):
+            return self.conn.transaction()
+
+        def execute(self, sql, params=None):
+            cur = self.conn.execute(sql, params)
+            if "FROM coach_memories" in sql and "FOR UPDATE" in sql:
+                # a broken barrier: the other writer is held back by the lock, as it should be
+                with suppress(threading.BrokenBarrierError):
+                    self.outer.meet.wait(self.outer.wait_s)
+            return cur
+
+
+def test_a_new_athletes_first_memories_written_at_once_are_one(database):
+    # two tool calls for a runner with no memories yet race; the user row lock keeps one
+    user = add_user(database)
+    store = MemoryStore(PauseAfterReading(database, writers=2))
+    outcomes: list[str] = []
+
+    def say() -> None:
+        outcomes.append(store.remember(user, "goal", "三月跑完半马")[0])
+
+    threads = [threading.Thread(target=say) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["created", "unchanged"]
+    assert [m.content for m in MemoryStore(database).active(user)] == ["三月跑完半马"]
 
 
 def test_remember_keeps_each_athlete_apart(database):
@@ -203,6 +252,28 @@ def test_get_history_reads_the_database_before_the_phone(database):
     agent = CoachAgent(CoachBrain(Athlete(athlete_id="a")), workout_history=phone, runs=runner.runs)
     out = json.loads(asyncio.run(agent.get_history(None, days=7, limit=99)))
     assert out["source"] == "server" and out["runs"][0]["pace_per_km"] == "6'00\""
+
+
+@pytest.mark.parametrize("failure", ["slow", "broken"])
+def test_get_history_asks_the_phone_when_the_database_fails(failure, monkeypatch):
+    monkeypatch.setattr(coach_module, "HISTORY_TIMEOUT_S", 0.05)
+    asked = []
+
+    async def runs(days, limit):
+        if failure == "slow":
+            await asyncio.sleep(1)
+        raise psycopg.OperationalError("server closed the connection")
+
+    async def phone(activity, limit):
+        asked.append((activity, limit))
+        return {"available": True, "source": "phone", "workouts": []}
+
+    agent = CoachAgent(CoachBrain(Athlete(athlete_id="a")), workout_history=phone, runs=runs)
+    out = json.loads(asyncio.run(agent.get_history(None, limit=3)))
+    assert out["source"] == "phone" and asked == [("running", 3)]
+    # with no phone either, the coach is told there is no history rather than an error
+    alone = CoachAgent(CoachBrain(Athlete(athlete_id="a")), runs=runs)
+    assert json.loads(asyncio.run(alone.get_history(None)))["available"] is False
 
 
 def test_remember_and_forget_preference_tools(database):

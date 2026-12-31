@@ -5,13 +5,16 @@ import time
 import uuid
 from datetime import timedelta
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from livekit import api
 
+from coachw.api import app as app_module
 from coachw.api.app import create_app
 from coachw.api.config import ApiSettings
 from coachw.session import AGENT_NAME, SessionMeta
+from coachw.workouts.store import WorkoutStore
 
 KEY, SECRET = "testkey", "testsecret-testsecret-testsecret-0"
 ALICE = "alice-invite-01"
@@ -243,6 +246,31 @@ def test_the_token_carries_the_athletes_user_id_for_their_memory(
     # the same athlete id under another invite gets no access to Alice's runs or memories
     other = SessionMeta.from_json(verify(start(c, code=BOB).json()["token"]).metadata)
     assert other.user_id == ""
+
+
+@pytest.mark.parametrize("failure", ["slow", "broken"])
+def test_a_struggling_database_never_holds_up_the_token(
+    failure, clock: Clock, coaches: Coaches, database, monkeypatch
+):
+    monkeypatch.setattr(app_module, "RUNNER_USER_TIMEOUT_S", 0.05)
+
+    def ensure_user(self, athlete_id, invite_name):
+        if failure == "slow":
+            time.sleep(0.5)
+            return "late"
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(WorkoutStore, "ensure_user", ensure_user)
+    # one event loop for the client's life, as under uvicorn (a per-request loop would wait for
+    # the slow lookup's thread when it closes)
+    with TestClient(
+        create_app(ApiSettings.from_env(ENV), clock=clock, has_coach=coaches, database=database)
+    ) as c:
+        began = time.monotonic()
+        r = start(c)
+        took = time.monotonic() - began
+    assert r.status_code == 200 and took < 0.4
+    assert SessionMeta.from_json(verify(r.json()["token"]).metadata).user_id == ""
 
 
 def test_no_database_means_no_user_id(client: TestClient):

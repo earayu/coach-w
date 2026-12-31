@@ -142,17 +142,17 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 - **短人设代替提示词墙**：`agent/coach.py` 的 `INSTRUCTIONS` 不超过 400 字（数字只来自工具或注入的状态、禁止估计；不复读；数据先过常识；不是医生；结束时复盘）。具体做法写在各工具的说明里。旧 Qwen 路径额外附 `LEGACY_NOTES`。
 - **实时状态以 system 上下文注入**：v2 下，用户一句话说完（`on_user_turn_completed`），把那一刻的【运动状态】作为 `role="system"` 消息加进**这一次回复的上下文副本**，紧挨在用户的话之前；不写进会话历史，所以历史里不堆积旧读数，也没有定时刷新。旧 Qwen 路径保留原做法：用户角色的状态摘要、30–60 秒刷新和开口即刷新（`agent/loop.py`，只在 `legacy` 时开）。
 - **Qwen 绕行只留在 `qwen` 路径**：空转写打断（`TurnGuard`）、暂存用户音频等搬到 `providers/qwen_turns.py`，由 `providers.attach_workarounds` 只对 `qwen` 装上；v2 用原生工具调用。
-- **Route A 流水线**（`providers/route_a.py`）：ASR `qwen3-asr-flash-realtime`（DashScope 实时 WebSocket，`server_vad` 静音 500 ms，`providers/dashscope_asr.py`）+ Silero VAD（打断检测）→ 大脑 → 分句（`providers/sentences.py`：第一段到逗号且不少于 10 字就送出，之后按整句，单段最长有上限）→ 双工 TTS `qwen-audio-4-tts`、音色 `longanhuan_v4`（`providers/dashscope_tts.py`：连接池复用一个 WebSocket，每次回复一个 task；被打断时直接丢弃这条连接，晚到的旧音频不会播出）。
+- **Route A 流水线**（`providers/route_a.py`）：ASR `qwen3-asr-flash-realtime`（DashScope 实时 WebSocket，`server_vad` 静音 500 ms，`providers/dashscope_asr.py`）+ Silero VAD（打断检测）→ 大脑 → 分句（`providers/sentences.py`：第一段到逗号且不少于 10 字就送出，之后按整句，单段最长有上限）→ 双工 TTS `qwen-audio-4-tts`、音色 `longanhuan_v4`（`providers/dashscope_tts.py`：连接池复用一个 WebSocket，每次回复一个 task；被打断时直接丢弃这条连接，晚到的旧音频不会播出；服务端欠着 `task-started`、已发文字的音频或 `task-finished` 时超过流的超时不吭声就按超时失败、丢弃连接并预热新连接，等大脑写下一句不算欠）。ASR 建连超时和传输层错误映射为 LiveKit 可重试的 `APITimeoutError` / `APIConnectionError`，断了会重连。
 - **两个提供方**：`v2_pipeline_sol`「深度教练」：大脑是 Magpie 的 `codex/gpt-6.2-sol`（低推理强度），用 `llm.FallbackAdapter` 兜底到极速大脑：单次尝试超时（`COACH_SOL_TIMEOUT_S`）、5xx、429、网络错误时这一轮立刻由极速大脑回答，后台探测恢复后切回。`v2_pipeline_fast`「极速教练」：DashScope `qwen4-35b-a3b`，关思考。配置了 `MAGPIE_API_KEY` 时默认深度教练，否则极速教练；`COACHW_PROVIDER` 可覆盖。`qwen`（Qwen Realtime）保留作 A/B。
 - **客户端零 Key、产品名**：所有模型 / ASR / TTS 密钥只在服务端环境变量里。`/v1/providers` 的 `label` 是面向跑者的名字（「深度教练」「极速教练」），不出现模型名、厂商名或环境变量名，`missing_env` 恒为空；服务端没配好的提供方在 `/v1/session` 返回 400。
 - 用户的提问照常由模型直接回答，必须调用工具或使用注入的状态。
 
 #### 4.2.2 跑者记忆与画像卡（COCH-28）
 
-- **跑者是谁**：token API 用邀请码和 `athlete_id` 在 PostgreSQL 里找到或建出用户（`workouts/store.ensure_user`），把 `user_id` 签进 `SessionMeta`；没有数据库、邀请码对不上或数据库出错时为空，教练照常工作，只是没有记忆。
+- **跑者是谁**：token API 用邀请码和 `athlete_id` 在 PostgreSQL 里找到或建出用户（`workouts/store.ensure_user`），把 `user_id` 签进 `SessionMeta`；没有数据库、邀请码对不上、数据库出错或 2 秒内没查到时为空（不拖慢手机 15 秒的取 token），教练照常工作，只是没有记忆。
 - **`coach_memories` 表**（迁移 `0002_coach_memories.sql`，`runner/memories.py`）：`kind` 为 `injury` / `goal` / `preference` / `note`，按用户隔离、随用户删除。教练调用 `remember_preference(kind, content)` 记下长期偏好：同一内容不重复存，同类相近内容更新原条；`forget_preference(content)` 删除。每人保留的条数有上限。
 - **RunnerProfileCard**（`runner/card.py`、`agent/runner_context.py`）：会话开始时一条只读 SQL 取跑步汇总，加上记忆，生成不超过 300 字的【跑者画像】（总次数、近 7 天、距上次多久、常见心率区间、配速变化、伤病 / 目标 / 偏好），附在系统提示词后面；新跑者给"新跑者"兜底。取卡超时 3 秒或数据库出错时不带卡。日志只记条数。
-- **`get_history`** 先直接查 PostgreSQL 的跑步记录（最近 N 次或最近 N 天），没有用户或库时退回手机 RPC。
+- **`get_history`** 先直接查 PostgreSQL 的跑步记录（最近 N 次或最近 N 天），没有用户或库、查询出错或 3 秒没结果时退回手机 RPC。同一跑者的记忆写入先锁住他的 `users` 行，新跑者并发的第一次写入也不会存成两条。
 - **用户交代的事**（`coach/requests.py`）：教练调用 `remember_request(text, every_minutes, every_km, lasting)` 记下来，`forget_request(id)` 取消（0 取消全部）。支持**按时间**（`every_minutes`，最短 30 秒）和**按距离**（`every_km`，最短 0.1 公里；模型未传 `every_km` 时也会从 `text` 里解析"每公里 / 每 500 米 / 每两公里"等表达）两种周期，最多 10 条。到时间或到距离（只算运动进行中、手表数据新鲜、用户真正开始运动后）由 brain 放出一条节点优先级的 cue；与公里分段同时到达的距离要求会合并进分段播报。所有要求都写进【运动状态】的"用户交代过：#1「…」"，不带周期的（"别叫我加油"）靠这条让模型照做。要求和口述的产品意见仍存在 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json` 和 `feedback/<日期>.jsonl`（`agent/memory.py`、`agent/feedback.py`），只存用户的原话。
 
 ### 4.3 Director：一次运动的时间线

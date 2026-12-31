@@ -72,6 +72,9 @@ class MemoryStore:
         if not key:
             raise ValueError("content is empty")
         with self.db.connection() as conn, conn.transaction():
+            # serialize this athlete's writes on their user row: FOR UPDATE below locks nothing
+            # while they have no memories yet, so two first writes would both insert
+            conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
             rows = conn.execute(
                 "SELECT id, kind, content FROM coach_memories"
                 " WHERE user_id = %s AND kind = %s AND active ORDER BY id FOR UPDATE",

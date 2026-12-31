@@ -30,6 +30,8 @@ from coachw.workouts.store import WorkoutStore, WrongInvite
 # Only athlete_id and room are logged; never the invite code or the person's name (spec 11).
 logger = logging.getLogger("coachw.api")
 
+RUNNER_USER_TIMEOUT_S = 2.0
+
 
 class SessionRequest(BaseModel):
     invite_code: str
@@ -119,7 +121,15 @@ def create_app(
         if store is None:
             return ""
         try:
-            return await asyncio.to_thread(store.ensure_user, athlete_id, invite_name)
+            # the phone gives up on the token after 15 s: a slow database costs only the memory
+            return await asyncio.wait_for(
+                asyncio.to_thread(store.ensure_user, athlete_id, invite_name), RUNNER_USER_TIMEOUT_S
+            )
+        except TimeoutError:
+            logger.warning(
+                "runner user lookup timed out, no runner memory athlete_id=%s", athlete_id
+            )
+            return ""
         except WrongInvite:
             logger.info(
                 "athlete id bound to another invite, no runner memory athlete_id=%s", athlete_id

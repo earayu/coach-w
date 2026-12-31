@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+import psycopg
 from livekit.agents import Agent, RunContext, function_tool, llm
 
 from coachw.agent.memory import AthleteMemory
@@ -126,6 +127,8 @@ ForgetPreference = Callable[[str], Awaitable[dict[str, Any]]]
 CONTROL_DEDUP_S = 10.0
 # A second request this soon after the first is the same start (tool and words both asked).
 START_DEDUP_S = 30.0
+# the runs lookup must not keep the athlete waiting; the phone has its own records
+HISTORY_TIMEOUT_S = 3.0
 
 
 class CoachAgent(Agent):
@@ -248,12 +251,16 @@ class CoachAgent(Agent):
         """
         days = max(0, min(int(days), 365))
         limit = max(1, min(int(limit), 20))
+        result: dict[str, Any] | None = None
         if self._runs is not None:
-            result = await self._runs(days, limit)
-        elif self._workout_history is not None:
-            # no database: the phone's own records (spec 11)
+            try:
+                result = await asyncio.wait_for(self._runs(days, limit), HISTORY_TIMEOUT_S)
+            except (TimeoutError, psycopg.Error) as e:  # a slow or broken database
+                logger.warning("runs lookup failed, asking the phone: %s", type(e).__name__)
+        if result is None and self._workout_history is not None:
+            # no database, or it failed: the phone's own records (spec 11)
             result = await self._workout_history("running", limit)
-        else:
+        if result is None:
             result = {"available": False, "reason": "no history here"}
         # workout history is health data: log only the outcome (spec 11)
         logger.info("tool get_history called available=%s", result.get("available"))

@@ -7,13 +7,14 @@ import json
 import aiohttp
 import pytest
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIStatusError, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, stt
 
 from coachw.providers.dashscope_asr import (
     SAMPLE_RATE,
     STT,
     ASROptions,
     TranscriptEvents,
+    audio_append,
     session_update,
 )
 
@@ -34,6 +35,10 @@ def test_session_update_asks_for_chinese_with_server_vad():
     assert msg["session"]["sample_rate"] == SAMPLE_RATE == 16000
     assert msg["session"]["turn_detection"] == {"type": "server_vad", "silence_duration_ms": 500}
     assert msg["session"]["input_audio_transcription"] == {"language": "zh"}
+    # every client event carries its own id
+    appended = json.loads(audio_append(b"\x00\x00"))
+    ids = {msg["event_id"], appended["event_id"], json.loads(audio_append(b""))["event_id"]}
+    assert len(ids) == 3 and all(len(i) == 32 for i in ids)
 
 
 def test_a_sentence_starts_grows_and_ends():
@@ -124,5 +129,64 @@ def test_the_stream_sends_100ms_chunks_and_emits_the_transcript():
         final = [e for e in events if e.type is E.FINAL_TRANSCRIPT]
         assert final[0].alternatives[0].text == "开始吧"
         assert ws.closed
+
+    asyncio.run(main())
+
+
+def speak(stream, ms: int = 300) -> None:
+    silence = b"\x00\x00" * (SAMPLE_RATE // 20)  # 50 ms
+    for _ in range(ms // 50):
+        stream.push_frame(rtc.AudioFrame(silence, SAMPLE_RATE, 1, SAMPLE_RATE // 20))
+
+
+async def final_text(stream) -> str:
+    async for e in stream:
+        if e.type is E.FINAL_TRANSCRIPT:
+            return e.alternatives[0].text
+    raise AssertionError("no transcript")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), aiohttp.ClientConnectionError("refused")],
+    ids=["handshake-timeout", "transport"],
+)
+def test_a_failed_connect_is_retried_by_livekit(error):
+    async def main():
+        ws, attempts = FakeWS(), []
+
+        async def connect(timeout):
+            attempts.append(timeout)
+            if len(attempts) == 1:
+                raise error
+            return ws
+
+        recognizer = STT(ASROptions(api_key="k"), connect=connect)
+        stream = recognizer.stream(conn_options=APIConnectOptions(max_retry=1, retry_interval=0))
+        speak(stream)
+        assert await final_text(stream) == "开始吧"
+        await stream.aclose()
+        assert len(attempts) == 2
+
+    asyncio.run(main())
+
+
+def test_a_socket_breaking_mid_stream_is_a_connection_error():
+    async def main():
+        class Broken(FakeWS):
+            async def send_str(self, raw: str) -> None:
+                if json.loads(raw)["type"] == "input_audio_buffer.append":
+                    raise aiohttp.ClientConnectionResetError("reset")
+                await super().send_str(raw)
+
+        async def connect(timeout):
+            return Broken()
+
+        recognizer = STT(ASROptions(api_key="k"), connect=connect)
+        stream = recognizer.stream(conn_options=APIConnectOptions(max_retry=0))
+        speak(stream)
+        with pytest.raises(APIConnectionError, match="ClientConnectionResetError"):
+            await final_text(stream)
+        await stream.aclose()
 
     asyncio.run(main())

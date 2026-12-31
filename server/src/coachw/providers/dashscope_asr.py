@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     stt,
     utils,
 )
@@ -52,6 +54,7 @@ def session_update(opts: ASROptions) -> str:
     return json.dumps(
         {
             "type": "session.update",
+            "event_id": uuid.uuid4().hex,
             "session": {
                 "modalities": ["text"],
                 "input_audio_format": "pcm",
@@ -65,7 +68,11 @@ def session_update(opts: ASROptions) -> str:
 
 def audio_append(pcm: bytes) -> str:
     return json.dumps(
-        {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode("ascii")}
+        {
+            "type": "input_audio_buffer.append",
+            "event_id": uuid.uuid4().hex,
+            "audio": base64.b64encode(pcm).decode("ascii"),
+        }
     )
 
 
@@ -175,7 +182,13 @@ class SpeechStream(stt.SpeechStream):
     async def _run(self) -> None:
         opts = self._stt.opts
         events = TranscriptEvents(opts.language)
-        ws = await self._stt._connect(self._conn_options.timeout)
+        # LiveKit retries only its own retryable errors; anything else ends listening for good
+        try:
+            ws = await self._stt._connect(self._conn_options.timeout)
+        except TimeoutError as e:
+            raise APITimeoutError("asr connect timed out") from e
+        except aiohttp.ClientError as e:
+            raise APIConnectionError(f"asr connect failed: {type(e).__name__}") from e
 
         async def send() -> None:
             await ws.send_str(session_update(opts))
@@ -207,6 +220,8 @@ class SpeechStream(stt.SpeechStream):
             done, _ = await asyncio.wait((sending, receiving), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+        except aiohttp.ClientError as e:  # the socket broke mid-stream
+            raise APIConnectionError(f"asr connection lost: {type(e).__name__}") from e
         finally:
             await utils.aio.gracefully_cancel(sending, receiving)
             await ws.close()

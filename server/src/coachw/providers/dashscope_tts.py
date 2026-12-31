@@ -10,6 +10,10 @@ played yet and cancels this stream. The connection is then closed and thrown awa
 reused: binary frames carry no task id, so audio of the cut-off sentence still in flight would
 otherwise be played as the start of the next reply.
 
+A server that goes quiet while it owes us something (`task-started`, audio for text we sent,
+`task-finished`) fails the task with APITimeoutError after the stream's timeout; waiting for the
+brain to write its next sentence is not owed and never times out.
+
 Protocol per the DashScope WebSocket TTS API (`/api-ws/v1/inference/`, duplex streaming);
 measured TTFA 334 ms on a warm connection from the Hong Kong host (maintainer, 2026-12-31).
 """
@@ -19,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +34,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     tts,
     utils,
 )
@@ -211,19 +217,33 @@ class SynthesizeStream(tts.SynthesizeStream):
         if first is None:
             return  # nothing to say: no task, the connection stays untouched
 
-        task = DuplexTask(utils.shortuuid(), opts)
+        task = DuplexTask(uuid.uuid4().hex, opts)
         started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        stall_s = self._conn_options.timeout
+        # since when the server owes us a reply (None: nothing owed, e.g. the brain is thinking)
+        owed_since: float | None = None
+
+        async def say(ws: Any, msg: str) -> None:
+            nonlocal owed_since
+            await ws.send_str(msg)
+            if owed_since is None:
+                owed_since = loop.time()
 
         async def send(ws: Any) -> None:
             await started.wait()
-            await ws.send_str(task.continue_task(first))
+            await say(ws, task.continue_task(first))
             async for text in sentences:
-                await ws.send_str(task.continue_task(text))
-            await ws.send_str(task.finish_task())
+                await say(ws, task.continue_task(text))
+            await say(ws, task.finish_task())
 
         async def receive(ws: Any) -> None:
+            nonlocal owed_since
             while True:
                 msg = await ws.receive()
+                # any word from the server pays what is owed, except while it still owes the
+                # start or the end of the task
+                owed_since = loop.time() if task.state in ("starting", "finishing") else None
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     emitter.push(msg.data)
                 elif msg.type == aiohttp.WSMsgType.TEXT:
@@ -235,17 +255,32 @@ class SynthesizeStream(tts.SynthesizeStream):
                 else:
                     raise APIConnectionError(f"tts connection closed ({msg.type.name})")
 
+        async def watchdog() -> None:
+            while True:
+                await asyncio.sleep(min(stall_s / 4, 0.5))
+                if owed_since is not None and loop.time() - owed_since > stall_s:
+                    raise APITimeoutError(f"tts server silent for {stall_s:.1f}s in {task.state}")
+
         # a failed or cancelled task leaves the connection mid-task: the pool drops it
         async with self._tts.pool.connection(timeout=self._conn_options.timeout) as ws:
             try:
                 await ws.send_str(task.run_task())
+                owed_since = loop.time()  # task-started
                 emitter.start_segment(segment_id=request_id)
                 sending = asyncio.create_task(send(ws))
                 receiving = asyncio.create_task(receive(ws))
+                watching = asyncio.create_task(watchdog())
+                running = {sending, receiving, watching}
                 try:
-                    await asyncio.gather(sending, receiving)
+                    # done when the server finished the task; the first error ends it early
+                    while not receiving.done():
+                        done, running = await asyncio.wait(
+                            running, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for t in done:
+                            t.result()
                 finally:
-                    await utils.aio.gracefully_cancel(sending, receiving)
+                    await utils.aio.gracefully_cancel(sending, receiving, watching)
                 emitter.end_segment()
             except BaseException:
                 # stop the server synthesizing a reply nobody will hear, and have a warm

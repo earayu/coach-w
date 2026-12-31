@@ -5,7 +5,7 @@ import json
 
 import aiohttp
 import pytest
-from livekit.agents import APIConnectOptions
+from livekit.agents import APIConnectOptions, APITimeoutError
 
 from coachw.providers.dashscope_tts import TTS, DuplexTask, TaskFailed, TTSOptions
 
@@ -60,7 +60,8 @@ def test_a_task_ignores_other_tasks_and_raises_on_failure():
 
 class FakeWS:
     """A DashScope duplex endpoint: one audio frame per sentence, finished on finish-task.
-    The server's `hold` keeps the audio back, as a slow server would."""
+    The server's `hold` keeps the audio back, as a slow server would; actions in its `mute` are
+    never answered, as a stuck server would."""
 
     def __init__(self, server: "Server") -> None:
         self.server = server
@@ -76,10 +77,14 @@ class FakeWS:
         self.sent.append(msg)
         task_id, action = msg["header"]["task_id"], msg["header"]["action"]
         if action == "run-task":
-            if self.server.fail:
+            if action in self.server.mute:
+                pass
+            elif self.server.fail:
                 self._text(server("task-failed", task_id, error_code="E", error_message="no"))
             else:
                 self._text(server("task-started", task_id))
+        elif action in self.server.mute:
+            pass
         elif action == "continue-task" and not self.server.hold:
             self.inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, FRAME, None))
         elif action == "finish-task" and not self.server.hold:
@@ -96,9 +101,10 @@ class FakeWS:
 
 
 class Server:
-    def __init__(self, *, fail: bool = False, hold: bool = False) -> None:
+    def __init__(self, *, fail: bool = False, hold: bool = False, mute: frozenset = frozenset()):
         self.fail = fail
         self.hold = hold
+        self.mute = mute
         self.sockets: list[FakeWS] = []
 
     async def connect(self, timeout: float) -> FakeWS:
@@ -138,6 +144,8 @@ def test_a_reply_is_streamed_sentence_by_sentence_and_the_socket_reused():
         assert len(srv.sockets) == 1 and not ws.closed
         ids = {m["header"]["task_id"] for m in ws.sent}
         assert len(ids) == 2
+        # 32-character UUIDs, as DashScope's docs ask
+        assert all(len(i) == 32 and int(i, 16) >= 0 for i in ids)
         await tts.aclose()
 
     asyncio.run(main())
@@ -197,6 +205,61 @@ def test_a_failed_task_is_an_error_and_its_socket_is_dropped():
         await stream.aclose()
         assert srv.sockets[0].closed and srv.sockets[0] not in tts.pool._connections
         assert errors and errors[0].recoverable is False
+        await tts.aclose()
+
+    asyncio.run(main())
+
+
+QUICK = APIConnectOptions(max_retry=0, timeout=0.2)
+
+
+@pytest.mark.parametrize(
+    "silent",
+    [{"run-task"}, {"continue-task", "finish-task"}, {"finish-task"}],
+    ids=["no-task-started", "no-audio", "no-task-finished"],
+)
+def test_a_server_that_goes_quiet_times_out_and_loses_its_socket(silent):
+    async def main():
+        srv = Server(mute=frozenset(silent))
+        tts = TTS(OPTS, connect=srv.connect)
+        stream = tts.stream(conn_options=QUICK)
+        stream.push_text("今天的目标是轻松跑五公里。")
+        stream.end_input()
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        with pytest.raises(APITimeoutError):
+            async for _ in stream:
+                pass
+        assert loop.time() - began < 2
+        await stream.aclose()
+        stuck = srv.sockets[0]
+        assert stuck.closed and stuck not in tts.pool._connections
+        await tts.aclose()
+
+    asyncio.run(main())
+
+
+def test_waiting_for_the_brains_next_sentence_is_not_a_timeout():
+    async def main():
+        srv = Server()
+        tts = TTS(OPTS, connect=srv.connect)
+        stream = tts.stream(conn_options=QUICK)
+        stream.push_text("这一公里你跑得很稳，")
+        frames = []
+
+        async def listen():
+            async for ev in stream:
+                frames.append(ev.frame.data.tobytes())
+
+        listening = asyncio.create_task(listen())
+        # the brain thinks for longer than the stream's timeout before its next sentence
+        await asyncio.sleep(0.6)
+        stream.push_text("保持住。")
+        stream.end_input()
+        await listening
+        await stream.aclose()
+        assert b"".join(frames) == FRAME * 2
+        assert srv.sockets[0] in tts.pool._connections
         await tts.aclose()
 
     asyncio.run(main())
