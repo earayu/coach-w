@@ -44,6 +44,10 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, 
   const firstLoad = useRef(true);
   const prefetched = useRef(false);
   const [attempt, setAttempt] = useState(0);
+  // the newest credential generation, and the one whose request last answered 401
+  const latestTick = useRef(authTick);
+  latestTick.current = authTick;
+  const unauthorizedTick = useRef<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [active, setActive] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
@@ -92,6 +96,7 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, 
     preread.current = null;
     setLoading(!shownRaw);
     setError(null);
+    const reqTick = latestTick.current;
     load(year, ctrl.signal)
       .then((d) => {
         const raw = cache ? cache.write(year, d) : JSON.stringify(d);
@@ -110,6 +115,14 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, 
       .catch((e: unknown) => {
         if ((e as Error).name === "AbortError") return;
         const kind = e instanceof DashboardError ? e.kind : "server";
+        if (kind === "unauthorized") {
+          // sent with credentials the app has replaced since: ask again with the new ones
+          if (latestTick.current > reqTick) {
+            setAttempt((n) => n + 1);
+            return;
+          }
+          unauthorizedTick.current = reqTick;
+        }
         // offline or a server hiccup: keep showing the local copy, quietly
         if (shownRaw && (kind === "network" || kind === "server")) return;
         if (kind !== "network" && kind !== "server") cache?.remove(year);
@@ -122,14 +135,14 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, 
     // `load` is a fresh closure on every render of the parent; the page is keyed by who it loads
   }, [year, attempt]);
 
-  // an expired token answered 401, then the app swapped in a fresh one: try again with it
-  const errorNow = useRef(error);
-  errorNow.current = error;
-  const seenTick = useRef(authTick);
+  // a 401 from an expired token, healed by a fresh one from the app: if the fresh one arrived while
+  // that request was in flight, retry at once; otherwise retry when it arrives. A page that never
+  // got a 401 ignores new tokens (no remount, no refetch).
   useEffect(() => {
-    if (authTick === seenTick.current) return;
-    seenTick.current = authTick;
-    if (errorNow.current === "unauthorized") setAttempt((n) => n + 1);
+    const failed = unauthorizedTick.current;
+    if (failed === null || authTick <= failed) return;
+    unauthorizedTick.current = null;
+    setAttempt((n) => n + 1);
   }, [authTick]);
 
   // after the first fresh answer, fill the other years in idle time so the first switch is instant too

@@ -380,6 +380,42 @@ describe("instant open in the app", () => {
     expect(heroKm()).toBe("33.3");
   });
 
+  it("retries with the refreshed token when it arrives before the old request's 401", async () => {
+    const tok = (sub: string, n: number) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ sub, n })).replace(/=+$/, "")}.sig`;
+    installAuthBridge();
+    window.__COACHW_AUTH__ = { accessToken: tok("user-a", 1) };
+    const fresh = `Bearer ${tok("user-a", 2)}`;
+    const stale = pending();
+    const sent: string[] = [];
+    const fetcher = vi.fn((_url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>).Authorization;
+      sent.push(auth);
+      return auth === fresh ? Promise.resolve(new Response(JSON.stringify(dash(44.4)), { status: 200 })) : stale.p;
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await mount("/app/dashboard"); // the first request, with the expired token, is in flight
+
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: tok("user-a", 2) });
+    });
+    await settle();
+    stale.resolve(new Response(JSON.stringify({ detail: "expired" }), { status: 401 }));
+    await settle();
+    await settle(); // the 401, then the retry's answer
+    expect(sent[1]).toBe(fresh); // retried at once with the refreshed token
+    expect(heroKm()).toBe("44.4");
+    expect(root.textContent).not.toContain("登录信息无效");
+
+    // healthy now: a further refresh neither remounts nor refetches
+    const before = fetcher.mock.calls.length;
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: tok("user-a", 3) });
+    });
+    await settle();
+    expect(fetcher.mock.calls.length).toBe(before);
+    expect(heroKm()).toBe("44.4");
+  });
+
   it("gives credentials that name nobody a fresh page and never the injected boot data", async () => {
     // a token without `sub` and no athlete id: identity unknown
     const nobody = (n: number) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ n })).replace(/=+$/, "")}.sig`;
