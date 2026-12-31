@@ -34,6 +34,7 @@ from coachw.providers import (
     default_provider,
     get_realtime_model,
     provider_catalog,
+    qwen_live,
     set_delegate,
     status_in_instructions,
     uses_advisor,
@@ -70,9 +71,12 @@ class FakeDashScope:
         self.got = asyncio.Condition()
         self.sockets: list[web.WebSocketResponse] = []
         self.model = None
+        self.reject_updates = False
+        self.connections = 0
 
     async def handler(self, request):
         self.model = request.query.get("model")
+        self.connections += 1
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.sockets.append(ws)
@@ -82,6 +86,11 @@ class FakeDashScope:
             async with self.got:
                 self.received.append(event)
                 self.got.notify_all()
+            if event["type"] == "session.update":
+                if self.reject_updates:  # a voice the model refuses: 1011 right after the update
+                    await ws.close(code=1011)
+                    break
+                await ws.send_json({"type": "session.updated", "session": event["session"]})
         return ws
 
     async def play(self, *events):
@@ -287,6 +296,146 @@ def test_a_reconnect_cancels_pending_delegations():
         assert not [e for e in fake.received if e["type"] == "session.commentary.append"]
         await rt.aclose()
         await server.cleanup()
+
+    asyncio.run(main())
+
+
+def test_tool_calls_run_once_and_their_results_go_back_as_session_item_create():
+    async def main():
+        _, session, sent = live_session()
+        calls: list[llm.FunctionCall] = []
+        session.on("function_call", calls.append)
+        item = {
+            "type": "function_call",
+            "call_id": "call_9",
+            "name": "set_quiet",
+            "arguments": '{"quiet": true}',
+        }
+        wrapped = {
+            "type": "session.event",
+            "event": {"type": "response.output_item.done", "item": item},
+        }
+        session.on_server_event(wrapped)
+        session.on_server_event({"type": "response.output_item.done", "item": item})  # again
+        other = {"type": "function_call", "call_id": "call_10", "name": "control_workout"}
+        session.on_server_event({"type": "response.output_item.done", "item": other})
+        session.on_server_event(
+            {"type": "response.output_item.done", "item": {"type": "message", "id": "m"}}
+        )
+        assert [(c.call_id, c.name, c.arguments) for c in calls] == [
+            ("call_9", "set_quiet", '{"quiet": true}'),
+            ("call_10", "control_workout", "{}"),
+        ]
+        await session._append_items(
+            [
+                llm.FunctionCallOutput(
+                    call_id="call_9", name="set_quiet", output='{"ok": true}', is_error=False
+                ),
+                llm.ChatMessage(role="user", content=["不发"]),
+            ]
+        )
+        assert [(e["type"], e["item"]) for e in sent] == [
+            (
+                "session.item.create",
+                {"type": "function_call_output", "call_id": "call_9", "output": '{"ok": true}'},
+            )
+        ]
+        assert not {e["type"] for e in sent} & FORBIDDEN
+        await session.aclose()
+
+    asyncio.run(main())
+
+
+def test_a_tool_call_reaches_livekit_through_the_adapter():
+    async def main():
+        fake, server, env = await start_fake()
+        adapter = get_realtime_model(LIVE_DUPLEX, env)
+        rt = adapter.session()
+        generations = []
+        rt.on("generation_created", generations.append)
+        await rt._update_session(instructions="你是教练", tools=[])
+        await fake.wait_for("session.update")
+        item = {"type": "function_call", "call_id": "c1", "name": "set_quiet", "arguments": "{}"}
+        await fake.play(
+            {"type": "session.event", "event": {"type": "response.output_item.done", "item": item}}
+        )
+        for _ in range(50):
+            if generations:
+                break
+            await asyncio.sleep(0.02)
+        (generation,) = generations
+        calls = [c async for c in generation.function_stream]
+        assert [c.call_id for c in calls] == ["c1"]
+        await rt.aclose()
+        await server.cleanup()
+
+    asyncio.run(main())
+
+
+def test_a_greeting_before_the_handshake_is_said_once_the_session_is_confirmed():
+    async def main():
+        _, session, sent = live_session()
+        session._generate_reply(instructions="欢迎回来，接着跑")  # inbox.resumed: before the socket
+        session._generate_reply(instructions="欢迎回来，我们接着跑")  # only the latest is kept
+        assert sent == []
+        session.on_server_event({"type": "session.updated"})
+        assert [(e["type"], e["content"]) for e in sent] == [
+            ("session.commentary.append", "欢迎回来，我们接着跑")
+        ]
+        session.on_server_event({"type": "session.updated"})  # said once
+        assert len(sent) == 1
+        await session.aclose()
+
+    asyncio.run(main())
+
+
+def test_a_greeting_asked_before_the_socket_reaches_the_server():
+    async def main():
+        fake, server, env = await start_fake()
+        rt = get_realtime_model(LIVE_DUPLEX, env).session()
+        asked = rt.generate_reply(instructions="欢迎回来")  # the resumed greeting
+        await rt._update_session(instructions="你是教练", tools=[])
+        (said,) = await fake.wait_for("session.commentary.append")
+        assert said["content"] == "欢迎回来"
+        first = [e["type"] for e in fake.received]
+        assert first.index("session.update") < first.index("session.commentary.append")
+        await rt.aclose()
+        assert asked.done()  # failed by the close, not left to LiveKit's 10 s timeout
+        await server.cleanup()
+
+    asyncio.run(main())
+
+
+def test_closing_before_session_updated_counts_against_the_retry_limit(monkeypatch):
+    monkeypatch.setattr(qwen_live, "RECONNECT_BACKOFF_S", 0.001)
+
+    async def main():
+        fake, server, env = await start_fake()
+        fake.reject_updates = True  # every socket: 1011 right after the first update
+        rt = get_realtime_model(LIVE_DUPLEX, env).session()
+        errors = []
+        rt.on("error", errors.append)
+        await rt._update_session(instructions="你是教练", tools=[])
+        for _ in range(200):
+            if errors:
+                break
+            await asyncio.sleep(0.02)
+        assert len(errors) == 1 and not errors[0].recoverable
+        assert fake.connections == qwen_live.RECONNECT_ATTEMPTS
+        assert rt.duplex_session._main.done()
+        await rt.aclose()
+        await server.cleanup()
+
+    asyncio.run(main())
+
+
+def test_a_confirmed_session_resets_the_failure_count():
+    async def main():
+        _, session, _ = live_session()
+        session._failures = 4
+        session.on_server_event({"type": "session.updated"})
+        assert session._failures == 0
+        await session.aclose()
 
     asyncio.run(main())
 

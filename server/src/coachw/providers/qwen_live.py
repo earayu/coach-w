@@ -17,7 +17,11 @@ The 4-live protocol, as measured on the Hong Kong host (2026-12-31/2027-01-01, C
 - speaking on request: `session.commentary.append` (no `response.create`, no
   `conversation.item.create`); the server answers `session.commentary.appended` and speaks;
 - client delegation: `session.delegation.created` (question in `summary`, else `arguments.request`)
-  answered with `session.commentary.append` carrying the `delegation_id`.
+  answered with `session.commentary.append` carrying the `delegation_id`;
+- tool calls: `response.output_item.done` with a `function_call` item, top level or wrapped in a
+  `session.event`; the result goes back as `session.item.create` with a `function_call_output`;
+- the session is usable once `session.updated` arrives: a socket that drops before it counts as a
+  failed connection (a voice the model rejects closes with 1011 right after the first update).
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ DELEGATION_FALLBACK = "后台暂时没有结论，先按他现在的感觉给一
 # the runner's words count as said once no new piece arrives for this long
 INPUT_FINAL_AFTER_S = 1.0
 RECONNECT_ATTEMPTS = 5
+RECONNECT_BACKOFF_S = 2.0
 CONNECT_TIMEOUT_S = 10.0
 
 Delegate = Callable[[str], Awaitable[str]]
@@ -64,6 +69,27 @@ Delegate = Callable[[str], Awaitable[str]]
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
     return env.get(name, "").strip() or default
+
+
+def function_call_item(event: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The `function_call` item of a `response.output_item.done`, at the top level or wrapped in
+    a `session.event`; None for anything else."""
+    if event.get("type") == "session.event":
+        inner = next(
+            (
+                v
+                for v in event.values()
+                if isinstance(v, dict) and v.get("type") == "response.output_item.done"
+            ),
+            None,
+        )
+        return function_call_item(inner) if inner is not None else None
+    if event.get("type") != "response.output_item.done":
+        return None
+    item = event.get("item")
+    if isinstance(item, dict) and item.get("type") == "function_call" and item.get("call_id"):
+        return item
+    return None
 
 
 def delegation_question(event: Mapping[str, Any]) -> str:
@@ -121,6 +147,11 @@ class LiveDuplexSession(llm.DuplexSession):
         self._heard_id = ""
         self._heard_timer: asyncio.TimerHandle | None = None
         self._delegations: set[asyncio.Task[None]] = set()
+        self._calls: set[str] = set()  # call ids already handed to LiveKit on this socket
+        # the session is usable once the server confirms it; a cue asked before then waits here
+        self._ready = False
+        self._pending_commentary: str | None = None
+        self._failures = 0
         self._main = asyncio.create_task(self._run(), name="LiveDuplexSession.run")
 
     # -- outbound ------------------------------------------------------------------------------
@@ -164,6 +195,10 @@ class LiveDuplexSession(llm.DuplexSession):
                 )
 
     def commentary(self, content: str, delegation_id: str | None = None) -> None:
+        if not self._ready and not delegation_id:
+            # a greeting asked before the handshake: the latest one is said once it is done
+            self._pending_commentary = content
+            return
         event: dict[str, Any] = {"type": "session.commentary.append", "content": content}
         if delegation_id:
             event["delegation_id"] = delegation_id
@@ -178,8 +213,19 @@ class LiveDuplexSession(llm.DuplexSession):
         self.send(self.session_update())
 
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
-        # 4-live takes no conversation items; what it must know rides in the instructions
-        return None
+        # only tool results go back; anything else the model must know rides in the instructions
+        for item in items:
+            if item.type == "function_call_output":
+                self.send(
+                    {
+                        "type": "session.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": item.call_id,
+                            "output": item.output,
+                        },
+                    }
+                )
 
     def _update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN):
         return None
@@ -218,11 +264,36 @@ class LiveDuplexSession(llm.DuplexSession):
             self._on_heard(str(event.get("delta") or event.get("text") or ""))
         elif kind == "session.delegation.created":
             self._delegate(event)
+        elif kind == "session.updated":
+            self._on_updated()
+        elif (call := function_call_item(event)) is not None:
+            self._on_function_call(call)
         elif kind == "error":
             error = event.get("error") or {}
             logger.warning("4-live error: %s", error.get("code") or error.get("type"))
-        elif kind not in ("session.created", "session.updated", "session.commentary.appended"):
+        elif kind not in ("session.created", "session.commentary.appended"):
             logger.debug("4-live event not handled: %s", kind)
+
+    def _on_updated(self) -> None:
+        self._ready = True
+        self._failures = 0  # only a confirmed session counts as a good connection
+        if (pending := self._pending_commentary) is not None:
+            self._pending_commentary = None
+            self.commentary(pending)
+
+    def _on_function_call(self, item: dict[str, Any]) -> None:
+        call_id = str(item["call_id"])
+        if call_id in self._calls:
+            return  # the same call reported twice runs once
+        self._calls.add(call_id)
+        self.emit(
+            "function_call",
+            llm.FunctionCall(
+                call_id=call_id,
+                name=str(item.get("name") or ""),
+                arguments=str(item.get("arguments") or "{}"),
+            ),
+        )
 
     def _on_heard(self, text: str) -> None:
         if not text:
@@ -285,41 +356,52 @@ class LiveDuplexSession(llm.DuplexSession):
             http.ws_connect(f"{m.url}?model={m.model}", headers=headers), CONNECT_TIMEOUT_S
         )
 
+    async def _failed(self, error: Exception) -> bool:
+        """Counts a failed connection and waits out the backoff; True when it is time to give up."""
+        self._failures += 1
+        logger.warning("4-live connection failed (%d): %s", self._failures, type(error).__name__)
+        if self._failures >= RECONNECT_ATTEMPTS:
+            self.emit(
+                "error",
+                llm.RealtimeModelError(
+                    timestamp=time.time(),
+                    label=self._duplex_model.label,
+                    error=error,
+                    recoverable=False,
+                ),
+            )
+            return True
+        await asyncio.sleep(min(RECONNECT_BACKOFF_S * 2 ** (self._failures - 1), 10))
+        return False
+
     async def _run(self) -> None:
         await self._configured.wait()  # the whole configuration goes in the first update
-        failures = 0
         async with aiohttp.ClientSession() as http:
             while not self._closing:
                 try:
                     ws = await self._connect(http)
                 except (TimeoutError, aiohttp.ClientError) as e:
-                    failures += 1
-                    logger.warning("4-live connect failed (%d): %s", failures, type(e).__name__)
-                    if failures >= RECONNECT_ATTEMPTS:
-                        self.emit(
-                            "error",
-                            llm.RealtimeModelError(
-                                timestamp=time.time(),
-                                label=self._duplex_model.label,
-                                error=e,
-                                recoverable=False,
-                            ),
-                        )
+                    if await self._failed(e):
                         return
-                    await asyncio.sleep(min(2**failures, 10))
                     continue
                 if self._ws is not None:
                     self._cancel_delegations()  # asked on the old socket, unanswerable here
                     self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
-                failures = 0
                 self._ws = ws
                 self._out = asyncio.Queue()
+                self._ready = False
+                self._calls.clear()
                 self.send(self.session_update())
                 writer = asyncio.create_task(self._write(ws))
                 try:
                     await self._read(ws)
                 finally:
                     await utils.aio.cancel_and_wait(writer)
+                if not self._ready and not self._closing:
+                    # dropped before the session was confirmed (e.g. 1011 on the first update)
+                    error = ConnectionError(f"closed before session.updated: {ws.close_code}")
+                    if await self._failed(error):
+                        return
 
     async def _write(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
@@ -341,6 +423,8 @@ class LiveDuplexSession(llm.DuplexSession):
     async def aclose(self) -> None:
         await super().aclose()
         self._cancel_delegations()
+        self._calls.clear()
+        self._pending_commentary = None
         self._finish_heard()
         if self._ws is not None:
             with contextlib.suppress(Exception):
