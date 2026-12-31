@@ -50,8 +50,7 @@ enum AccountService {
             _ = try? await URLSessionTransport().send(request)
         }
         let count = await settings.auth.clear()
-        settings.applySession(nil, count)
-        await wipeLocalData(settings: settings)
+        await endAccount(settings: settings, count: count)
         diag("account", "signed out")
     }
 
@@ -62,11 +61,20 @@ enum AccountService {
         let base = settings.apiBaseURL
         let (_, status) = try await settings.perform { try AuthAPI.deleteAccountRequest(base: base, credentials: $0) }
         try AuthAPI.checkDeleted(status: status)
-        let count = await settings.auth.clear()
-        settings.applySession(nil, count)
         settings.inviteCode = ""
-        await wipeLocalData(settings: settings)
+        let count = await settings.auth.clear()
+        await endAccount(settings: settings, count: count)
         diag("account", "account deleted")
+    }
+
+    /// Waits for the wipe `applySession` starts when the session goes away, the same one a
+    /// refused refresh runs. `auth`'s own change notice may have got there first and started it.
+    private static func endAccount(settings: AppSettings, count: Int) async {
+        if let wipe = settings.applySession(nil, count) ?? settings.accountWipe {
+            await wipe.value
+        } else {
+            await wipeLocalData(settings: settings)
+        }
     }
 
     /// Nothing of the previous account may show up for the next one: the dashboard cache

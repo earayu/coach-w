@@ -107,10 +107,13 @@ struct DashboardWebView: UIViewRepresentable {
             // later loads get it at document start, the open page through its hook
             coordinator.lastCredentials = credentials
             installScripts(webView.configuration.userContentController)
-            if case .bearer(let token, let athlete) = credentials {
-                webView.evaluateJavaScript(
-                    DashboardBridge.setAuthScript(accessToken: token, athleteID: athlete, origin: site), completionHandler: nil
-                )
+            // a page still loading may have run its document-start scripts with the old token and
+            // has no hook yet: the new one waits for `didFinish`
+            if case .bearer(let token, let athlete) = credentials,
+               let script = coordinator.authDelivery.update(
+                   DashboardBridge.setAuthScript(accessToken: token, athleteID: athlete, origin: site)
+               ) {
+                webView.evaluateJavaScript(script, completionHandler: nil)
             }
         }
         if coordinator.lastBootGeneration != bootGeneration {
@@ -145,6 +148,8 @@ struct DashboardWebView: UIViewRepresentable {
         /// Whether the page has finished loading once (later reloads happen behind it), and the
         /// fresher data waiting for that.
         var delivery = BootDataDelivery()
+        /// The same for a refreshed sign-in: its `pending` is the auth script waiting for the load.
+        var authDelivery = BootDataDelivery()
         var hasShown: Bool { delivery.hasShown }
         private var downloads: [ObjectIdentifier: URL] = [:]
 
@@ -269,6 +274,9 @@ struct DashboardWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             Self.lockZoom(webView.scrollView)
+            if let auth = authDelivery.pageLoaded() {
+                webView.evaluateJavaScript(auth, completionHandler: nil)
+            }
             if let waiting = delivery.pageLoaded() {
                 webView.evaluateJavaScript(waiting, completionHandler: nil)
             }

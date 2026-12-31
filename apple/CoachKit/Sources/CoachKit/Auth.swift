@@ -510,3 +510,53 @@ public actor AuthSessionManager {
         onChange?(session, changeCount)
     }
 }
+
+// MARK: - Session changes on the phone
+
+/// How the phone's session moved from one value to the next (COCH-41). The app wipes what
+/// belongs to the account (dashboard cache, web storage, HTTP cache, running sync ledger) when
+/// an account ends, whether the user signed out or a refused refresh cleared it; a seed athlete
+/// signing in is the same person moving to an account and keeps everything.
+public enum AuthSessionTransition: Equatable, Sendable {
+    case unchanged
+    /// No session before (a new user, or a seed athlete binding Apple): nothing to wipe.
+    case signedIn
+    /// Same account, new tokens.
+    case refreshed
+    /// Signed out, deleted, or a refresh the server refused.
+    case signedOut
+    /// One account replaced by another without a sign-out in between.
+    case switchedAccount
+
+    public static func between(_ old: AuthSession?, _ new: AuthSession?) -> AuthSessionTransition {
+        switch (old, new) {
+        case (nil, nil): .unchanged
+        case (nil, .some): .signedIn
+        case (.some, nil): .signedOut
+        case let (.some(old), .some(new)):
+            if old.accountID != new.accountID { .switchedAccount }
+            else if old == new { .unchanged }
+            else { .refreshed }
+        }
+    }
+
+    /// Whether what the phone kept for the previous account has to go.
+    public var endsAccount: Bool { self == .signedOut || self == .switchedAccount }
+}
+
+/// When the app refreshes the access token on its own, so the embedded page never holds a dead
+/// one (COCH-41).
+public enum SessionFreshness {
+    /// After a refresh that did not move the expiry (offline), the next try waits this long.
+    public static let retryDelay: TimeInterval = 30
+
+    /// Seconds to wait before the next refresh: none when the token is already inside the
+    /// refresh leeway (cold start or a wake after a long sleep), `retryDelay` when the last
+    /// refresh, made for `attemptedFor`, left the expiry where it was.
+    public static func delay(
+        expiresAt: Date, now: Date, attemptedFor: Date? = nil, leeway: TimeInterval = AuthSession.refreshLeeway
+    ) -> TimeInterval {
+        if let attemptedFor, expiresAt <= attemptedFor { return retryDelay }
+        return max(0, expiresAt.timeIntervalSince(now) - leeway)
+    }
+}

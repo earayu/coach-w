@@ -124,13 +124,28 @@ final class AppSettings {
     }
 
     /// The session `auth` holds, mirrored on the main actor; an older notice that arrives late
-    /// (`count` not newer than the last one) is dropped.
-    func applySession(_ new: AuthSession?, _ count: Int) {
-        guard count > sessionChangeCount else { return }
+    /// (`count` not newer than the last one) is dropped. When an account ends here, whether by
+    /// sign-out, deletion or a refresh the server refused, the phone forgets what it kept for it;
+    /// the returned task finishes once it has. A seed athlete signing in keeps everything.
+    @discardableResult
+    func applySession(_ new: AuthSession?, _ count: Int) -> Task<Void, Never>? {
+        guard count > sessionChangeCount else { return nil }
         sessionChangeCount = count
+        let transition = AuthSessionTransition.between(session, new)
         session = new
         keepSessionFresh()
+        guard transition.endsAccount else { return nil }
+        diag("account", "account ended on the phone (\(transition)), clearing local data")
+        let previous = accountWipe
+        accountWipe = Task {
+            await previous?.value
+            await AccountService.wipeLocalData(settings: self)
+        }
+        return accountWipe
     }
+
+    /// The latest wipe `applySession` started.
+    @ObservationIgnored private(set) var accountWipe: Task<Void, Never>?
 
     @ObservationIgnored private var freshness: Task<Void, Never>?
 
@@ -146,11 +161,14 @@ final class AppSettings {
         let auth = auth
         freshness = Task {
             var due = expiresAt
+            var attemptedFor: Date?
             while !Task.isCancelled {
-                // offline, a failed refresh tries again in half a minute, not in a tight loop
-                let wait = max(30, due.timeIntervalSinceNow - AuthSession.refreshLeeway)
-                try? await Task.sleep(for: .seconds(wait))
+                // already due (cold start, a long sleep): now; offline, a refresh that did not
+                // move the expiry tries again in half a minute, not in a tight loop
+                let wait = SessionFreshness.delay(expiresAt: due, now: .now, attemptedFor: attemptedFor)
+                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
                 guard !Task.isCancelled, let fresh = await auth.validSession() else { return }
+                attemptedFor = due
                 due = fresh.expiresAt
             }
         }

@@ -58,8 +58,9 @@ public enum DashboardBridge {
     public static let authEvent = "coachw:auth"
 
     /// JavaScript to run on an open page after the access token was refreshed: replaces
-    /// `window.__COACHW_AUTH__`, calls `window.__COACHW_SET_AUTH__` when the page defines it and
-    /// fires `coachw:auth`, so the page keeps going without a reload.
+    /// `window.__COACHW_AUTH__`, then calls `window.__COACHW_SET_AUTH__` when the page defines it
+    /// and otherwise fires `coachw:auth` (never both, so a page listening to both hears it once).
+    /// The page keeps going without a reload.
     public static func setAuthScript(accessToken: String, athleteID: String, origin: URL) -> String {
         let originJS = originLiteral(origin)
         return """
@@ -69,8 +70,11 @@ public enum DashboardBridge {
           try {
             Object.defineProperty(window, "__COACHW_AUTH__", { value: auth, writable: true, configurable: true, enumerable: false });
           } catch (e) {}
-          if (typeof window.__COACHW_SET_AUTH__ === "function") { window.__COACHW_SET_AUTH__(auth); }
-          window.dispatchEvent(new CustomEvent(\(jsStringLiteral(authEvent)), { detail: auth }));
+          if (typeof window.__COACHW_SET_AUTH__ === "function") {
+            window.__COACHW_SET_AUTH__(auth);
+          } else {
+            window.dispatchEvent(new CustomEvent(\(jsStringLiteral(authEvent)), { detail: auth }));
+          }
         })();
         """
     }
@@ -217,6 +221,7 @@ public enum DashboardBridge {
 /// When fresher boot data reaches an open page (COCH-35). A page that has not finished its first
 /// load may already have run its document-start scripts with older data, so the update waits and
 /// goes out once the load finishes; only the newest one is kept.
+/// Also holds a refreshed sign-in (`setAuthScript`) that arrived while the page was loading.
 public struct BootDataDelivery: Equatable, Sendable {
     public private(set) var hasShown = false
     public private(set) var pending: String?

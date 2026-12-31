@@ -26,6 +26,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         CoachCatalog.shared.refresh(settings)
         // HealthKit may have launched us in the background for a new run (spec 11.1)
         RunningPageSync.shared.install(settings: settings)
+        // back from the background (the refresh timer does not run while suspended): an access
+        // token that ran out meanwhile is refreshed before the page or the coach needs it
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in _ = await settings.auth.validSession() }
+        }
         // the coach dot on the watch (spec 7.6): on every change, at each workout start, and on
         // each presence check so it never goes stale on the wrist
         let showCoachOnWatch: @MainActor () -> Void = {

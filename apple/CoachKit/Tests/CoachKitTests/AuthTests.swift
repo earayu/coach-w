@@ -393,3 +393,88 @@ private func dashboard(_ credentials: AuthCredentials) throws -> URLRequest {
     #expect(script.contains("coachw:auth"))
     #expect(!script.contains("</script>"))
 }
+
+@Test func setAuthScriptCallsTheHookOrFiresTheEventNeverBoth() throws {
+    let script = DashboardBridge.setAuthScript(accessToken: "t", athleteID: "a-1", origin: URL(string: base)!)
+    let hook = try #require(script.range(of: "window.__COACHW_SET_AUTH__(auth);"))
+    let otherwise = try #require(script.range(of: "} else {"))
+    let event = try #require(script.range(of: "window.dispatchEvent("))
+    // the event only sits in the else branch, after the hook call
+    #expect(hook.upperBound <= otherwise.lowerBound)
+    #expect(otherwise.upperBound <= event.lowerBound)
+    #expect(script.components(separatedBy: "dispatchEvent(").count == 2)
+    #expect(script.components(separatedBy: "__COACHW_SET_AUTH__(auth)").count == 2)
+}
+
+// MARK: Delivering a refreshed sign-in to the page
+
+@Test func refreshedSignInWaitsForAPageStillLoading() {
+    var delivery = BootDataDelivery()
+    let first = DashboardBridge.setAuthScript(accessToken: "access-2", athleteID: "a-1", origin: URL(string: base)!)
+    let second = DashboardBridge.setAuthScript(accessToken: "access-3", athleteID: "a-1", origin: URL(string: base)!)
+    #expect(delivery.update(first) == nil)
+    #expect(delivery.update(second) == nil)
+    // only the newest token reaches the page, once, when it has loaded
+    #expect(delivery.pageLoaded() == second)
+    #expect(delivery.pending == nil)
+    let third = DashboardBridge.setAuthScript(accessToken: "access-4", athleteID: "a-1", origin: URL(string: base)!)
+    #expect(delivery.update(third) == third)
+}
+
+// MARK: Session transitions (passive sign-out vs. claim)
+
+@Test func sessionTransitionsTellAnEndedAccountFromAClaim() {
+    let a = session(1)
+    let refreshed = session(2)
+    let other = AuthSession(
+        accessToken: "access-9", refreshToken: "refresh-9", expiresAt: t0.addingTimeInterval(900),
+        userID: "user-2", athleteID: "99999999-2222-3333-4444-555555555555"
+    )
+    // a seed athlete (no session) binding Apple: same person, nothing is wiped
+    #expect(AuthSessionTransition.between(nil, a) == .signedIn)
+    #expect(!AuthSessionTransition.between(nil, a).endsAccount)
+    #expect(AuthSessionTransition.between(a, refreshed) == .refreshed)
+    #expect(!AuthSessionTransition.between(a, refreshed).endsAccount)
+    #expect(AuthSessionTransition.between(a, a) == .unchanged)
+    #expect(AuthSessionTransition.between(nil, nil) == .unchanged)
+    // manual sign-out, deletion or a refused refresh all end the account
+    #expect(AuthSessionTransition.between(a, nil) == .signedOut)
+    #expect(AuthSessionTransition.between(a, nil).endsAccount)
+    #expect(AuthSessionTransition.between(a, other) == .switchedAccount)
+    #expect(AuthSessionTransition.between(a, other).endsAccount)
+}
+
+@Test func refusedRefreshIsAnEndedAccount() async throws {
+    let server = FakeServer()
+    await server.configure(refreshStatus: 401)
+    let start = session(1, expiresAt: t0.addingTimeInterval(30))
+    let changes = Changes()
+    let manager = AuthSessionManager(
+        storage: InMemoryAuthSessionStorage(start), transport: server, base: base, now: { t0 }
+    ) { changes.record($0, $1) }
+    #expect(await manager.validSession() == nil)
+    let notice = try #require(changes.all.last)
+    #expect(notice.0 == nil)
+    #expect(AuthSessionTransition.between(start, notice.0).endsAccount)
+}
+
+// MARK: Keeping the token fresh
+
+@Test func overdueTokenRefreshesAtOnce() {
+    // cold start after the token ran out, or inside the leeway: no wait
+    #expect(SessionFreshness.delay(expiresAt: t0.addingTimeInterval(-3600), now: t0) == 0)
+    #expect(SessionFreshness.delay(expiresAt: t0.addingTimeInterval(30), now: t0) == 0)
+    #expect(SessionFreshness.delay(expiresAt: t0.addingTimeInterval(AuthSession.refreshLeeway), now: t0) == 0)
+    // otherwise shortly before expiry, never a floor of 30 s
+    #expect(SessionFreshness.delay(expiresAt: t0.addingTimeInterval(900), now: t0) == 900 - AuthSession.refreshLeeway)
+    #expect(SessionFreshness.delay(expiresAt: t0.addingTimeInterval(70), now: t0) == 10)
+}
+
+@Test func refreshThatDidNotMoveTheExpiryBacksOff() {
+    let expired = t0.addingTimeInterval(-10)
+    // offline: the refresh left the expiry where it was
+    #expect(SessionFreshness.delay(expiresAt: expired, now: t0, attemptedFor: expired) == SessionFreshness.retryDelay)
+    // it worked: the next refresh is due shortly before the new expiry
+    let renewed = t0.addingTimeInterval(900)
+    #expect(SessionFreshness.delay(expiresAt: renewed, now: t0, attemptedFor: expired) == 900 - AuthSession.refreshLeeway)
+}

@@ -85,6 +85,11 @@ final class DashboardDataStore {
                 self.boot = loaded.scripts
                 self.generation += 1
                 diag("dashboard", "boot data from cache, \(loaded.json.count / 1024) KB")
+            } else if loaded == nil, let session = settings.session, session.needsRefresh(at: .now) {
+                // nothing cached to draw: the page will fetch with the token it is handed at
+                // load, so an expired one is refreshed first (a cached page shows at once)
+                _ = await settings.auth.validSession()
+                guard self.owner == next else { return }
             }
             self.isReady = true
             self.refresh(settings)
