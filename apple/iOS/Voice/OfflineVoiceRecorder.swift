@@ -30,6 +30,8 @@ final class OfflineVoiceRecorder: NSObject {
     private var state: State = .idle
     /// A recording stopped (to hand the microphone to the coach) but not transcribed yet.
     private var pending: (url: URL, duration: TimeInterval, began: Date)?
+    /// Bumped by `discard`: a transcription already under way gives nothing back.
+    private var generation = 0
     private let directory = URL.applicationSupportDirectory.appending(path: "offline-voice", directoryHint: .isDirectory)
 
     /// Shorter recordings hold nothing worth transcribing.
@@ -104,14 +106,38 @@ final class OfflineVoiceRecorder: NSObject {
         }
     }
 
+    /// Consent revoked, or the account signed out, deleted or switched (COCH-54): stops at once,
+    /// releases the engine when asked, deletes every recording not yet transcribed and makes a
+    /// transcription already under way give nothing back. Never asks the speech recognizer.
+    func discard(releaseEngine: Bool) {
+        generation += 1
+        stopRecording(releaseEngine: releaseEngine)
+        if let recording = pending {
+            pending = nil
+            try? FileManager.default.removeItem(at: recording.url)
+        }
+        // recordings kept earlier because they could not be transcribed belong to the same runner
+        if let leftovers = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for url in leftovers where url.pathExtension == "m4a" { try? FileManager.default.removeItem(at: url) }
+        }
+        diag("offline-voice", "offline recordings discarded")
+    }
+
     /// Stops and transcribes. Returns the text said offline, or nil when there was nothing.
     func stopAndTranscribe(releaseEngine: Bool = false) async -> String? {
         stopRecording(releaseEngine: releaseEngine)
         guard let recording = pending else { return nil }
         pending = nil
         let url = recording.url, began = recording.began
+        let asked = generation
         diag("offline-voice", "transcribing on the phone")
-        guard let text = await Self.transcribe(url), !text.isEmpty else {
+        let transcript = await Self.transcribe(url)
+        guard asked == generation else {
+            // discarded meanwhile: the words go nowhere
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let text = transcript, !text.isEmpty else {
             diag("offline-voice", "nothing transcribed; audio kept")
             return nil
         }

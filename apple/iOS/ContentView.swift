@@ -17,7 +17,12 @@ struct ContentView: View {
     /// Today's free voice minutes ran out (429): Pro is offered once, never mid-run (COCH-46).
     @State private var showPaywall = false
     @State private var paywallAfterRun = false
+    /// What the AI voice consent sheet was opened for (Guideline 5.1.2(i), COCH-54).
+    @State private var consentFor: VoiceIntent?
+    /// Set by the coach picker's 「现在和教练聊聊」; the consent sheet opens once the picker is gone.
+    @State private var consentAfterPicker = false
     private let catalog = CoachCatalog.shared
+    private let watch = WatchPairing.shared
 
     #if DEBUG
     private var uiPreview: UIPreviewScene? {
@@ -48,6 +53,10 @@ struct ContentView: View {
                 ProPaywallView(reason: .quotaUsedUp, settings: settings)
             }
             .sheet(isPresented: $showCoachPicker, onDismiss: {
+                if consentAfterPicker {
+                    consentAfterPicker = false
+                    consentFor = .talkNow
+                }
                 guard settingsAfterPicker else { return }
                 settingsAfterPicker = false
                 showSettings = true
@@ -56,9 +65,20 @@ struct ContentView: View {
                     settings: settings,
                     catalog: catalog,
                     isVoiceActive: voice.isActive,
-                    onTalkNow: { Task { await voice.start(settings: settings) } },
+                    onTalkNow: { request(.talkNow, fromPicker: true) },
                     onOpenSettings: { settingsAfterPicker = true }
                 )
+            }
+            .sheet(item: $consentFor) { intent in
+                AIConsentSheet {
+                    // the account that saw the sheet agrees; a sign-out meanwhile agrees nothing
+                    if settings.isConfigured { AIConsentRecord.grant(settings.accountKey) }
+                    consentFor = nil
+                    perform(intent, withVoice: true)
+                } onDecline: {
+                    // nothing connects, the microphone stays off; the 「数据」 tab is untouched
+                    consentFor = nil
+                }
             }
         }
         .tint(Theme.accent)
@@ -85,10 +105,13 @@ struct ContentView: View {
             if let preview = uiPreview {
                 if preview == .settings { showSettings = true }
                 if preview == .coachPicker { showCoachPicker = true }
+                if preview == .consent { consentFor = .startRun }
                 return
             }
             #endif
-            if settings.autoConnect, settings.isConfigured { await voice.start(settings: settings) }
+            if settings.autoConnect, AIConsentRecord.gate(wantsVoice: settings.isConfigured, settings: settings) == .proceed {
+                await connectVoice()
+            }
             await mirror.requestAuthorization()
             PlaceFinder.shared.requestPermission()
         }
@@ -116,7 +139,7 @@ struct ContentView: View {
                 onPause: { mirror.pause() },
                 onResume: { mirror.resume() },
                 onEnd: { mirror.end() },
-                onConnectVoice: { Task { await voice.start(settings: settings) } },
+                onConnectVoice: { request(.connectDuringRun) },
                 onToggleMute: { Task { await voice.toggleMute() } },
                 onStopVoice: {
                     diag("phone-ui", "disconnect voice tapped on the dashboard")
@@ -131,15 +154,10 @@ struct ContentView: View {
                 coachName: catalog.name(for: settings),
                 coachJoinsWorkouts: settings.wantsCoachForWorkout,
                 lastError: mirror.lastError,
+                noWatchHint: watch.isKnownUnpaired ? noWatchHint : nil,
                 isStartingWatch: mirror.isStartingWatch,
                 isWatchSlowToStart: mirror.isWatchSlowToStart,
-                onStart: {
-                    Task {
-                        // the coach talks while the watch wakes up, which can take a while (COCH-17)
-                        if settings.wantsCoachForWorkout, !voice.isActive { await voice.start(settings: settings) }
-                        await mirror.startOnWatch(.running)
-                    }
-                },
+                onStart: { request(.startRun) },
                 onCancelStart: { mirror.cancelStart() },
                 onToggleMute: { Task { await voice.toggleMute() } },
                 onStopVoice: {
@@ -153,11 +171,62 @@ struct ContentView: View {
         }
     }
 
+    // MARK: Voice consent (Guideline 5.1.2(i), COCH-54)
+
+    /// Asks before the first AI voice session of this account; afterwards goes straight on.
+    private func request(_ intent: VoiceIntent, fromPicker: Bool = false) {
+        let wantsVoice = switch intent {
+        case .startRun: settings.wantsCoachForWorkout && !voice.isActive
+        case .talkNow, .connectDuringRun: settings.isConfigured && !voice.isActive
+        }
+        switch AIConsentRecord.gate(wantsVoice: wantsVoice, settings: settings) {
+        case .proceedWithoutVoice:
+            perform(intent, withVoice: false)
+        case .proceed:
+            perform(intent, withVoice: true)
+        case .askConsent:
+            diag("phone-ui", "asking for ai voice consent before \(intent.rawValue)")
+            // two sheets at once drop one: the picker asks once it has gone
+            if fromPicker { consentAfterPicker = true } else { consentFor = intent }
+        }
+    }
+
+    private func perform(_ intent: VoiceIntent, withVoice: Bool) {
+        Task {
+            switch intent {
+            case .startRun:
+                // the coach talks while the watch wakes up, which can take a while (COCH-17)
+                if withVoice { await connectVoice() }
+                // an iPhone without a watch (an App Store reviewer's) keeps the coach on the line
+                // and says recording needs the watch, instead of failing to launch a missing app
+                guard watch.canStartWatch else {
+                    diag("phone", "start run without a paired apple watch: voice only")
+                    return
+                }
+                await mirror.startOnWatch(.running)
+            case .talkNow, .connectDuringRun:
+                if withVoice { await connectVoice() }
+            }
+        }
+    }
+
+    /// The one place this screen brings the voice coach; `VoiceSession.start` checks the consent
+    /// once more.
+    private func connectVoice() async {
+        await voice.start(settings: settings)
+    }
+
+    private var noWatchHint: String {
+        settings.wantsCoachForWorkout
+            ? "未连接 Apple Watch：点「开始跑步」先和教练聊聊；配对手表后即可记录跑步"
+            : "需要配对 Apple Watch 才能记录跑步"
+    }
+
     #if DEBUG
     @ViewBuilder
     private func previewBody(_ scene: UIPreviewScene) -> some View {
         switch scene {
-        case .lobby, .settings, .coachPicker:
+        case .lobby, .settings, .coachPicker, .consent:
             CoachHomeView(
                 voice: VoiceVisualState(
                     mode: .idle,
@@ -209,6 +278,15 @@ struct ContentView: View {
     #endif
 }
 
+/// What a tap wanted the voice coach for.
+private enum VoiceIntent: String, Identifiable {
+    case startRun = "start run"
+    case talkNow = "talk now"
+    case connectDuringRun = "connect during run"
+
+    var id: String { rawValue }
+}
+
 #if DEBUG
 private enum UIPreviewScene: String {
     case lobby
@@ -217,6 +295,7 @@ private enum UIPreviewScene: String {
     case recordDetail = "record_detail"
     case settings
     case coachPicker = "coach_picker"
+    case consent
 }
 
 /// Synthetic fixtures used solely when launching Simulator with `COACHW_UI_PREVIEW` in DEBUG builds.

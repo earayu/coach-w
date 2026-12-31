@@ -13,6 +13,9 @@ struct CoachHomeView<Records: View>: View {
     /// Starting a run also brings the coach (spec 7.6).
     var coachJoinsWorkouts = true
     let lastError: String?
+    /// No Apple Watch paired with this iPhone (COCH-54): 「开始跑步」 stays enabled and brings the
+    /// coach; this quiet line says recording a run needs the watch.
+    var noWatchHint: String? = nil
     var isStartingWatch = false
     var isWatchSlowToStart = false
     let onStart: () -> Void
@@ -33,6 +36,15 @@ struct CoachHomeView<Records: View>: View {
                 statusLine
                     .padding(.top, 28)
                     .padding(.horizontal, 32)
+                if let noWatchHint, !isStartingWatch {
+                    Label(noWatchHint, systemImage: "applewatch.slash")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.tertiaryText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 10)
+                        .padding(.horizontal, 32)
+                }
                 Spacer(minLength: 24)
                 voicePill
                     .padding(.bottom, 20)

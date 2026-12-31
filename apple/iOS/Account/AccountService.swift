@@ -16,6 +16,7 @@ enum AccountService {
         identityToken: String, rawNonce: String, fullName: PersonNameComponents?, settings: AppSettings
     ) async throws -> AuthTokenResponse {
         let legacy = settings.legacyCredentials
+        let accountBefore = settings.accountKey
         let request = try AuthAPI.appleSignInRequest(
             base: settings.apiBaseURL,
             identityToken: identityToken,
@@ -34,6 +35,11 @@ enum AccountService {
         let session = response.session(issuedAt: .now)
         let count = await settings.auth.install(session)
         settings.applySession(session, count)
+        if settings.accountKey != accountBefore {
+            // e.g. an invite account bound to Apple: the voice session belonged to the old key
+            // and its consent does not carry over (COCH-54)
+            await VoiceSession.shared.stop(discardOfflineSpeech: true)
+        }
         if legacy != nil {
             // the account owns the runs now; the 「数据」 tab and coach switch over by account key
             settings.inviteCode = ""
@@ -64,6 +70,8 @@ enum AccountService {
         try AuthAPI.checkDeleted(status: status)
         // the same Apple ID signed up again is a new runner and gets the first-run guide
         FirstRunRecord.forget(accountKey)
+        // and is asked again before AI voice coaching (Guideline 5.1.2(i), COCH-54)
+        AIConsentRecord.revoke(accountKey)
         settings.inviteCode = ""
         let count = await settings.auth.clear()
         await endAccount(settings: settings, count: count)
@@ -84,6 +92,10 @@ enum AccountService {
     /// (`dashboard_cache.json`), the web view's storage and HTTP cache, the running sync ledger
     /// and the coach list.
     static func wipeLocalData(settings: AppSettings) async {
+        // the coach leaves with the account, and nothing it could not hear is kept (COCH-54)
+        await VoiceSession.shared.stop(discardOfflineSpeech: true)
+        // also when the coach was already gone: a transcription still under way gives nothing back
+        OfflineVoiceRecorder.shared.discard(releaseEngine: true)
         await DashboardDataStore.shared.wipe()
         await WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast

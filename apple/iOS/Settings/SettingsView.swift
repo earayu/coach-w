@@ -18,7 +18,12 @@ struct SettingsView: View {
     @State private var confirmDelete = false
     @State private var accountBusy: String?
     @State private var showPaywall = false
+    /// This account agreed to AI voice coaching (COCH-54); read from `AIConsentRecord`.
+    @State private var aiConsent = false
+    @State private var showConsentSheet = false
+    @State private var confirmRevoke = false
     private let billing = Billing.shared
+    private let voice = VoiceSession.shared
     private let runningPage = RunningPageSync.shared
 
     var body: some View {
@@ -66,6 +71,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("在手机或手表上开始跑步，教练就自动陪你；跑完陪你聊几句，安静 2 分钟后自己离开。关掉后只由手表记录和震动。换教练在「AI 教练」页左上角的「换教练」，下次接通时生效。")
                 }
+
+                privacySection
 
                 membershipSection
 
@@ -144,6 +151,23 @@ struct SettingsView: View {
         .sheet(isPresented: $showPaywall) {
             ProPaywallView(settings: settings)
         }
+        .sheet(isPresented: $showConsentSheet) {
+            AIConsentSheet(agreeTitle: AIConsentCopy.agreeOnly) {
+                if settings.isConfigured { AIConsentRecord.grant(settings.accountKey) }
+                refreshConsent()
+                showConsentSheet = false
+            } onDecline: {
+                showConsentSheet = false
+            }
+        }
+        .confirmationDialog(AIConsentCopy.revokeTitle, isPresented: $confirmRevoke, titleVisibility: .visible) {
+            Button(AIConsentCopy.revokeConfirm, role: .destructive) { revokeConsent() }
+            Button(AIConsentCopy.revokeCancel, role: .cancel) {}
+        } message: {
+            Text(AIConsentCopy.revokeWhileActive)
+        }
+        .onAppear { refreshConsent() }
+        .onChange(of: settings.accountKey) { _, _ in refreshConsent() }
         .task { await billing.refreshEntitlement() }
         .confirmationDialog("退出登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { Task { await signOut() } }
@@ -157,6 +181,52 @@ struct SettingsView: View {
         } message: {
             Text("将永久删除你的账号，以及全部跑步数据、教练记忆和公开主页，无法恢复。Apple 健康里的记录不受影响。")
         }
+    }
+
+    // MARK: Privacy (Guideline 5.1.2(i), COCH-54)
+
+    private var privacySection: some View {
+        Section {
+            Toggle(AIConsentCopy.settingsToggle, isOn: Binding(
+                get: { aiConsent },
+                set: { on in
+                    if on {
+                        // turning it on shows the same explanation before anything is agreed
+                        showConsentSheet = true
+                    } else if voice.isActive {
+                        confirmRevoke = true
+                    } else {
+                        revokeConsent()
+                    }
+                }
+            ))
+            .disabled(!settings.isConfigured)
+            Link(destination: LegalLinks.privacyPolicy) {
+                Label(AIConsentCopy.privacyLink, systemImage: "doc.text.magnifyingglass")
+            }
+        } header: {
+            Text(AIConsentCopy.settingsSection)
+        } footer: {
+            Text(!settings.isConfigured ? AIConsentCopy.settingsSignedOut
+                : aiConsent ? AIConsentCopy.settingsGranted : AIConsentCopy.settingsNotGranted)
+        }
+    }
+
+    private func refreshConsent() {
+        aiConsent = settings.isConfigured && AIConsentRecord.isGranted(settings.accountKey)
+    }
+
+    /// Takes effect at once: a coach on the line goes, and the next voice session asks again.
+    private func revokeConsent() {
+        AIConsentRecord.revoke(settings.accountKey)
+        refreshConsent()
+        guard voice.isActive else {
+            // nothing said offline before the revoke is transcribed later
+            OfflineVoiceRecorder.shared.discard(releaseEngine: true)
+            return
+        }
+        diag("phone-ui", "ai voice consent revoked during a voice session: stopping the coach")
+        Task { await voice.stop(discardOfflineSpeech: true) }
     }
 
     // MARK: Membership
