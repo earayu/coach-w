@@ -293,7 +293,7 @@ struct ProPaywallView: View {
                 .font(.headline)
                 .foregroundStyle(Theme.accent)
             if let date = billing.entitlement?.expiresDate {
-                Text("当前周期到 \(date.formatted(date: .long, time: .omitted))，到期前会自动续期")
+                Text(PaywallTerms.period(endsOn: date.formatted(date: .long, time: .omitted), willAutoRenew: billing.willAutoRenew))
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .multilineTextAlignment(.center)
@@ -370,17 +370,26 @@ struct ProPaywallView: View {
         }
     }
 
-    /// Guideline 3.1.2: the price, the period, that it renews, how to cancel.
+    /// Guideline 3.1.2: the price, the period, that it renews, how to cancel; a trial only
+    /// when this Apple ID is eligible for it.
     private func renewalTerms(for product: Product) -> String {
-        let period = ProPlan(rawValue: product.id)?.periodText ?? "每期"
-        var text = "订阅会自动续期：\(product.displayPrice) / \(period.dropFirst())。"
-        if let trial = trialText(product) { text += "\(trial)，试用结束后开始扣费。" }
-        text += "确认购买后将从你的 Apple 账户扣款。除非在当前周期结束前至少 24 小时关闭自动续期，否则订阅将按相同价格自动续订，"
-        text += "并在当前周期结束前 24 小时内扣款。你可以随时在 App Store 的账户设置里管理或取消订阅。"
-        return text
+        let period = String((ProPlan(rawValue: product.id)?.periodText ?? "每期").dropFirst())
+        return PaywallTerms.renewal(
+            price: product.displayPrice, period: period, trial: freeTrialOffer(product),
+            trialEligible: billing.introEligibility[product.id]
+        )
     }
 
+    /// The trial label, only when the App Store said this Apple ID can take it.
     private func trialText(_ product: Product) -> String? {
+        guard let offer = freeTrialOffer(product),
+              PaywallTerms.showsTrial(hasFreeTrialOffer: true, eligible: billing.introEligibility[product.id])
+        else { return nil }
+        return offer
+    }
+
+    /// e.g. 「免费试用 1 周」 when the plan has a free-trial intro offer, eligible or not.
+    private func freeTrialOffer(_ product: Product) -> String? {
         guard let offer = product.subscription?.introductoryOffer, offer.paymentMode == .freeTrial else { return nil }
         return "免费试用 \(Self.periodText(offer.period))"
     }

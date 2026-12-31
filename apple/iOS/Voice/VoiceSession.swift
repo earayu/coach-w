@@ -498,6 +498,8 @@ final class VoiceSession: NSObject {
         switch error {
         case TokenError.invalidBaseURL, TokenError.unknownInvite, TokenError.quotaExhausted,
              TokenError.providerUnavailable: .final
+        // the rate limit passes: back off and try again, a run keeps its coach
+        case TokenError.rateLimited: .network
         case TokenError.server(let code): ReconnectPolicy.drop(forHTTPStatus: code)
         default: .network
         }

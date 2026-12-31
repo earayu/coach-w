@@ -63,21 +63,86 @@ private let proBody = json(#"""
     #expect(e.isPro)
 }
 
-@Test func syncOutcomeDecidesWhetherToFinish() {
+@Test func syncOutcomeFollowsTheServerContract() {
     let synced = SubscriptionSyncOutcome.interpret(status: 200, data: proBody)
     guard case .synced(let e) = synced else {
         Issue.record("expected synced")
         return
     }
     #expect(e.isPro)
-    #expect(synced.finishesTransaction)
-    #expect(SubscriptionSyncOutcome.interpret(status: 404, data: Data()) == .serverNotReady)
-    #expect(SubscriptionSyncOutcome.serverNotReady.finishesTransaction)
     #expect(SubscriptionSyncOutcome.interpret(status: 401, data: Data()) == .needsSignIn)
-    #expect(!SubscriptionSyncOutcome.needsSignIn.finishesTransaction)
-    #expect(SubscriptionSyncOutcome.interpret(status: 503, data: Data()) == .retryLater(status: 503))
-    #expect(SubscriptionSyncOutcome.interpret(status: 400, data: Data()) == .retryLater(status: 400))
-    #expect(!SubscriptionSyncOutcome.retryLater(status: 503).finishesTransaction)
+    #expect(SubscriptionSyncOutcome.interpret(status: 403, data: Data()) == .belongsToAnotherAccount)
+    #expect(SubscriptionSyncOutcome.interpret(status: 409, data: Data()) == .belongsToAnotherAccount)
+    #expect(SubscriptionSyncOutcome.interpret(status: 422, data: Data()) == .rejected)
+    for status in [404, 405, 501] {
+        #expect(SubscriptionSyncOutcome.interpret(status: status, data: Data()) == .serverNotReady)
+    }
+    for status in [0, 429, 500, 503] {
+        #expect(SubscriptionSyncOutcome.interpret(status: status, data: Data()) == .retryLater(status: status))
+    }
+    #expect(SubscriptionSyncOutcome.interpret(status: 200, data: json("nope")) == .retryLater(status: 200))
+}
+
+@Test func onlyAConfirmedProDeliveryFinishes() {
+    let free = Entitlement(plan: "free", isPro: false, dailyVoiceMinutes: 15, usedVoiceMinutes: 0, remainingVoiceMinutes: 15)
+    let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
+    #expect(SubscriptionSyncOutcome.synced(pro).finishesTransaction)
+    let kept: [SubscriptionSyncOutcome] = [
+        .synced(free), .serverNotReady, .needsSignIn, .belongsToAnotherAccount, .rejected, .retryLater(status: 503),
+    ]
+    for outcome in kept { #expect(!outcome.finishesTransaction) }
+}
+
+@Test func restoreKeepsTheBestResult() {
+    let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
+    var best: SubscriptionSyncOutcome?
+    for next in [SubscriptionSyncOutcome.retryLater(status: 503), .synced(pro), .rejected, .retryLater(status: 0)] {
+        best = SubscriptionSyncOutcome.preferred(best, next)
+    }
+    #expect(best == .synced(pro))
+    #expect(SubscriptionSyncOutcome.preferred(.retryLater(status: 503), .belongsToAnotherAccount) == .belongsToAnotherAccount)
+    #expect(SubscriptionSyncOutcome.preferred(nil, .rejected) == .rejected)
+}
+
+@Test func revocationFinishesOnlyAfterTheServerDroppedPro() {
+    let free = Entitlement(plan: "free", isPro: false, dailyVoiceMinutes: 15, usedVoiceMinutes: 0, remainingVoiceMinutes: 15)
+    let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
+    #expect(RevocationSync.finishes(outcome: .rejected, afterwards: .known(free)))
+    #expect(!RevocationSync.finishes(outcome: .rejected, afterwards: .known(pro)))
+    #expect(!RevocationSync.finishes(outcome: .rejected, afterwards: .failed(status: 503)))
+    #expect(!RevocationSync.finishes(outcome: .rejected, afterwards: .unavailable))
+    #expect(!RevocationSync.finishes(outcome: .retryLater(status: 503), afterwards: .known(free)))
+    #expect(!RevocationSync.finishes(outcome: .needsSignIn, afterwards: .known(free)))
+    #expect(!RevocationSync.finishes(outcome: .serverNotReady, afterwards: .known(free)))
+}
+
+@Test func sessionTooManyRequestsTellsRateLimitFromUsedUpMinutes() {
+    #expect(SessionTooManyRequests.classify(body: json(#"{"detail":"daily voice minutes used up"}"#)) == .dailyMinutesUsedUp)
+    #expect(SessionTooManyRequests.classify(body: json(#"{"detail":"too many requests, try again later"}"#)) == .rateLimited)
+    // anything unreadable never offers Pro
+    #expect(SessionTooManyRequests.classify(body: Data()) == .rateLimited)
+    #expect(SessionTooManyRequests.classify(body: json(#"{"detail":["x"]}"#)) == .rateLimited)
+}
+
+@Test func paywallTermsPromiseATrialOnlyWhenEligible() {
+    let eligible = PaywallTerms.renewal(price: "¥128", period: "年", trial: "免费试用 1 周", trialEligible: true)
+    #expect(eligible.contains("试用结束后按 ¥128 / 年 自动续期"))
+    #expect(!eligible.contains("确认购买后将从你的 Apple 账户扣款"))
+    for unknown in [false, nil] as [Bool?] {
+        let text = PaywallTerms.renewal(price: "¥128", period: "年", trial: "免费试用 1 周", trialEligible: unknown)
+        #expect(!text.contains("试用"))
+        #expect(text.contains("确认购买后将从你的 Apple 账户扣款"))
+    }
+    #expect(PaywallTerms.showsTrial(hasFreeTrialOffer: true, eligible: true))
+    #expect(!PaywallTerms.showsTrial(hasFreeTrialOffer: true, eligible: nil))
+    #expect(!PaywallTerms.showsTrial(hasFreeTrialOffer: true, eligible: false))
+    #expect(!PaywallTerms.showsTrial(hasFreeTrialOffer: false, eligible: true))
+}
+
+@Test func memberCardMentionsRenewalOnlyWhenKnown() {
+    #expect(PaywallTerms.period(endsOn: "2027年2月1日", willAutoRenew: nil) == "当前周期到 2027年2月1日")
+    #expect(PaywallTerms.period(endsOn: "D", willAutoRenew: true).contains("自动续期"))
+    #expect(PaywallTerms.period(endsOn: "D", willAutoRenew: false).contains("不再自动续期"))
 }
 
 @Test func requestsCarryCredentialsAndTheSignedTransaction() throws {
@@ -100,14 +165,19 @@ private let proBody = json(#"""
     #expect(body == ["signed_transaction": "eyJ.jws.sig"])
 }
 
-@Test func proComesFromTheServerOrAnActiveSubscription() {
+@Test func proFollowsTheCurrentAccountsServer() {
     let free = Entitlement(plan: "free", isPro: false, dailyVoiceMinutes: 15, usedVoiceMinutes: 0, remainingVoiceMinutes: 15)
     let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
-    #expect(!ProStatus.isPro(server: nil, activeProductIDs: []))
-    #expect(!ProStatus.isPro(server: free, activeProductIDs: ["com.other.app"]))
-    #expect(ProStatus.isPro(server: pro, activeProductIDs: []))
-    #expect(ProStatus.isPro(server: nil, activeProductIDs: [ProPlan.monthly.productID]))
-    #expect(ProStatus.isPro(server: free, activeProductIDs: [ProPlan.yearly.productID]))
+    let local: Set<String> = [ProPlan.monthly.productID]
+    // the server's Pro always counts
+    #expect(ProStatus.isPro(server: pro, serverHasMemberships: true, isSignedIn: true, activeProductIDs: []))
+    // a server that says free (or failed, or another account) beats this Apple ID's subscription
+    #expect(!ProStatus.isPro(server: free, serverHasMemberships: true, isSignedIn: true, activeProductIDs: local))
+    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: true, isSignedIn: true, activeProductIDs: local))
+    // a server without memberships (404): the App Store's record, signed in only
+    #expect(ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: true, activeProductIDs: local))
+    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: false, activeProductIDs: local))
+    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: true, activeProductIDs: ["com.other"]))
 }
 
 @Test func productIDsMatchTheStoreKitConfiguration() {
@@ -134,7 +204,8 @@ private actor FakeEntitlementService: EntitlementService {
 }
 
 @Test func purchaseFlowAgainstAFakeServer() async {
-    let service = FakeEntitlementService(lookup: .unavailable, outcome: .serverNotReady)
+    let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
+    let service = FakeEntitlementService(lookup: .known(pro), outcome: .synced(pro))
     var machine = SubscriptionStateMachine()
     machine.handle(.loadProducts)
     machine.handle(.productsLoaded(count: 2))
@@ -145,7 +216,7 @@ private actor FakeEntitlementService: EntitlementService {
     #expect(machine.isPro)
     #expect(machine.phase == .subscribed)
     #expect(await service.synced == ["jws"])
-    #expect(await service.fetchEntitlement() == .unavailable)
+    #expect(await service.fetchEntitlement() == .known(pro))
 }
 
 @Test func legalLinksAreTheOfficialPages() {

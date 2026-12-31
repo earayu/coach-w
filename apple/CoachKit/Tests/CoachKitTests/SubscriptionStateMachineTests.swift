@@ -31,11 +31,14 @@ private func purchasing() -> SubscriptionStateMachine {
     #expect(m.isPro)
 }
 
-@Test func serverNotReadyStillUnlocksFromTheAppStore() {
+@Test func serverNotReadyKeepsTheTransactionUnfinished() {
     var m = purchasing()
     m.handle(.purchaseVerified(productID: monthly))
-    #expect(m.handle(.syncFinished(.serverNotReady)) == [.finishTransaction])
-    #expect(m.isPro)
+    #expect(m.handle(.syncFinished(.serverNotReady)) == [])
+    #expect(!m.isPro)
+    #expect(m.failure == .syncDeferred)
+    // Billing then reports the App Store fallback (server without memberships, signed in)
+    m.handle(.entitlementChanged(isPro: true))
     #expect(m.phase == .subscribed)
 }
 
@@ -45,7 +48,10 @@ private func purchasing() -> SubscriptionStateMachine {
     #expect(m.handle(.syncFinished(.retryLater(status: 503))) == [])
     #expect(m.failure == .syncDeferred)
     #expect(!m.isPro)
-    // StoreKit hands it back through Transaction.updates; this time it lands
+    // the store refresh right after must not turn a failed sync into Pro
+    m.handle(.entitlementChanged(isPro: false))
+    #expect(m.failure == .syncDeferred)
+    // StoreKit hands it back (Transaction.updates / unfinished); this time it lands
     #expect(m.handle(.backgroundUpdate(.synced(pro))) == [.finishTransaction])
     #expect(m.isPro)
     #expect(m.phase == .subscribed)
@@ -58,12 +64,51 @@ private func purchasing() -> SubscriptionStateMachine {
     #expect(m.failure == .needsSignIn)
 }
 
-@Test func serverThatSaysNoIsNotPro() {
+@Test func anotherAccountsSubscriptionIsSaidPlainly() {
     var m = purchasing()
     m.handle(.purchaseVerified(productID: monthly))
-    #expect(m.handle(.syncFinished(.synced(free))) == [.finishTransaction])
+    #expect(m.handle(.syncFinished(.belongsToAnotherAccount)) == [])
+    #expect(m.failure == .belongsToAnotherAccount)
+    #expect(m.failure?.message.contains("另一个账号") == true)
     #expect(!m.isPro)
-    #expect(m.failure == .syncDeferred)
+}
+
+@Test func rejectedSubscriptionPromisesNothing() {
+    var m = purchasing()
+    m.handle(.purchaseVerified(productID: monthly))
+    #expect(m.handle(.syncFinished(.rejected)) == [])
+    #expect(m.failure == .rejected)
+    #expect(m.failure?.message.contains("自动") == false)
+    var restoring = ready()
+    restoring.handle(.restoreTapped)
+    #expect(restoring.handle(.restoreFound(.rejected)) == [])
+    #expect(restoring.failure == .rejected)
+}
+
+@Test func serverThatSaysNoIsNotProAndNotFinished() {
+    var m = purchasing()
+    m.handle(.purchaseVerified(productID: monthly))
+    #expect(m.handle(.syncFinished(.synced(free))) == [])
+    #expect(!m.isPro)
+    #expect(m.failure == .notActivated)
+}
+
+@Test func backgroundFailuresDoNotTouchTheScreen() {
+    var m = ready()
+    for outcome in [SubscriptionSyncOutcome.serverNotReady, .needsSignIn, .belongsToAnotherAccount, .rejected, .retryLater(status: 503)] {
+        #expect(m.handle(.backgroundUpdate(outcome)) == [])
+        #expect(m.phase == .ready)
+        #expect(!m.isPro)
+    }
+}
+
+@Test func resetStartsOverForAnotherAccount() {
+    var m = purchasing()
+    m.handle(.purchaseVerified(productID: monthly))
+    m.handle(.syncFinished(.synced(pro)))
+    m.handle(.reset)
+    #expect(m == SubscriptionStateMachine())
+    #expect(!m.isPro)
 }
 
 @Test func cancelPendingUnverifiedAndFailed() {
@@ -148,7 +193,8 @@ private func purchasing() -> SubscriptionStateMachine {
 
 @Test func failureMessagesAreRunnerFacing() {
     let all: [SubscriptionStateMachine.Failure] = [
-        .productsUnavailable, .unverified, .purchaseFailed, .syncDeferred, .needsSignIn, .nothingToRestore, .restoreFailed,
+        .productsUnavailable, .unverified, .purchaseFailed, .syncDeferred, .notActivated, .belongsToAnotherAccount,
+        .rejected, .needsSignIn, .nothingToRestore, .restoreFailed,
     ]
     for failure in all {
         #expect(!failure.message.isEmpty)

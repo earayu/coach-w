@@ -109,17 +109,26 @@ public enum EntitlementLookup: Equatable, Sendable {
     }
 }
 
-/// What `POST /v1/me/subscription/apple` came back with, and what to do with the transaction.
+/// What `POST /v1/me/subscription/apple` came back with, and what to do with the transaction
+/// (server contract: `server/src/coachw/api/entitlement.py`, COCH-45).
+///
+/// A transaction is finished only once the server has confirmed delivery (`synced` with Pro on).
+/// Every other answer leaves it unfinished: StoreKit hands it back through `Transaction.updates`
+/// / `Transaction.unfinished`, and the app tries again at the next launch or sign-in.
 public enum SubscriptionSyncOutcome: Equatable, Sendable {
-    /// The server granted it: show the new entitlement and finish the transaction.
+    /// 2xx: the server recorded it and answers with the account's entitlement.
     case synced(Entitlement)
-    /// The server does not take subscriptions yet: finish the transaction and unlock Pro from
-    /// the App Store's own record, so a paying runner never waits on the server.
+    /// 404 / 405 / 501: the server does not take subscriptions yet.
     case serverNotReady
-    /// Not signed in with Apple (subscriptions belong to an account).
+    /// 401: not signed in with Apple, or the session ended.
     case needsSignIn
-    /// Offline, 5xx, a refusal: keep the transaction unfinished; StoreKit hands it back through
-    /// `Transaction.updates` and the next launch tries again.
+    /// 403 (the purchase's `appAccountToken` is another account's) or 409 (this subscription
+    /// already unlocks another account).
+    case belongsToAnotherAccount
+    /// 422: invalid, expired, revoked or not a Pro product. Also the server's answer after it
+    /// recorded a refund or revocation.
+    case rejected
+    /// 5xx, 429, no answer, an unreadable body: try again later.
     case retryLater(status: Int)
 
     public static func interpret(status: Int, data: Data) -> SubscriptionSyncOutcome {
@@ -129,18 +138,60 @@ public enum SubscriptionSyncOutcome: Equatable, Sendable {
                 return .retryLater(status: status)
             }
             return .synced(entitlement)
+        case 401: return .needsSignIn
+        case 403, 409: return .belongsToAnotherAccount
+        case 422: return .rejected
         case 404, 405, 501: return .serverNotReady
-        case 401, 403: return .needsSignIn
         default: return .retryLater(status: status)
         }
     }
 
-    /// Whether the transaction may be finished now. Unfinished ones come back, which is the retry.
+    /// Only a confirmed delivery finishes the transaction.
     public var finishesTransaction: Bool {
+        if case .synced(let entitlement) = self { return entitlement.isPro }
+        return false
+    }
+
+    /// How good a result is when restore syncs several transactions: the best one stands, so a
+    /// later transaction's failure never hides an earlier confirmed Pro.
+    var rank: Int {
         switch self {
-        case .synced, .serverNotReady: true
-        case .needsSignIn, .retryLater: false
+        case .synced(let e): e.isPro ? 6 : 2
+        case .serverNotReady: 5
+        case .belongsToAnotherAccount: 4
+        case .rejected: 3
+        case .needsSignIn: 1
+        case .retryLater: 0
         }
+    }
+
+    /// The better of two results (the earlier one on a tie).
+    public static func preferred(_ current: SubscriptionSyncOutcome?, _ next: SubscriptionSyncOutcome) -> SubscriptionSyncOutcome {
+        guard let current else { return next }
+        return next.rank > current.rank ? next : current
+    }
+}
+
+/// A refunded or revoked transaction (`revocationDate != nil`): the server is told first (it
+/// records the revocation and answers 422), and the transaction is finished only once the
+/// server's entitlement has been read back and Pro is off. Offline, 5xx, signed out, a server
+/// without subscriptions: keep it for the next try.
+public enum RevocationSync {
+    public static func finishes(outcome: SubscriptionSyncOutcome, afterwards lookup: EntitlementLookup) -> Bool {
+        guard outcome == .rejected, case .known(let entitlement) = lookup else { return false }
+        return !entitlement.isPro
+    }
+}
+
+/// `POST /v1/session` answers 429 for two reasons (`server/src/coachw/api/app.py`): the request
+/// rate limit, or today's voice minutes are used up. Only the second one offers Pro.
+public enum SessionTooManyRequests: Equatable, Sendable {
+    case rateLimited
+    case dailyMinutesUsedUp
+
+    public static func classify(body: Data) -> SessionTooManyRequests {
+        let detail = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["detail"] as? String ?? ""
+        return detail.localizedCaseInsensitiveContains("daily voice minutes") ? .dailyMinutesUsedUp : .rateLimited
     }
 }
 
@@ -206,12 +257,48 @@ public enum ProPlan: String, CaseIterable, Sendable, Identifiable {
     public static let preferred: ProPlan = .yearly
 }
 
-/// Whether to treat the runner as Pro: the server's word when it has one, otherwise an active
-/// App Store subscription this device can see (a server without memberships yet, or offline).
+/// Whether to treat the runner as Pro. The current account's server entitlement decides; this
+/// device's App Store subscriptions count only while the server has no memberships at all (404)
+/// and someone is signed in with Apple. A server that says `free`, a sync that failed, another
+/// account or an invite code alone is never Pro because of a subscription on this Apple ID.
 public enum ProStatus {
-    public static func isPro(server: Entitlement?, activeProductIDs: Set<String>) -> Bool {
+    public static func isPro(
+        server: Entitlement?, serverHasMemberships: Bool, isSignedIn: Bool, activeProductIDs: Set<String>
+    ) -> Bool {
         if server?.isPro == true { return true }
+        guard !serverHasMemberships, isSignedIn else { return false }
         return !activeProductIDs.isDisjoint(with: ProPlan.productIDs)
+    }
+}
+
+/// The paywall's words that must be exactly right (Guideline 3.1.2).
+public enum PaywallTerms {
+    /// The auto-renewal terms under the plans. A free trial is promised only when the App Store
+    /// said this Apple ID is eligible (`true`); unknown or not eligible means paying now.
+    public static func renewal(price: String, period: String, trial: String?, trialEligible: Bool?) -> String {
+        var text: String
+        if let trial, trialEligible == true {
+            text = "\(trial)，试用结束后按 \(price) / \(period) 自动续期并从你的 Apple 账户扣款。"
+        } else {
+            text = "订阅按 \(price) / \(period) 自动续期，确认购买后将从你的 Apple 账户扣款。"
+        }
+        text += "除非在当前周期结束前至少 24 小时关闭自动续期，否则订阅将按相同价格自动续订，并在当前周期结束前 24 小时内扣款。"
+        text += "你可以随时在 App Store 的账户设置里管理或取消订阅。"
+        return text
+    }
+
+    /// Whether to show the trial label and the 「开始免费试用」 button.
+    public static func showsTrial(hasFreeTrialOffer: Bool, eligible: Bool?) -> Bool {
+        hasFreeTrialOffer && eligible == true
+    }
+
+    /// The member card's line about the current period; renewal is mentioned only when known.
+    public static func period(endsOn date: String, willAutoRenew: Bool?) -> String {
+        switch willAutoRenew {
+        case true?: "当前周期到 \(date)，到期后自动续期"
+        case false?: "当前周期到 \(date)，到期后不再自动续期"
+        case nil: "当前周期到 \(date)"
+        }
     }
 }
 

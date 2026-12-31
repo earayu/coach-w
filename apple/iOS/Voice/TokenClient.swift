@@ -47,7 +47,10 @@ private struct ErrorBody: Decodable {
 enum TokenError: LocalizedError {
     case invalidBaseURL
     case unknownInvite
+    /// 429 "daily voice minutes used up": the only refusal that offers Pro.
     case quotaExhausted
+    /// 429 from the request rate limit: wait a moment, no paywall.
+    case rateLimited
     case providerUnavailable(String)
     case server(Int)
 
@@ -56,6 +59,7 @@ enum TokenError: LocalizedError {
         case .invalidBaseURL: "服务地址不对"
         case .unknownInvite: "登录已过期，请到设置里重新登录"
         case .quotaExhausted: "今天的语音陪跑时长用完了，手表照常记录"
+        case .rateLimited: "操作太快了，稍后再试"
         case .providerUnavailable: "这位教练暂时不在，换一位教练试试"
         case .server: "服务暂时不可用，请稍后再试"
         }
@@ -96,7 +100,13 @@ enum TokenClient {
             diag("voice", "session refused: \(detail)")
             throw TokenError.providerUnavailable(detail)
         case 401: throw TokenError.unknownInvite
-        case 429: throw TokenError.quotaExhausted
+        case 429:
+            switch SessionTooManyRequests.classify(body: data) {
+            case .dailyMinutesUsedUp: throw TokenError.quotaExhausted
+            case .rateLimited:
+                diag("voice", "session rate limited")
+                throw TokenError.rateLimited
+            }
         default: throw TokenError.server(status)
         }
     }

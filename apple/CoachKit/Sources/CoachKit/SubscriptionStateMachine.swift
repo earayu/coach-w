@@ -3,8 +3,9 @@ import Foundation
 /// The Pro paywall's purchase flow as a pure state machine (COCH-46), so every path a StoreKit 2
 /// purchase can take is testable on macOS without the App Store:
 ///
-/// products load → the runner buys → StoreKit verifies → the server syncs (or is not ready yet,
-/// or must be retried later) → the transaction is finished. Restoring runs `AppStore.sync()` and
+/// products load → the runner buys → StoreKit verifies → the server syncs → the transaction is
+/// finished, only once the server confirmed Pro. Every other answer keeps it unfinished, so
+/// StoreKit hands it back and the next launch or sign-in tries again. Restoring runs `AppStore.sync()` and
 /// syncs whatever current entitlement turns up.
 ///
 /// The iOS side (`apple/iOS/Billing/`) only performs the effects and feeds the results back.
@@ -34,8 +35,14 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
         case unverified
         /// The purchase did not go through.
         case purchaseFailed
-        /// Paid, but the server could not take it yet; StoreKit retries on its own.
+        /// Paid, but the server could not take it yet (offline, 5xx); it is tried again later.
         case syncDeferred
+        /// The server answered without Pro; the purchase is kept and tried again.
+        case notActivated
+        /// 403 / 409: this Apple ID's subscription belongs to another account.
+        case belongsToAnotherAccount
+        /// 422: invalid, expired or revoked.
+        case rejected
         /// Subscriptions belong to an account.
         case needsSignIn
         /// Restore found no active subscription for this Apple ID.
@@ -48,7 +55,10 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
             case .productsUnavailable: "暂时连不上 App Store，稍后再试"
             case .unverified: "这笔购买没能通过 App Store 验证，没有扣款的话可以放心重试"
             case .purchaseFailed: "购买没有完成，请稍后再试"
-            case .syncDeferred: "已购买成功，会员权益正在同步，稍后会自动生效"
+            case .syncDeferred: "已购买成功，会员权益暂时没同步上，稍后会自动重试"
+            case .notActivated: "购买已完成，但会员还没有生效，稍后会自动再试；也可以点「恢复购买」"
+            case .belongsToAnotherAccount: "这个 Apple ID 的会员已绑定到另一个账号，请切换回原账号使用"
+            case .rejected: "这笔订阅已失效或无法验证，如已扣款请在 App Store 查看订单"
             case .needsSignIn: "请先用 Apple 账号登录，会员会跟着你的账号走"
             case .nothingToRestore: "没有找到这个 Apple ID 下的有效会员"
             case .restoreFailed: "恢复购买没有完成，请稍后再试"
@@ -80,6 +90,8 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
         case backgroundUpdate(SubscriptionSyncOutcome)
         /// The server or the App Store says the runner is Pro (or no longer is).
         case entitlementChanged(isPro: Bool)
+        /// Another account: start over.
+        case reset
         case dismissError
     }
 
@@ -215,6 +227,10 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
             }
             return []
 
+        case .reset:
+            self = SubscriptionStateMachine()
+            return []
+
         case .dismissError:
             guard case .failed = phase else { return [] }
             phase = isPro ? .subscribed : .ready
@@ -232,16 +248,18 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
         switch outcome {
         case .synced(let entitlement):
             isPro = entitlement.isPro
-            // the server checked with Apple and said no: say so instead of pretending
-            phase = entitlement.isPro ? .subscribed : .failed(.syncDeferred)
-        case .serverNotReady:
-            // the App Store verified it: Pro on this device until the server catches up
-            isPro = true
-            phase = .subscribed
+            // the server answered without Pro: say so instead of pretending
+            phase = entitlement.isPro ? .subscribed : .failed(.notActivated)
+        case .serverNotReady, .retryLater:
+            // Pro follows `entitlementChanged` (the App Store's record only counts while the
+            // server has no memberships); the transaction stays unfinished either way
+            phase = isPro ? .subscribed : .failed(deferred)
         case .needsSignIn:
             phase = .failed(.needsSignIn)
-        case .retryLater:
-            phase = .failed(deferred)
+        case .belongsToAnotherAccount:
+            phase = .failed(.belongsToAnotherAccount)
+        case .rejected:
+            phase = .failed(.rejected)
         }
     }
 
@@ -250,9 +268,7 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
         switch outcome {
         case .synced(let entitlement):
             isPro = entitlement.isPro || isPro
-        case .serverNotReady:
-            isPro = true
-        case .needsSignIn, .retryLater:
+        case .serverNotReady, .needsSignIn, .belongsToAnotherAccount, .rejected, .retryLater:
             return
         }
         if isPro, !isBusy, phase != .pending { phase = .subscribed }
