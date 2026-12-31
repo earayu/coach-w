@@ -5,7 +5,11 @@ Also signs people in with Apple and deletes accounts (`auth.py`, COCH-39); every
 endpoint decides who is asking in `deps.py` (Bearer token first, invite code otherwise).
 
 Also keeps runs in PostgreSQL and relays the owner's to running_page (`running_page.py`,
-spec 11.1), and serves profiles and dashboards (`profiles.py`, COCH-25)."""
+spec 11.1), and serves profiles and dashboards (`profiles.py`, COCH-25).
+
+Voice minutes come from `entitlement.py` (free, invite, Pro via StoreKit 2; COCH-45); settled
+usage is saved in PostgreSQL (`voice_usage.py`) so a restart keeps the day's count. The public
+write endpoints are rate limited per client address (`ratelimit.py`)."""
 
 from __future__ import annotations
 
@@ -20,19 +24,25 @@ from typing import Annotated
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from livekit import api
 from pydantic import BaseModel
 
 from coachw.api.auth import auth_router
 from coachw.api.config import ApiSettings
 from coachw.api.deps import Authenticator
+from coachw.api.entitlement import Allowances, entitlement_router
 from coachw.api.profiles import profiles_router
 from coachw.api.quota import MinuteLedger
+from coachw.api.ratelimit import RateLimiter
 from coachw.api.running_page import Dispatch, running_page_router
 from coachw.api.tokens import issue_token, new_room_name
+from coachw.api.voice_usage import VoiceUsageStore, VoiceUsageWriter
 from coachw.auth.accounts import AccountStore
 from coachw.auth.apple import AppleKeys, AppleVerifier
 from coachw.auth.session_tokens import SessionTokens
+from coachw.billing.entitlements import EntitlementStore
+from coachw.billing.storekit import StoreKitVerifier
 from coachw.db.database import Database
 from coachw.providers import PROVIDER_BY_ID, listed_providers
 from coachw.session import SessionMeta
@@ -102,18 +112,25 @@ def create_app(
     running_page_dispatch: Dispatch | None = None,
     database: Database | None = None,
     apple_keys: AppleKeys | None = None,
+    storekit: StoreKitVerifier | None = None,
+    rate_clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """`database`: an open pool to use (tests); otherwise one is opened from
     `settings.database_url`, migrated, and closed when the app stops. `apple_keys`: Apple's
-    signing keys (tests pass their own); by default fetched from Apple."""
+    signing keys (tests pass their own); by default fetched from Apple. `storekit`: the StoreKit 2
+    verifier (tests pin their own root); by default pinned to Apple Root CA - G3."""
     owned = None
     if database is None and settings.database_url:
         owned = database = Database(settings.database_url).open()
         database.migrate()
 
+    usage_writer = VoiceUsageWriter(VoiceUsageStore(database)) if database is not None else None
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
+        if usage_writer is not None:
+            usage_writer.close()
         if owned is not None:
             owned.close()
 
@@ -140,7 +157,45 @@ def create_app(
     app.include_router(running_page)
     app.include_router(profiles_router(auth, store))
     has_coach = has_coach or livekit_coach_check(settings)
-    ledger = MinuteLedger(settings.quota_tz)
+    ledger = MinuteLedger(settings.quota_tz, usage_writer.add if usage_writer else None)
+    app.state.voice_usage = usage_writer
+    if database is not None:
+        # today's settled minutes survive a restart or a deploy. Like the migration, a database
+        # that cannot answer stops the start (the container restarts and tries again) rather
+        # than opening everyone's day at zero.
+        ledger.restore(VoiceUsageStore(database).load(ledger.day(clock())))
+    allowances = Allowances(
+        settings.billing,
+        EntitlementStore(database) if database is not None else None,
+        store,
+        clock,
+    )
+    app.include_router(
+        entitlement_router(
+            auth,
+            allowances,
+            ledger,
+            storekit or StoreKitVerifier(),
+            settings.auth.apple_bundle_id,
+        )
+    )
+    limiter = RateLimiter(settings.rate_limits, rate_clock)
+
+    @app.middleware("http")
+    async def rate_limit(request: Request, call_next):  # type: ignore[no-untyped-def]
+        route = limiter.route(request.method, request.url.path)
+        if route is not None:
+            client = request.client.host if request.client else ""
+            wait = limiter.check(route, client)
+            if wait is not None:
+                logger.info("rate limited route=%s", route.lower())
+                return JSONResponse(
+                    {"detail": "too many requests, try again later"},
+                    status_code=429,
+                    headers={"Retry-After": str(wait)},
+                )
+        return await call_next(request)
+
     # One room per athlete until LiveKit finishes it: a phone that reconnects (its own retry, a
     # fresh token) lands back with the same coach and conversation instead of a new one (COCH-15).
     # Keep the provider alongside the room name so switching providers starts a fresh room.
@@ -203,13 +258,6 @@ def create_app(
     ) -> SessionResponse:
         who = await auth.principal(authorization, req.invite_code, req.athlete_id)
         athlete_id = who.athlete_id
-        # Daily minutes: the invite's (shared by every athlete on it, also once signed in), or
-        # the account's own allowance for an account that came without an invite.
-        if who.invite is not None:
-            quota_key, daily_minutes = who.invite.code, who.invite.daily_minutes
-        else:
-            quota_key = f"account:{who.user_id}"
-            daily_minutes = settings.auth.account_daily_minutes
 
         provider = req.voice_provider.strip()
         if provider:
@@ -223,6 +271,10 @@ def create_app(
                 raise HTTPException(400, f"voice provider '{provider}' is not available")
         effective_provider = provider or settings.default_provider
         user_id = who.user_id or await runner_user(athlete_id, who.invite_name)
+        # Daily minutes: the invite's (shared by every athlete on it, also once signed in) or
+        # the free allowance of an account without an invite; an active Pro raises either.
+        entitlement = await allowances.for_session(who, user_id)
+        quota_key, daily_minutes = allowances.daily(who, entitlement)
 
         key = (quota_key, athlete_id)
         entry = rooms.get(key)

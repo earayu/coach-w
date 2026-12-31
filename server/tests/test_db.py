@@ -8,7 +8,12 @@ import pytest
 from coachw.db import migrate as migrate_cli
 from coachw.db.database import Database, migrate, migration_files
 
-ALL_MIGRATIONS = ["0001_users_workouts.sql", "0002_coach_memories.sql", "0003_apple_auth.sql"]
+ALL_MIGRATIONS = [
+    "0001_users_workouts.sql",
+    "0002_coach_memories.sql",
+    "0003_apple_auth.sql",
+    "0004_quota_entitlements.sql",
+]
 
 
 @pytest.fixture
@@ -162,3 +167,37 @@ def test_workouts_are_unique_per_user_and_go_with_the_user(database):
         conn.execute("DELETE FROM users WHERE id = %s", (a["id"],))
         left = conn.execute("SELECT count(*) AS n FROM workouts").fetchone()["n"]
     assert left == 1
+
+
+def test_quota_and_entitlement_tables(fresh):
+    with psycopg.connect(fresh) as conn:
+        migrate(conn)
+        assert columns(conn, "voice_usage_daily") == {
+            "quota_key": ("text", "NO"),
+            "day": ("date", "NO"),
+            "used_seconds": ("double precision", "NO"),
+            "updated_at": ("timestamp with time zone", "NO"),
+        }
+        ent = columns(conn, "user_entitlements")
+        assert ent["user_id"] == ("uuid", "NO") and ent["plan"] == ("text", "NO")
+        assert set(ent) == {
+            "user_id",
+            "plan",
+            "product_id",
+            "original_transaction_id",
+            "expires_at",
+            "updated_at",
+        }
+        user = conn.execute(
+            "INSERT INTO users (athlete_id) VALUES (%s) RETURNING id", (str(uuid.uuid4()),)
+        ).fetchone()[0]
+        conn.execute("INSERT INTO user_entitlements (user_id) VALUES (%s)", (user,))
+        assert conn.execute("SELECT plan FROM user_entitlements").fetchone()[0] == "free"
+        # deleting the user (DELETE /v1/me) takes the entitlement with it
+        conn.execute("DELETE FROM users WHERE id = %s", (user,))
+        assert conn.execute("SELECT count(*) FROM user_entitlements").fetchone()[0] == 0
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                "INSERT INTO voice_usage_daily (quota_key, day, used_seconds)"
+                " VALUES ('k', '2027-01-01', -1)"
+            )

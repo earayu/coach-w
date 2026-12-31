@@ -124,9 +124,16 @@ def test_unknown_invite_is_rejected(client):
     assert upload(client, [RUN], code="nobody-knows-this").status_code == 401
 
 
-def test_only_allowed_athletes_may_write(client):
-    assert upload(client, [RUN], athlete=STRANGER, code=BOB).status_code == 403
+def test_every_athlete_stores_runs_but_only_allowed_ones_are_exported(client, dispatches):
+    # COCH-45: a stranger's runs go into their own records, never to running_page
+    r = upload(client, [RUN], athlete=STRANGER, code=BOB)
+    assert r.status_code == 200, r.text
+    assert r.json()["created"] == 1
+    assert r.json()["sync_requested"] is False and r.json()["sync_triggered"] is False
+    assert dispatches.count == 0
     assert export(client).json() == {"data": {"workouts": []}}
+    dash = client.get("/v1/me/dashboard", headers={"X-Invite-Code": BOB, "X-Athlete-Id": STRANGER})
+    assert dash.status_code == 200 and len(dash.json()["runs"]) == 1
 
 
 def test_another_invite_cannot_write_to_a_bound_athlete(client, caplog):
@@ -140,9 +147,12 @@ def test_another_invite_cannot_write_to_a_bound_athlete(client, caplog):
         assert secret not in caplog.text and secret not in r.text
 
 
-def test_empty_allowlist_lets_nobody_write(database):
-    c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=""), database)
-    assert upload(c, [RUN]).status_code == 403
+def test_empty_allowlist_publishes_nobody(database, dispatches):
+    c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=""), database, dispatches)
+    r = upload(c, [RUN])
+    assert r.status_code == 200 and r.json()["created"] == 1
+    assert r.json()["sync_requested"] is False and dispatches.count == 0
+    assert export(c).json() == {"data": {"workouts": []}}
 
 
 def test_bad_allowlist_entry_stops_startup():
@@ -240,7 +250,13 @@ def test_upload_is_idempotent_by_id(client):
     first = upload(client, [RUN]).json()
     assert first["created"] == 1
     again = upload(client, [RUN]).json()
-    assert again == {"created": 0, "updated": 0, "unchanged": 1, "sync_requested": False}
+    assert again == {
+        "created": 0,
+        "updated": 0,
+        "unchanged": 1,
+        "sync_requested": False,
+        "sync_triggered": False,
+    }
     assert export(client).json() == {"data": {"workouts": [RUN]}}
 
 
@@ -266,7 +282,7 @@ def test_runs_survive_a_restart(database, dispatches):
 
 
 def test_runs_are_kept_per_athlete_and_export_only_the_owners(database):
-    # two athletes may both write (both allowed); only the first is published to running_page
+    # two athletes both write; only the allowed one is published to running_page
     second = str(uuid.uuid4())
     c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=f"{OWNER},{second}"), database)
     assert upload(c, [RUN]).json()["created"] == 1
@@ -322,6 +338,20 @@ def test_logs_carry_no_coordinates_or_secrets(client, caplog):
 
 
 def test_new_runs_trigger_the_workflow(client, dispatches):
+    body = upload(client, [RUN]).json()
+    assert body["sync_requested"] is True and body["sync_triggered"] is True
+    assert dispatches.count == 1
+
+
+def test_a_strangers_runs_never_trigger_or_carry_a_pending_sync(client, dispatches):
+    # history batches of someone else must not leave a change the owner's next upload sends
+    upload(client, [run(id="s1")], athlete=STRANGER, code=BOB, trigger_sync=False)
+    assert (
+        upload(client, [run(id="s2")], athlete=STRANGER, code=BOB).json()["sync_requested"] is False
+    )
+    assert dispatches.count == 0
+    assert client.app.state.running_page_sync.pending is False
+    # the owner's own upload still triggers as before
     assert upload(client, [RUN]).json()["sync_requested"] is True
     assert dispatches.count == 1
 

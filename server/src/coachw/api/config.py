@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 from coachw.api.invites import InviteBook
+from coachw.api.ratelimit import RateLimitSettings
 from coachw.api.running_page import RunningPageSettings
 from coachw.auth.apple import DEFAULT_BUNDLE_ID
 from coachw.auth.session_tokens import MIN_SECRET_BYTES
+from coachw.billing.entitlements import BillingSettings
 from coachw.providers import (
     DEFAULT_COACH,
     ProviderStatus,
@@ -28,8 +30,6 @@ class AuthSettings:
     """The `aud` an Apple identity token must carry."""
     access_ttl_s: int = 900
     refresh_ttl_s: int = 60 * 86400
-    account_daily_minutes: int = 30
-    """Voice minutes per day for an account that came without an invite."""
 
     @property
     def enabled(self) -> bool:
@@ -43,15 +43,11 @@ class AuthSettings:
             raise ValueError(
                 f"JWT_SECRET must be at least {MIN_SECRET_BYTES} bytes (openssl rand -hex 32)"
             )
-        minutes = int(env.get("COACHW_ACCOUNT_DAILY_MINUTES", "30"))
-        if minutes <= 0:
-            raise ValueError("COACHW_ACCOUNT_DAILY_MINUTES must be positive")
         return cls(
             jwt_secret=secret,
             apple_bundle_id=env.get("APPLE_BUNDLE_ID", "").strip() or DEFAULT_BUNDLE_ID,
             access_ttl_s=int(env.get("COACHW_ACCESS_TOKEN_TTL_S", "900")),
             refresh_ttl_s=int(env.get("COACHW_REFRESH_TOKEN_TTL_DAYS", "60")) * 86400,
-            account_daily_minutes=minutes,
         )
 
 
@@ -78,6 +74,9 @@ class ApiSettings:
     auth: AuthSettings = AuthSettings()
     # the agent's transcripts, when this API can see them: account deletion erases them too
     transcript_dir: str = ""
+    # free / invite / Pro voice minutes and the StoreKit products (COCH-45)
+    billing: BillingSettings = BillingSettings()
+    rate_limits: RateLimitSettings = RateLimitSettings()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ApiSettings:
@@ -106,4 +105,6 @@ class ApiSettings:
             database_url=env.get("COACHW_DATABASE_URL", "").strip(),
             auth=AuthSettings.from_env(env),
             transcript_dir=env.get("COACHW_TRANSCRIPT_DIR", "").strip(),
+            billing=BillingSettings.from_env(env),
+            rate_limits=RateLimitSettings.from_env(env),
         )

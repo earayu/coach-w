@@ -1,11 +1,16 @@
-"""Relay of the owner's runs to a public running_page site (docs/spec.md 11.1, COCH-23).
+"""Every runner's HealthKit runs into their own records, and the owner's relayed to a public
+running_page site (docs/spec.md 11.1, 11.2; COCH-23, COCH-25, COCH-45).
 
 The phone posts its HealthKit runs here in the Health Auto Export (HAE) Workouts JSON v2 shape that
-`run_page/health_auto_export_sync.py` in running_page reads. Since COCH-25 they are kept in
-PostgreSQL (`coachw.workouts.store`), per athlete, instead of one JSON file per run; the request
-and response shapes did not change. Raw routes stay on this host: the running_page workflow pulls
-them with a read token and trims the start and end of each route (`IGNORE_START_END_RANGE`)
-before anything reaches its public repository. Dashboards read only the trimmed summary line.
+`run_page/health_auto_export_sync.py` in running_page reads. They are kept in PostgreSQL
+(`coachw.workouts.store`) under the athlete who sent them: any signed-in account or valid invite
+may store its own runs (COCH-45), and the dashboard shows them at once.
+
+`RUNNING_PAGE_ALLOWED_ATHLETE_IDS` decides only what leaves this host: whose new runs start the
+running_page workflow (`workflow_dispatch`), and whose runs the read-token export returns. Raw
+routes of everyone else never reach GitHub. The running_page workflow pulls the allowed runs with
+a read token and trims the start and end of each route (`IGNORE_START_END_RANGE`) before anything
+reaches its public repository. Dashboards read only the trimmed summary line.
 
 Nothing here logs coordinates, invite codes or tokens; only athlete_id and counts.
 """
@@ -131,7 +136,8 @@ class RunningPageSettings:
     read_token: str = ""
     """Bearer token for `GET`; unset keeps the read side closed (404)."""
     allowed_athlete_ids: frozenset[str] = frozenset()
-    """Who may write. Empty: nobody (403), so an invite alone never publishes runs."""
+    """Whose runs are published: they start the workflow and are the only ones the export
+    returns. Empty: nobody's. Everyone may still store their own runs."""
     github_token: str = ""
     github_repo: str = ""
     github_workflow: str = "run_data_sync.yml"
@@ -276,9 +282,8 @@ def running_page_router(
             return JSONResponse({"detail": errors}, status_code=422)
         who = await auth.principal(authorization, req.invite_code, req.athlete_id)
         athlete_id = who.athlete_id
-        if athlete_id not in settings.allowed_athlete_ids:
-            logger.info("running_page rejected: athlete not allowed athlete_id=%s", athlete_id)
-            raise HTTPException(403, "this athlete may not publish to running_page")
+        # everyone stores their own runs; only the allowlist is published to running_page
+        publishes = athlete_id in settings.allowed_athlete_ids
 
         workouts = [w.model_dump(mode="json", exclude_none=True) for w in req.workouts]
         try:
@@ -294,18 +299,23 @@ def running_page_router(
                 "running_page rejected: athlete bound to another invite athlete_id=%s", athlete_id
             )
             raise HTTPException(403, "this athlete belongs to another invite") from None
-        if counts["created"] or counts["updated"]:
-            trigger.changed()
-        sync_requested = req.trigger_sync and trigger.request()
+        sync_requested = False
+        if publishes:
+            if counts["created"] or counts["updated"]:
+                trigger.changed()
+            sync_requested = req.trigger_sync and trigger.request()
         logger.info(
-            "running_page upload athlete_id=%s created=%d updated=%d unchanged=%d sync=%s",
+            "running_page upload athlete_id=%s created=%d updated=%d unchanged=%d"
+            " published=%s sync=%s",
             athlete_id,
             counts["created"],
             counts["updated"],
             counts["unchanged"],
+            publishes,
             sync_requested,
         )
-        return {**counts, "sync_requested": sync_requested}
+        # `sync_requested` is what the shipped apps read; `sync_triggered` is the same flag
+        return {**counts, "sync_requested": sync_requested, "sync_triggered": sync_requested}
 
     @router.get("/workouts")
     async def export(

@@ -330,5 +330,10 @@ class AccountStore:
             conn.execute("DELETE FROM coach_memories WHERE user_id = %s", (user_id,))
             conn.execute("DELETE FROM refresh_tokens WHERE user_id = %s", (user_id,))
             conn.execute("DELETE FROM workouts WHERE user_id = %s", (user_id,))
+            conn.execute("DELETE FROM user_entitlements WHERE user_id = %s", (user_id,))
+            # the account's own voice ledger (an invite's is shared and stays)
+            conn.execute(
+                "DELETE FROM voice_usage_daily WHERE quota_key = %s", (f"account:{user_id}",)
+            )
             conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
         return True
