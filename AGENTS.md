@@ -34,11 +34,12 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - `apple/CoachKit`：`MetricsFrame`、`CoachCue`、`CoachResume`（线协议）、`FrameBuilder`（合并读数、节流、推算步频、GPS）、`FrameStats`（收端统计）、`ServerAddress`（设置里的服务器地址校验）、`WorkoutTracker`（手机端跟踪运动：公里时刻、均值）、`LocalCoach`（断网兜底规则）、`ReconnectPolicy`、`CoachPresence`（教练随运动接通、空闲挂断、时长上限后续上，spec 7.6）、`CoachStatus`（手机告诉手表教练在不在）、`WorkoutRecord`
 - `server/src/coachw/session.py`：token API 与 Agent 的约定（Agent 名 `coach-w`、签进 token 的 `SessionMeta`）
 - `server/src/coachw/agent/transcript.py`：每个会话的对话全文（JSONL，`COACHW_TRANSCRIPT_DIR`，生产在 docker 卷 `transcripts`）；看用户语音里提的反馈先查这里。新教练从这里取运动者最近的对话接着聊（`recent_conversation`）
-- `server/src/coachw/agent/turns.py`：不回答 0 字的转写（杂音）、不把模型的"[ERROR…]""[工具调用]"当成教练的话；`memory.py`：用户交代的事（`coach/requests.py`）和口述的产品意见，存在对话记录目录旁边
-- `server/src/coachw/agent/worker.py`：Agent 入口、`AthleteInbox`（订阅 `coach.metrics` / `coach.resume`，身份确认前暂存）、续接开场白、下发 `coach.cue`、会话时长上限；`coach.py`：系统提示词、工具、档案工具包装、状态摘要；`loop.py`：每秒教练循环（cue → `generate_reply(user_input=...)`、紧急打断、状态摘要）
-- `server/src/coachw/coach/`：通用教练内核，不出现运动类型（spec 4.8）。`metrics_state.py`（窗口、连续时长、分段、基线）、`events.py`（`CoachEvent`、通用规则、`EventEngine`）、`director.py`（阶段、节点、陪伴）、`cue_queue.py`（优先级 / 冷却 / 过期 / 不插话 / 静音 / 密度）、`brain.py`（每会话编排与工具结果）、`format.py`
+- `server/src/coachw/agent/transcript.py` 的 `is_empty_turn`：不回答 0 字的转写（杂音）、不把模型的"[ERROR…]""[工具调用]"当成教练的话；`memory.py`：用户交代的事（`coach/requests.py`）和口述的产品意见，存在对话记录目录旁边
+- `server/src/coachw/agent/worker.py`：Agent 入口、`AthleteInbox`（订阅 `coach.metrics` / `coach.resume`，身份确认前暂存）、续接开场白、下发 `coach.cue`、会话时长上限；`coach.py`：短人设（≤400 字）、工具（含 `remember_preference` / `forget_preference`、查 PostgreSQL 的 `get_history`）、档案工具包装、状态摘要（v2 以 system 上下文注入这一次回复）；`loop.py`：每秒教练循环（cue → v2 `generate_reply(instructions=...)` / 旧 Qwen `user_input=...`、紧急打断，状态摘要刷新只在旧 Qwen 路径）；`runner_context.py`：会话的跑者上下文（画像卡、跑步记录、记忆，spec 4.2.2）
+- `server/src/coachw/runner/`：`memories.py`（`coach_memories` 表的读写、去重 / 更新）、`history.py`（跑步记录查询）、`card.py`（≤300 字的 RunnerProfileCard，spec 4.2.2）
+- `server/src/coachw/coach/`：通用教练内核，不出现运动类型（spec 4.8）。`metrics_state.py`（窗口、连续时长、分段、基线）、`events.py`（`CoachEvent`、通用规则、`EventEngine`）、`director.py`（阶段、节点；没有按间隔的陪伴闲聊）、`cue_queue.py`（优先级 / 冷却 / 过期 / 不插话 / 静音 / 密度）、`brain.py`（每会话编排与工具结果）、`format.py`
 - `server/src/coachw/profiles/`：运动档案（spec 5.3、5.4）。`base.py`（`ActivityProfile`）、`registry.py`（`activity` → 档案）、`running.py`（P0 跑步）、`fallback.py`（通用兜底，接住其他运动名，含旧版的 `cycling`）
-- `server/src/coachw/providers/`：实时模型注册表；`qwen.py` 含 `livekit-plugins-aliyun` 工具调用缺陷的绕行（spec 4.7），升级插件前先跑冒烟
+- `server/src/coachw/providers/`：语音后端注册表（`/v1/providers` 只给产品名，spec 4.2.1）；`route_a.py`（Route A：深度 / 极速大脑与兜底）、`dashscope_asr.py`、`dashscope_tts.py`（双工 TTS）、`sentences.py`（分句）；`qwen.py` 和 `qwen_turns.py` 含 `livekit-plugins-aliyun` 的缺陷绕行（spec 4.7），只用于 `qwen`，升级插件前先跑冒烟
 - `server/src/coachw/api/`：`app.py`（`POST /v1/session`、LiveKit webhook）、`running_page.py`（`/v1/running-page/workouts` 写入 / 只读导出、按运动者和 id 入库、触发 running_page workflow，spec 11.1）、`profiles.py`（`/v1/me/profile`、`/v1/me/dashboard`、公开的 `/v1/u/{handle}/dashboard`，spec 11.2）、`migrate_running_page.py`（旧 JSON 一次导入）、`invites.py`、`quota.py`（每日分钟账本）、`tokens.py`、`config.py`（环境变量）
 - `server/src/coachw/db/`：PostgreSQL 连接池与幂等迁移（`migrations/*.sql`，`python -m coachw.db.migrate`）；`server/src/coachw/workouts/`：`store.py`（入库、合并、导出、个人资料）、`privacy.py`（起终点裁剪 + Google polyline，展示接口只用它）、`dashboard.py`（统计）
 - `deploy/`：docker compose（含 `postgres:16-alpine`）、Caddyfile、`livekit.yaml`（生产）/ `livekit.dev.yaml`（本机）、`.env.example`；`server/Dockerfile`
@@ -47,7 +48,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 
 1. **手表是唯一的运动数据源。** workout 由手表的 `HKWorkoutSession` 采集和保存；iPhone 和服务端不另算一套距离、配速。服务端或语音的任何故障都不能丢运动记录。
 2. **模型不猜数据。** 教练说出的每个数字都来自工具调用或注入的状态。系统提示词必须写明禁止估计数字。
-3. **时机由确定性代码决定，表达交给模型。** 主动说话由 Director / EventEngine / CueQueue 决定，不让模型自己决定什么时候开口（spec 4.2）。唯一的例外（维护者 2026-11-25 同意）：开着写稿模型时程序定时唤醒教练，由写稿模型决定这次说不说（spec 4.2.2）；安全提醒仍由程序直接触发。
+3. **时机由确定性代码决定，表达交给模型。** 主动说话由 Director / EventEngine / CueQueue 决定，不让模型自己决定什么时候开口（spec 4.2）。COCH-28 删掉了原来的写稿模型定时唤醒例外和按间隔的陪伴闲聊，现在没有例外。
 4. **通用内核不出现运动类型分支。** 运动类型的差异只写在运动档案里（spec 第 5 节）。
 5. **客户端不持有模型 Key。** iOS / watchOS 只拿服务端签发的短期 LiveKit token。
 6. **健康数据最小化。** 心率、位置只在会话内存中使用；日志不打指标原值和坐标；仓库不提交真实运动记录。例外（维护者 2026-12-30 要求，COCH-23）：主人打开 running_page 同步后，跑步记录和原始路线存在服务端 `RUNNING_PAGE_DATA_DIR`，供 running_page 裁剪起终点后发布（spec 11.1）；COCH-25（维护者 2026-12-31 要求）起它们存在 PostgreSQL，原始路线只给 token 保护的 running_page 导出和重算裁剪用，任何展示 / 公开接口只给按 `privacy_trim_m` 裁剪后的折线，主页默认不公开（spec 11.2）。例外（维护者 2026-11-22 要求）：对话全文记录在服务端 `COACHW_TRANSCRIPT_DIR` 和手机本地（spec 11），不进日志、不入库。断网时的录音只存在手机本地，转写后删除（spec 7.4）；周边地点在手机上用 Apple 地图查，只把地名、距离、方向给教练（spec 7.5）。
@@ -151,7 +152,7 @@ HealthKit、镜像会话只能在真机上验证，模拟器构建通过不代�
 - 教练逻辑的单元测试用 `server/tests/synth.py` 的合成跑步（`Clock`、`Runner`），不依赖模型。手机端跟踪 / 兜底规则的测试用 `apple/CoachKit/Tests/CoachKitTests/Synth.swift`。
 - 开场白必须在 `CoachLoop` 启动前发出：它用 `instructions=`，会话里已有用户消息（cue）后 Qwen 不理会（spec 4.8）。
 - 本机没有 `livekit-server` 时可用 `LIVEKIT_SERVER_BIN=<路径> ./scripts/dev.sh`；Xcode 下载 LiveKit 包超时时可把别的检出里的 `.build/DerivedData/SourcePackages` 用 `cp -cR` 克隆过来。
-- Qwen 会忽略会话中途的 system 消息：要让模型主动说的话用 `generate_reply(user_input=...)`（spec 4.2、14.1）。
+- Qwen Realtime 会忽略会话中途的 system 消息：旧 `qwen` 路径上要让模型主动说的话用 `generate_reply(user_input=...)`；v2 流水线用 `instructions=` 和 system 上下文（spec 4.2、4.2.1、14.1）。
 - PostgreSQL 测试（`tests/test_db.py` 等，spec 11.2）连 `COACHW_TEST_DATABASE_URL` 指向的服务器，每次测试会话建一个临时库再删掉；没设时本机跳过、CI 里失败。本机没有 Docker 时可以用 `pgserver` 起一个：`uvx --with pgserver python -c "import pgserver; print(pgserver.get_server('.tools/pg', cleanup_mode=None).get_uri())"`，把打印的 URL 设给它。
 - 部署步骤见 `deploy/README.md`。
 - 对生产跑冒烟（`--api https://coach.apemind.ai`）要用生产 `.env` 里的邀请码，本机 `.env` 的码在生产上是 401；不要把码打印到日志或评论里。

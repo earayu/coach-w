@@ -168,6 +168,13 @@ class WorkoutStore:
         assert row is not None
         return row
 
+    def ensure_user(self, athlete_id: str, invite_name: str) -> str:
+        """The athlete's `users.id` for a coach session, created and bound to the invite on
+        first use like any write (the coach keeps memories there, COCH-28). Raises
+        WrongInvite."""
+        with self.db.connection() as conn, conn.transaction():
+            return str(self._user(conn, athlete_id, invite_name)["id"])
+
     def bind(self, athlete_id: str, invite_name: str) -> None:
         """Bind an athlete to an invite, also when its row has no invite yet. Only for the
         operator's import (`migrate_running_page`); a request never claims an unbound row."""

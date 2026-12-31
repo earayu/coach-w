@@ -174,8 +174,10 @@ def test_trend_and_history_tools():
     async def lookup(activity: str, limit: int) -> dict:
         return payload | {"activity": activity, "limit": limit}
 
+    # without the server's database, get_history falls back to the phone's running records
     agent = CoachAgent(s.brain, workout_history=lookup)
-    tool_res = json.loads(asyncio.run(agent.get_history(None, activity="running", limit=3)))
+    tool_res = json.loads(asyncio.run(agent.get_history(None, limit=3)))
     assert tool_res["available"] and tool_res["limit"] == 3
+    assert tool_res["activity"] == "running"
     trend_res = json.loads(asyncio.run(agent.get_trend(None, minutes=3)))
     assert trend_res["available"] and trend_res["minutes"] == 3

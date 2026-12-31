@@ -29,9 +29,6 @@ class CoachEvent:
     ttl_s: float
     haptic: Haptic | None = None
     watch_text: str | None = None
-    optional: bool = False
-    """A wake-up, not a line: the cue writer decides whether there is anything worth saying
-    (spec 4.2.2), and nothing is said without one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +208,6 @@ class SplitTrend:
             ttl_s=event.ttl_s,
             haptic=event.haptic,
             watch_text=event.watch_text,
-            optional=event.optional,
         )
 
 

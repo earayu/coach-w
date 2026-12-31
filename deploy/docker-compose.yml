@@ -17,6 +17,8 @@ x-server: &server
   restart: unless-stopped
   network_mode: host
   logging: *logging
+  # every model / ASR / TTS key (DASHSCOPE_API_KEY, MAGPIE_API_KEY, MAGPIE_BASE_URL,
+  # COACH_VOICE_MODEL, ...) reaches both services from deploy/.env; the app never holds one
   env_file: .env
   environment:
     LIVEKIT_URL: ws://127.0.0.1:7880
@@ -99,10 +101,16 @@ services:
   agent:
     <<: *server
     command: ["python", "-m", "coachw.agent", "start"]
-    depends_on: [livekit]
+    depends_on:
+      livekit:
+        condition: service_started
+      postgres:
+        condition: service_healthy
     environment:
       LIVEKIT_URL: ws://127.0.0.1:7880
       LIVEKIT_PUBLIC_URL: wss://${COACHW_DOMAIN:?set COACHW_DOMAIN in deploy/.env}
+      # the athlete's runs and memories for the coach's profile card and tools (COCH-28)
+      COACHW_DATABASE_URL: postgresql://coachw:${POSTGRES_PASSWORD:?}@127.0.0.1:${POSTGRES_PORT:-5432}/coachw
       # full conversation transcripts, one JSONL per session (docs/spec.md 11)
       COACHW_TRANSCRIPT_DIR: ${COACHW_TRANSCRIPT_DIR-/data/transcripts}
     volumes:

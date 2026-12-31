@@ -51,25 +51,15 @@ SESSION_ALT_MENTION_M = 10.0
 
 # A due request is worth saying for this long, then the next one comes.
 REQUEST_TTL_S = 20.0
-CHECK_IN_TTL_S = 15.0
-# Proactive check-in / companion backoff caps when the athlete stays silent.
-CHECK_IN_MAX_S = 420.0
-COMPANION_MAX_S = 480.0
 
-CHECK_IN_FACTS = (
-    "定时检查，不是用户说的话。想一想现在要不要主动说一句：用户交代过的事、"
-    "数据里值得提的新变化（心率、配速、坡度、跑姿）、这个阶段该怎么跑，或者简短陪聊一句。"
-    "不要重复已经报过的分段、掉速或已经问过的问题；没什么新变化或值得说的，就只输出 SKIP。"
-)
-
-# Cues the watch also buzzes for. Companion chat stays in the ear only.
+# Cues the watch also buzzes for.
 WATCH_PRIORITIES = (CuePriority.EMERGENCY, CuePriority.CORRECTION, CuePriority.MILESTONE)
 
 PRIORITY_TONE = {
     CuePriority.EMERGENCY: "这是安全提醒，语气坚定、立刻说，一句话",
     CuePriority.CORRECTION: "这是纠正提醒，语气友好但明确，一句话",
     CuePriority.MILESTONE: "这是节点播报，简短有力，一两句话",
-    CuePriority.COMPANION: "这是陪伴闲聊，轻松自然，一句话，可以问用户一个简单问题",
+    CuePriority.COMPANION: "轻松自然，一句话",
 }
 
 
@@ -81,11 +71,6 @@ class Delivery:
     instructions: str
     interrupt: bool
     watch: CoachCue | None
-
-    @property
-    def optional(self) -> bool:
-        """A wake-up the cue writer may answer with nothing (spec 4.2.2)."""
-        return self.cue.event.optional
 
 
 def describe_climb(
@@ -109,14 +94,13 @@ def describe_climb(
 
 
 def cue_instructions(cue: Cue, activity: str | None = None, terrain: str | None = None) -> str:
-    # The realtime model does not apply common sense unless asked at the moment it speaks: told
-    # once in the system prompt, it still praised a bike ride's 4'22" "kilometre" at 72 steps a
-    # minute (COCH-15, measured on qwen-audio-3.1-realtime-flash). Safety cues stay immediate.
+    """What the coach is asked to say for a cue: the facts, a common-sense check, the tone."""
+    # A model does not apply common sense unless asked at the moment it speaks: it praised a bike
+    # ride's 4'22" "kilometre" at 72 steps a minute (COCH-15). Safety cues stay immediate.
     check = (
         ""
         if cue.priority is CuePriority.EMERGENCY or activity is None
-        else f"说之前先用常识想一想，这些数据放在用户正在做的{activity}里说不说得通；"
-        "说不通就直说哪里不对、问用户怎么回事，不要夸。"
+        else f"先用常识想想这些数据放在{activity}里说不说得通，说不通就直说并问他怎么回事，不要夸。"
     )
     # a slope explains a higher heart rate and a slower pace (COCH-22)
     ground = (
@@ -125,9 +109,8 @@ def cue_instructions(cue: Cue, activity: str | None = None, terrain: str | None 
         else ""
     )
     return (
-        f"【教练提示】{cue.event.facts}\n{ground}"
-        f"{check}{PRIORITY_TONE[cue.priority]}。用自然的中文口语对用户说出来，"
-        "只使用这里给出的数字，不要补充其他数字，不要提到这是系统提示。"
+        f"【教练提示】{cue.event.facts}\n{ground}{check}"
+        f"{PRIORITY_TONE[cue.priority]}，只用这里的数字，直接对跑者说。"
     )
 
 
@@ -140,12 +123,9 @@ class CoachBrain:
         clock: Callable[[], float] = time.monotonic,
         wall_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         tz: tzinfo = DEFAULT_TZ,
-        check_in_s: float | None = None,
     ) -> None:
         self.athlete = athlete
         self.tz = tz
-        self.check_in_s = check_in_s
-        """Wake the coach this long after anyone last spoke; it may stay silent (spec 4.2.2)."""
         self.requests = Requests()
         self._profiles = profiles
         self._clock = clock
@@ -156,9 +136,6 @@ class CoachBrain:
         self.director: Director | None = None
         self.engine: EventEngine | None = None
         self.queue = CueQueue(max_per_minute=3, min_gap_s=10)
-        self.started_at = clock()
-        self.last_talk_at: float | None = None
-        self._unanswered_proactive = 0
         self.alerts: dict[str, int] = {}
         self.profile_version = 0
         self.resumed: CoachResume | None = None
@@ -211,7 +188,6 @@ class CoachBrain:
         self.queue = CueQueue(max_per_minute=c.max_per_minute, min_gap_s=c.min_gap_s)
         self.queue.quiet_until = quiet_until
         self.alerts = {}
-        self._unanswered_proactive = 0
         self.resumed = None
         self.profile_version += 1
 
@@ -260,65 +236,21 @@ class CoachBrain:
 
     # -- timing --------------------------------------------------------------------------------
 
-    def note_athlete_spoke(self) -> None:
-        """Reset proactive backoff once the athlete speaks."""
-        self._unanswered_proactive = 0
-        self.last_talk_at = self._clock()
-
-    def note_check_in_skipped(self) -> None:
-        """A check-in answered with SKIP did not nag the athlete; undo its backoff increment."""
-        if self._unanswered_proactive > 0:
-            self._unanswered_proactive -= 1
-
-    def _proactive_backoff(self) -> float:
-        return float(2 ** min(self._unanswered_proactive, 3))
-
-    def _effective_check_in_s(self) -> float | None:
-        if not self.check_in_s:
-            return None
-        return min(self.check_in_s * self._proactive_backoff(), CHECK_IN_MAX_S)
-
-    def _companion_backoff(self) -> float:
-        if self.profile is None or self.profile.cadence.companion_s <= 0:
-            return 1.0
-        return min(self._proactive_backoff(), COMPANION_MAX_S / self.profile.cadence.companion_s)
-
     def tick(self, *, user_speaking: bool, agent_speaking: bool) -> Delivery | None:
         """Evaluate the timeline and rules, then release at most one cue."""
         if self.profile is None or self.director is None or self.engine is None:
             return None
         now = self._clock()
-        if user_speaking:
-            self._unanswered_proactive = 0
-        if user_speaking or agent_speaking:
-            # a conversation counts as talk: companion chat waits its interval after it too
-            self.last_talk_at = now
         ctx = RuleContext(self.state, self.targets)
-        since_spoken = now - max(
-            self.queue.last_spoken_at or self.started_at, self.last_talk_at or self.started_at
-        )
-        since_alert = now - (self.queue.last_alert_at or self.started_at)
-        events = self.engine.evaluate(ctx) + self.director.evaluate(
-            self.state,
-            self.targets,
-            since_spoken_s=since_spoken,
-            since_alert_s=since_alert,
-            quiet_backoff=self._companion_backoff(),
-        )
+        events = self.engine.evaluate(ctx) + self.director.evaluate(self.state, self.targets)
         if self.state.is_running and self.state.moving_started and not self.state.is_stale():
             due = self.requests.due(now, distance_m=self.state.distance_m)
             events = self._merge_due_requests(events, due)
-            check_in_interval = self._effective_check_in_s()
-            if check_in_interval and since_spoken >= check_in_interval:
-                events.append(self._check_in_event(check_in_interval))
         for event in events:
             self.queue.offer(event, now)
         release = self.queue.next(now, user_speaking=user_speaking, agent_speaking=agent_speaking)
         if release is None:
             return None
-        if release.cue.priority is CuePriority.COMPANION:
-            self.director.companion_spoken()
-            self._unanswered_proactive += 1
         return self._deliver(release)
 
     def _merge_due_requests(self, events: list[CoachEvent], due: list[Request]) -> list[CoachEvent]:
@@ -350,7 +282,6 @@ class CoachBrain:
                 ttl_s=ev.ttl_s,
                 haptic=ev.haptic,
                 watch_text=ev.watch_text,
-                optional=ev.optional,
             )
         out += [self._request_event(r) for r in standalone]
         return out
@@ -392,17 +323,6 @@ class CoachBrain:
             ttl_s=REQUEST_TTL_S,
         )
 
-    def _check_in_event(self, cooldown_s: float) -> CoachEvent:
-        return CoachEvent(
-            kind="check_in",
-            priority=CuePriority.COMPANION,
-            facts=CHECK_IN_FACTS,
-            cooldown_key="check_in",
-            cooldown_s=cooldown_s,
-            ttl_s=CHECK_IN_TTL_S,
-            optional=True,
-        )
-
     def _terrain_summary(self) -> str | None:
         return describe_climb(self.state.climb(CLIMB_WINDOW_S)) or describe_climb(
             self.state.climb(CLIMB_LONG_WINDOW_S),
@@ -427,9 +347,14 @@ class CoachBrain:
                 haptic=cue.event.haptic,
                 text=cue.event.watch_text,
             )
-        label = self.profile.label if self.profile else None
-        terrain = self._terrain_summary()
-        return Delivery(cue, cue_instructions(cue, label, terrain), release.interrupt, watch)
+        return Delivery(
+            cue,
+            cue_instructions(
+                cue, self.profile.label if self.profile else None, self._terrain_summary()
+            ),
+            release.interrupt,
+            watch,
+        )
 
     # -- summaries and tools -------------------------------------------------------------------
 

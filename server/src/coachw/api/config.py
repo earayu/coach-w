@@ -7,8 +7,7 @@ from zoneinfo import ZoneInfo
 
 from coachw.api.invites import InviteBook
 from coachw.api.running_page import RunningPageSettings
-from coachw.providers import DEFAULT_PROVIDER, ProviderStatus, default_provider, provider_catalog
-from coachw.session import DEFAULT_WRITER_MODELS, writer_models
+from coachw.providers import FAST, ProviderStatus, default_provider, provider_catalog
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,8 +23,7 @@ class ApiSettings:
     min_session_s: int
     token_ttl_s: int
     quota_tz: ZoneInfo
-    writer_models: tuple[str, ...] = DEFAULT_WRITER_MODELS
-    default_provider: str = DEFAULT_PROVIDER
+    default_provider: str = FAST
     providers: tuple[ProviderStatus, ...] = ()
     running_page: RunningPageSettings = RunningPageSettings()
     # PostgreSQL for runs and profiles (COCH-25); empty turns those endpoints off (404)
@@ -51,7 +49,6 @@ class ApiSettings:
             min_session_s=int(env.get("COACHW_MIN_SESSION_S", "60")),
             token_ttl_s=int(env.get("COACHW_TOKEN_TTL_S", "600")),
             quota_tz=ZoneInfo(env.get("COACHW_QUOTA_TZ", "Asia/Shanghai")),
-            writer_models=writer_models(env),
             default_provider=default_provider(env),
             providers=provider_catalog(env),
             running_page=RunningPageSettings.from_env(env),

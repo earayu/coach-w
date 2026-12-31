@@ -4,7 +4,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-from test_agent import FULL, FakeParticipant
+from test_agent import FULL, FakeParticipant, guidance
 
 from coachw.agent.coach import INSTRUCTIONS, CoachAgent
 from coachw.agent.voice_start import control_heard
@@ -68,5 +68,5 @@ def test_control_asks_the_athletes_phone():
 
 def test_the_coach_is_told_it_can_operate_the_watch():
     for tool in ("pause_workout", "resume_workout", "end_workout", "remember_request"):
-        assert tool in INSTRUCTIONS
-    assert "不能撤回" in INSTRUCTIONS
+        assert tool in guidance()
+    assert "不能撤回" in guidance() and "结束" in INSTRUCTIONS

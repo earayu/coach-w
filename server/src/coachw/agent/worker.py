@@ -16,6 +16,7 @@ from datetime import UTC, datetime, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import psycopg
 from livekit import rtc
 from livekit.agents import AgentServer, AgentSession, JobContext, cli
 
@@ -27,12 +28,11 @@ from coachw.agent.coach import (
     CoachAgent,
     cap_farewell,
 )
-from coachw.agent.cue_writer import CueWriter, conversation_of
 from coachw.agent.feedback import FeedbackCatcher
 from coachw.agent.loop import CoachLoop
 from coachw.agent.memory import AthleteMemory
-from coachw.agent.transcript import Transcript, recent_conversation, transcript_dir
-from coachw.agent.turns import TurnGuard, is_empty_turn
+from coachw.agent.runner_context import RunnerContext
+from coachw.agent.transcript import Transcript, is_empty_turn, recent_conversation, transcript_dir
 from coachw.agent.voice_start import VoiceStart, control_heard
 from coachw.coach.brain import DEFAULT_TZ, CoachBrain
 from coachw.profiles.base import Athlete
@@ -46,8 +46,12 @@ from coachw.protocol import (
     ProtocolError,
     WorkoutState,
 )
-from coachw.providers import create_agent_session, default_provider
-from coachw.providers.writer import TextWriter
+from coachw.providers import (
+    attach_workarounds,
+    create_agent_session,
+    default_provider,
+    uses_v2_core,
+)
 from coachw.session import (
     AGENT_NAME,
     CONTROL_METHOD,
@@ -56,7 +60,6 @@ from coachw.session import (
     PLACES_METHOD,
     START_METHOD,
     SessionMeta,
-    writer_models,
 )
 
 logger = logging.getLogger("coachw.agent")
@@ -69,16 +72,6 @@ server = AgentServer(
     # health endpoint (8081 in production) is for the host only; the default binds every interface
     host="127.0.0.1",
 )
-
-
-# With a cue writer, the coach is woken this long after anyone last spoke and decides itself
-# whether to say something (spec 4.2.2).
-CHECK_IN_S = 75.0
-
-
-def check_in_s() -> float | None:
-    value = float(os.environ.get("COACHW_CHECK_IN_S", str(CHECK_IN_S)))
-    return value if value > 0 else None
 
 
 def athlete_tz() -> tzinfo:
@@ -236,22 +229,17 @@ def answer_heartbeat(_data: rtc.RpcInvocationData) -> str:
     return "pong"
 
 
-def cue_writer_for(meta: SessionMeta, brain: CoachBrain, agent: CoachAgent) -> CueWriter | None:
-    """The text model the phone picked for this session's cues, if the server offers it."""
-    if not meta.cue_writer:
-        return None
-    if meta.cue_writer not in writer_models(os.environ):
-        logger.warning("cue writer not offered by this server; the realtime model speaks alone")
-        return None
+# The card is built before the greeting; a slow database must not keep the athlete waiting.
+CARD_TIMEOUT_S = 3.0
+
+
+async def runner_card(runner: RunnerContext) -> str:
+    """The profile card, or none when the database does not answer in time (COCH-28)."""
     try:
-        text = TextWriter(meta.cue_writer, os.environ)
-    except ValueError as e:
-        logger.warning("cue writer %s unavailable (%s); speaking alone", meta.cue_writer, e)
-        return None
-    logger.info("cues written by %s", meta.cue_writer)
-    return CueWriter(
-        brain, text.write, lambda: conversation_of(agent.chat_ctx.items), close=text.aclose
-    )
+        return await asyncio.wait_for(runner.card(), CARD_TIMEOUT_S)
+    except (TimeoutError, psycopg.Error) as e:
+        logger.warning("runner card unavailable: %s", type(e).__name__)
+        return ""
 
 
 # The phone looks the place up with Apple Maps; that takes a few seconds on mobile data.
@@ -324,12 +312,23 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.log_context_fields = {"athlete_id": meta.athlete_id, "room": ctx.room.name}
 
     # all coaching state is per session and per athlete (spec 3.1)
-    brain = CoachBrain(Athlete(athlete_id=meta.athlete_id), tz=athlete_tz())
+    tz = athlete_tz()
+    brain = CoachBrain(Athlete(athlete_id=meta.athlete_id), tz=tz)
     inbox.attach(brain, participant.identity)
 
     provider = meta.voice_provider or default_provider(os.environ)
-    logger.info("using voice provider=%s", provider)
+    legacy = not uses_v2_core(provider)
+    logger.info("using voice provider=%s v2_core=%s", provider, not legacy)
     session = create_agent_session(provider, os.environ)
+    database_url = os.environ.get("COACHW_DATABASE_URL", "").strip()
+    runner = (
+        await RunnerContext.open(database_url, meta.user_id, tz)
+        if database_url and meta.user_id
+        else None
+    )
+    if runner is not None:
+        ctx.add_shutdown_callback(runner.aclose)
+    card = await runner_card(runner) if runner is not None else ""
     directory = transcript_dir()
     history = (
         recent_conversation(
@@ -350,7 +349,6 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.info("restored %d requests the athlete made earlier", len(saved))
     agent = CoachAgent(
         brain,
-        keeps_transcript=directory is not None,
         history=history,
         places=lambda query: ask_phone_for_places(ctx.room, participant.identity, query),
         start=lambda activity: ask_phone_to_start(ctx.room, participant.identity, activity),
@@ -359,10 +357,15 @@ async def entrypoint(ctx: JobContext) -> None:
             ctx.room, participant.identity, activity, limit
         ),
         memory=memory,
+        card=card,
+        runs=runner.runs if runner is not None else None,
+        remember=runner.remember if runner is not None else None,
+        forget=runner.forget if runner is not None else None,
+        legacy=legacy,
     )
     turns = TurnLog()
     turns.attach(session)
-    TurnGuard(session).attach()
+    attach_workarounds(provider, session)
     voice_start = VoiceStart()
     feedback = FeedbackCatcher()
     pending: set[asyncio.Task] = set()
@@ -422,22 +425,19 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(lambda: _cancel(cap))
     logger.info("coach session started, cap %ds", meta.max_session_s)
 
-    # The greeting goes first: it is an `instructions=` reply, which Qwen only follows while the
-    # conversation has no user turn yet, and cues are user turns (spec 4.2, 14.1).
+    # The greeting goes first: it is an `instructions=` reply, which Qwen 3.1 only follows while
+    # the conversation has no user turn yet, and its cues are user turns (spec 4.2, 14.1).
     greeting = await greeting_for(brain, inbox)
     if history and greeting in (GREETING, PRE_WORKOUT_GREETING):
         greeting = RECONNECT_GREETING
     session.generate_reply(instructions=greeting)
-    writer = cue_writer_for(meta, brain, agent)
-    if writer is not None:
-        brain.check_in_s = check_in_s()
-    loop = CoachLoop(brain, agent, session, publish_cue, writer=writer)
+    loop = CoachLoop(brain, agent, session, publish_cue, legacy=legacy)
     coach = asyncio.create_task(loop.run())
     ctx.add_shutdown_callback(lambda: _cancel(coach))
+    if not legacy:
+        return  # v2: the agent puts the live status before each athlete turn itself
     refreshes: set[asyncio.Task] = set()
     ctx.add_shutdown_callback(lambda: _cancel(*refreshes))
-    if writer is not None:
-        ctx.add_shutdown_callback(writer.aclose)
 
     def on_user_state(ev: Any) -> None:
         if ev.new_state != "speaking":

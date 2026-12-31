@@ -1,8 +1,12 @@
 """The once-a-second coach loop: asks the brain what to say and makes it happen (spec 4.2).
 
-Timing is decided by `CoachBrain`; this loop only turns a delivery into speech
-(`generate_reply(user_input=...)`), an interruption for emergencies, and a `coach.cue` for the
-watch, and keeps the model's status summary fresh.
+Timing is decided by `CoachBrain`; this loop only turns a delivery into speech, an interruption
+for emergencies, and a `coach.cue` for the watch.
+
+The v2 core (COCH-28) speaks a cue as `generate_reply(instructions=...)` and gets the live status
+per athlete turn (`CoachAgent.on_user_turn_completed`). The legacy Qwen 3.1 path ignores
+mid-conversation system items, so there a cue is a user-role turn and this loop keeps a status
+summary in the conversation (spec 4.7, 14.1).
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ class Session(Protocol):
     @property
     def agent_state(self) -> str: ...
 
-    def generate_reply(self, *, user_input: str) -> object: ...
+    def generate_reply(self, **kwargs: str) -> object: ...
 
     def interrupt(self) -> object: ...
 
@@ -45,10 +49,6 @@ class Agent(Protocol):
     async def inject_status(self, text: str) -> None: ...
 
 
-class Writer(Protocol):
-    async def instructions_for(self, delivery: Delivery) -> str | None: ...
-
-
 class CoachLoop:
     def __init__(
         self,
@@ -57,9 +57,10 @@ class CoachLoop:
         session: Session,
         publish_cue: Callable[[CoachCue], Awaitable[None]],
         clock: Callable[[], float] = time.monotonic,
-        writer: Writer | None = None,
+        *,
+        legacy: bool = False,
     ) -> None:
-        self.writer = writer
+        self.legacy = legacy
         self.brain = brain
         self.agent = agent
         self.session = session
@@ -92,15 +93,16 @@ class CoachLoop:
             return
 
         if (
-            not user_speaking
+            self.legacy
+            and not user_speaking
             and not agent_busy
             and self.clock() - self._summary_at >= SUMMARY_EVERY_S
         ):
             await self.refresh_status()
 
     async def athlete_started_speaking(self) -> None:
-        """Put the watch's readings of this moment in front of the model before the athlete's
-        turn ends: Qwen answers on its own at the end of the turn, often without calling
+        """Legacy only. Put the watch's readings of this moment in front of the model before the
+        athlete's turn ends: Qwen answers on its own at the end of the turn, often without calling
         get_metrics, and then had only old numbers or none (COCH-18)."""
         if (
             self._summary_injected_at is not None
@@ -138,27 +140,19 @@ class CoachLoop:
             # the speech playing may refuse interruption; the emergency then waits behind it
             with contextlib.suppress(RuntimeError):
                 self.session.interrupt()
-        # A stronger text model may write the line first (spec 4.2.1); it falls back by itself.
-        text = (
-            await self.writer.instructions_for(delivery) if self.writer else delivery.instructions
-        )
-        if text is None or (delivery.optional and self.writer is None):
-            # a wake-up with nothing worth saying (spec 4.2.2)
-            if delivery.optional:
-                self.brain.note_check_in_skipped()
-            logger.info("cue %s kind=%s: nothing to say", cue.id, cue.event.kind)
-            return
-        # As a user-role text turn, not `instructions=`: Qwen ignores mid-conversation system
-        # items and answers the last user turn instead (measured, spec 14.1).
-        self.session.generate_reply(user_input=text)
+        if self.legacy:
+            # Qwen ignores mid-conversation system items and answers the last user turn instead
+            # (measured, spec 14.1)
+            self.session.generate_reply(user_input=delivery.instructions)
+        else:
+            self.session.generate_reply(instructions=delivery.instructions)
         logger.info(
-            "cue released id=%s kind=%s priority=%s interrupt=%s watch=%s written=%s",
+            "cue released id=%s kind=%s priority=%s interrupt=%s watch=%s",
             cue.id,
             cue.event.kind,
             cue.priority,
             delivery.interrupt,
             delivery.watch is not None,
-            text != delivery.instructions,
         )
         if delivery.watch:
             try:

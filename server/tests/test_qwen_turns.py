@@ -2,9 +2,9 @@
 
 from types import SimpleNamespace
 
-from coachw.agent.transcript import classify
-from coachw.agent.turns import RETRY, TurnGuard, is_empty_turn, is_placeholder
+from coachw.agent.transcript import classify, is_empty_turn
 from coachw.providers.qwen import is_benign_error
+from coachw.providers.qwen_turns import RETRY, TurnGuard, is_placeholder
 
 
 class Handle:
