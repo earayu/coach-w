@@ -1,9 +1,10 @@
 """Daily voice-minute ledger (docs/spec.md 3.1).
 
-Settled time is kept in PostgreSQL (`voice_usage_daily`, COCH-45): the API restores today's
-totals when it starts and hands every settlement to `on_settle`, so a restart or a deploy no
-longer resets anyone's day. Reservations and live sessions stay in memory: they are only promises
-until LiveKit says how long the athlete actually stayed.
+Settled time is kept in PostgreSQL (`voice_usage_daily`, COCH-45): the API restores today's totals
+when it starts and hands the new day's total after every settlement to `on_settle`, so a restart or
+a deploy no longer resets anyone's day. Totals, not increments: writing one again (a retry after a
+lost commit acknowledgement) changes nothing. Reservations and live sessions stay in memory: they
+are only promises until LiveKit says how long the athlete actually stayed.
 
 Each issued token reserves its session cap until the athlete actually leaves, so parallel tokens
 cannot overspend. LiveKit webhooks settle reservations to the real time spent in the room; a token
@@ -14,6 +15,7 @@ Each room reservation follows an explicit five-state lifecycle:
     RESERVED  ──join──▶ ACTIVE ──last leave──▶ SETTLED ──rejoin──▶ REJOINING ──join──▶ ACTIVE
        │                  │                       │                    │
        └──────────────────┴───────────────────────┴────────────────────┴──room_finished──▶ CLOSED
+
 """
 
 from __future__ import annotations
@@ -115,7 +117,8 @@ class _Session:
 
 
 Settle = Callable[[str, date, float], None]
-"""(quota key, day, seconds to add): called on the event loop, must not block."""
+"""(quota key, day, settled seconds of that day in total): called on the event loop, must not
+block. The total includes what was restored at start, so it is safe to write as-is."""
 
 
 class MinuteLedger:
@@ -139,7 +142,7 @@ class MinuteLedger:
         k = (s.key, s.day)
         self._settled[k] = self._settled.get(k, 0.0) + delta
         if self._on_settle is not None:
-            self._on_settle(s.key, s.day, delta)
+            self._on_settle(s.key, s.day, self._settled[k])
 
     def day(self, now: float) -> date:
         return datetime.fromtimestamp(now, self._tz).date()
@@ -155,7 +158,10 @@ class MinuteLedger:
             for room, s in self._rooms.items()
             if s.day == today or s.state is SessionState.ACTIVE
         }
-        self._settled = {k: v for k, v in self._settled.items() if k[1] >= today}
+        # a past day stays while a session of it can still settle (one running past midnight),
+        # so its total keeps what was settled before
+        open_days = {(s.key, s.day) for s in self._rooms.values()}
+        self._settled = {k: v for k, v in self._settled.items() if k[1] >= today or k in open_days}
         live = sum(
             s.counted_s(now) - s.persisted_s
             for s in self._rooms.values()

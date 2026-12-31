@@ -133,10 +133,11 @@ class Settlements:
         self.rows.append((key, day, seconds))
 
     def total(self, key: str) -> float:
-        return sum(s for k, _, s in self.rows if k == key)
+        """The latest day total handed over for `key`."""
+        return max((s for k, _, s in self.rows if k == key), default=0.0)
 
 
-def test_each_settlement_is_handed_over_once_and_never_counted_twice():
+def test_each_settlement_hands_over_the_days_total():
     saved = Settlements()
     q = MinuteLedger(TZ, saved)
     q.reserve("k", "r1", "a", 600, T0, join_window_s=300)
@@ -147,7 +148,8 @@ def test_each_settlement_is_handed_over_once_and_never_counted_twice():
     q.left("r1", "a", T0 + 130)
     q.room_finished("r1", T0 + 140)  # nothing new to settle
     day = q.day(T0)
-    assert saved.rows == [("k", day, 60.0), ("k", day, 30.0)]
+    # totals, not increments: writing one twice cannot double the day
+    assert saved.rows == [("k", day, 60.0), ("k", day, 90.0)]
     assert q.used_s("k", T0 + 200) == 90
 
 
@@ -183,3 +185,26 @@ def test_restored_usage_of_yesterday_does_not_count_today():
     next_day = datetime(2026, 11, 22, 8, 0, tzinfo=TZ).timestamp()
     assert q.used_s("k", T0) == 900
     assert q.used_s("k", next_day) == 0
+
+
+def test_totals_include_what_was_restored_at_start():
+    saved = Settlements()
+    q = MinuteLedger(TZ, saved)
+    q.restore({("k", q.day(T0)): 600.0})
+    q.reserve("k", "r1", "a", 300, T0, join_window_s=300)
+    q.joined("r1", "a", T0)
+    q.left("r1", "a", T0 + 60)
+    assert saved.rows == [("k", q.day(T0), 660.0)]
+
+
+def test_a_session_running_past_midnight_settles_onto_its_days_total():
+    saved = Settlements()
+    q = MinuteLedger(TZ, saved)
+    late = datetime(2026, 11, 21, 23, 50, tzinfo=TZ).timestamp()
+    day = q.day(late)
+    q.restore({("k", day): 1200.0})
+    q.reserve("k", "r1", "a", 1800, late, join_window_s=300)
+    q.joined("r1", "a", late)
+    assert q.used_s("k", late + 20 * 60) == 0  # a new day for new sessions
+    q.left("r1", "a", late + 20 * 60)
+    assert saved.rows == [("k", day, 1200.0 + 1200.0)]

@@ -439,9 +439,13 @@ def test_a_call_settling_after_the_account_was_deleted_writes_no_orphan_row(
 def test_store_drops_account_keys_without_an_account_but_keeps_invites(database):
     store = VoiceUsageStore(database)
     day = date(2027, 1, 1)
-    assert store.add(f"account:{uuid.uuid4()}", day, 60) is False
-    assert store.add("account:not-a-uuid", day, 60) is False
-    assert store.add("invite:abc", day, 60) is True
+    assert store.save(f"account:{uuid.uuid4()}", day, 60) is False
+    assert store.save("account:not-a-uuid", day, 60) is False
+    assert store.save("invite:abc", day, 60) is True
+    assert store.load(day) == {("invite:abc", day): 60.0}
+    # totals never go down, and saving one again changes nothing
+    assert store.save("invite:abc", day, 30) is True
+    assert store.save("invite:abc", day, 60) is True
     assert store.load(day) == {("invite:abc", day): 60.0}
 
 
@@ -462,21 +466,36 @@ class FlakyStore(VoiceUsageStore):
         self.failures = failures
         self.calls = 0
 
-    def add(self, quota_key, day, seconds):
+    def save(self, quota_key, day, total_seconds):
         self.calls += 1
         if self.failures:
             self.failures -= 1
             raise psycopg.OperationalError("connection lost")
-        return super().add(quota_key, day, seconds)
+        return super().save(quota_key, day, total_seconds)
+
+
+class AckLostStore(VoiceUsageStore):
+    """Commits the first write, then loses the acknowledgement on the way back."""
+
+    def __init__(self, db) -> None:
+        super().__init__(db)
+        self.lost = False
+
+    def save(self, quota_key, day, total_seconds):
+        saved = super().save(quota_key, day, total_seconds)
+        if not self.lost:
+            self.lost = True
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+        return saved
 
 
 def test_a_failed_write_is_kept_and_retried_with_the_next_settlement(database):
     day = date(2027, 1, 1)
     writer = VoiceUsageWriter(FlakyStore(database, failures=1))
-    writer.add("invite:k", day, 90.0)
+    writer.add("invite:k", day, 90.0)  # day totals, as the ledger hands them over
     assert writer.pending == {("invite:k", day): 90.0}
     assert VoiceUsageStore(database).load(day) == {}
-    writer.add("invite:k", day, 30.0)  # the database is back: both go in, once
+    writer.add("invite:k", day, 120.0)  # the database is back: the latest total goes in once
     writer.flush()
     assert writer.pending == {}
     assert VoiceUsageStore(database).load(day) == {("invite:k", day): 120.0}
@@ -513,3 +532,29 @@ def test_seconds_lost_to_a_blip_still_count_after_a_restart(database, clock, app
     assert flaky.calls >= 2
     restarted = TestClient(make_app(database, clock, appstore))
     assert entitlement(restarted, invite())["used_voice_minutes"] == 7
+
+
+def test_a_commit_whose_acknowledgement_was_lost_is_not_counted_twice(database):
+    day = date(2027, 1, 1)
+    store = AckLostStore(database)
+    writer = VoiceUsageWriter(store)
+    writer.add("invite:k", day, 360.0)  # committed, but the client saw an error
+    assert writer.pending == {("invite:k", day): 360.0}
+    writer.flush()  # the retry writes the same total again
+    assert writer.pending == {}
+    assert VoiceUsageStore(database).load(day) == {("invite:k", day): 360.0}  # not 720
+
+
+def test_a_lost_acknowledgement_through_the_api_is_not_counted_twice(database, clock, appstore):
+    c = TestClient(make_app(database, clock, appstore))
+    c.app.state.voice_usage._store = AckLostStore(database)
+    body = {"invite_code": ALICE, "athlete_id": OWNER}
+    s = c.post("/v1/session", json=body).json()
+    webhook(c, "participant_joined", s["room"], OWNER)
+    clock.now += 6 * 60
+    webhook(c, "room_finished", s["room"], OWNER)
+    c.app.state.voice_usage.flush()
+    [row] = rows(database, "SELECT used_seconds FROM voice_usage_daily")
+    assert row["used_seconds"] == 360.0
+    restarted = TestClient(make_app(database, clock, appstore))
+    assert entitlement(restarted, invite())["used_voice_minutes"] == 6
