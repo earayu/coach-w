@@ -84,6 +84,8 @@ function expectNoCollisions(drawn: Drawn[]) {
 }
 
 const longName = "一个名字特别特别特别特别特别特别长的半程马拉松跑者阿杰";
+// Latin glyphs measure the same with or without a CJK font installed (CI has none).
+const longLatinName = "Alexandria-Maximiliana Featherstonehaugh-Worthington the Third";
 const halfMarathon: Run = {
   ...runs.find((r) => !r.is_indoor)!,
   distance_m: 21110,
@@ -97,12 +99,19 @@ describe("poster layout", () => {
   it("keeps a 2:49:26 half marathon and a long nickname apart and inside the page", () => {
     const drawn = layout((ctx) => drawRunPoster(ctx, halfMarathon, { handle: "x", display_name: longName }, { shareUrl: "https://coach.example.com/u/a-very-long-handle-x" }));
     expect(drawn.some((d) => d.text === "2:49:26")).toBe(true);
-    expect(drawn.some((d) => d.text.includes("…"))).toBe(true);
+    expectNoCollisions(drawn);
+  });
+
+  it("ellipsizes a nickname wider than the content area", () => {
+    const drawn = layout((ctx) => drawRunPoster(ctx, halfMarathon, { handle: "x", display_name: longLatinName }, { shareUrl: "https://coach.example.com/u/x" }));
+    expect(drawn.some((d) => d.text.startsWith("Alexandria") && d.text.includes("…"))).toBe(true);
     expectNoCollisions(drawn);
   });
 
   it("keeps the year poster numbers apart with a long nickname", () => {
-    const d = { ...all, profile: { handle: "x", display_name: longName } };
-    expectNoCollisions(layout((ctx) => drawYearPoster(ctx, d)));
+    for (const name of [longName, longLatinName]) {
+      const d = { ...all, profile: { handle: "x", display_name: name } };
+      expectNoCollisions(layout((ctx) => drawYearPoster(ctx, d)));
+    }
   });
 });
