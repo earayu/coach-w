@@ -59,6 +59,9 @@ targets:
         com.apple.developer.healthkit.access: []
         # HealthKit wakes the app when a run is saved, to publish it to running_page (spec 11.1)
         com.apple.developer.healthkit.background-delivery: true
+        # Sign in with Apple (COCH-41)
+        com.apple.developer.applesignin:
+          - Default
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.earayu.coachw

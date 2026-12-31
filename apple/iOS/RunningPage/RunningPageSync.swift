@@ -138,6 +138,18 @@ final class RunningPageSync {
         }
     }
 
+    /// Sign-out or account deletion (COCH-41): what was delivered for that account means
+    /// nothing for the next one. Sync stops; the next account connects Apple Health afresh and
+    /// sends its whole history.
+    func forgetAccount() {
+        setEnabled(false)
+        state = PersistedState()
+        lastSyncAt = nil
+        lastError = nil
+        save()
+        diag("running_page", "sync state cleared for an account change")
+    }
+
     func setEnabled(_ on: Bool) {
         guard on != isEnabled else { return }
         isEnabled = on
@@ -324,12 +336,12 @@ final class RunningPageSync {
     private func upload(
         _ workouts: [RunningPageWorkout], settings: AppSettings, progress: ((Int) -> Void)? = nil
     ) async throws -> Int {
-        let batches = RunningPageUpload.batches(
-            workouts, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-        )
+        // the credentials go in per request (`RunningPageUpload.carrying`), so a token refreshed
+        // halfway through a long import is picked up by the next batch
+        let batches = RunningPageUpload.batches(workouts, inviteCode: "", athleteID: "")
         var done = 0
         for batch in batches {
-            try await RunningPageClient.send(batch, baseURL: settings.apiBaseURL)
+            try await RunningPageClient.send(batch, settings: settings)
             state.ledger.markSynced(batch.workouts)
             save()
             done += batch.workouts.count
@@ -438,7 +450,7 @@ enum RunningPageError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidBaseURL: "服务地址不对"
-        case .unknownInvite: "邀请码无效，请在设置里检查"
+        case .unknownInvite: "登录已过期，请到设置里重新登录"
         case .notAllowed: "这台手机还没开通跑步同步"
         case .disabled: "跑步同步暂未开放"
         case .rejected: "有几次跑步没能同步，请稍后再试"
@@ -450,18 +462,18 @@ enum RunningPageError: LocalizedError {
 enum RunningPageClient {
     static let attempts = 3
 
-    /// One batch, retried on network errors and 5xx. Client errors are final.
-    static func send(_ upload: RunningPageUpload, baseURL: String) async throws {
-        guard let base = ServerAddress.parse(baseURL) else { throw RunningPageError.invalidBaseURL }
-        var request = URLRequest(url: base.appending(path: "v1/running-page/workouts"), timeoutInterval: 60)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(upload)
+    /// One batch, retried on network errors and 5xx. Client errors are final. Bearer when
+    /// signed in (a 401 refreshes the token once), the invite code otherwise.
+    @MainActor
+    static func send(_ upload: RunningPageUpload, settings: AppSettings) async throws {
+        let base = settings.apiBaseURL
+        guard ServerAddress.parse(base) != nil else { throw RunningPageError.invalidBaseURL }
         var lastError: Error = RunningPageError.server(0)
         for attempt in 1...attempts {
             do {
-                let (_, response) = try await URLSession.shared.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let (_, status) = try await settings.perform { credentials in
+                    try upload.request(base: base, credentials: credentials)
+                }
                 switch status {
                 case 200: return
                 case 401: throw RunningPageError.unknownInvite

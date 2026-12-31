@@ -14,15 +14,16 @@ enum DashboardLoadState: Equatable {
 /// The web dashboard (`/app/dashboard`, COCH-27) inside the 「数据」 tab.
 ///
 /// Sign-in goes in through a document-start user script (`DashboardBridge.authScript`), never the
-/// URL; so does the cached dashboard (`DashboardBridge.bootDataScript`, COCH-35), which lets the
+/// URL: `{ accessToken, athleteId }` when signed in with Apple, `{ inviteCode, athleteId }` for an
+/// athlete who has not yet (COCH-41). A refreshed token reaches the open page through
+/// `window.__COACHW_SET_AUTH__` without a reload; so does the cached dashboard (`DashboardBridge.bootDataScript`, COCH-35), which lets the
 /// page draw before the network answers. The view lives as long as the tab: switching tabs
 /// never rebuilds or reloads it, and newer data reaches the open page without a reload. The page shares posters and links through the `coachwShare` message handler; downloads
 /// and `data:` images go to the share sheet too. Only the dashboard's own origin loads inside;
 /// links elsewhere open in Safari.
 struct DashboardWebView: UIViewRepresentable {
     let site: URL
-    let inviteCode: String
-    let athleteID: String
+    let credentials: AuthCredentials
     /// Changing it reloads the page, e.g. after new runs were synced or on 「重试」. Once the page
     /// has shown, a reload keeps it on screen instead of going back to the spinner.
     let reloadKey: Int
@@ -40,11 +41,9 @@ struct DashboardWebView: UIViewRepresentable {
     /// The document-start scripts: sign-in, share fallback, and the cached data when there is some.
     private func installScripts(_ content: WKUserContentController) {
         content.removeAllUserScripts()
-        content.addUserScript(WKUserScript(
-            source: DashboardBridge.authScript(inviteCode: inviteCode, athleteID: athleteID, origin: site),
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        ))
+        if let auth = DashboardBridge.authScript(credentials: credentials, origin: site) {
+            content.addUserScript(WKUserScript(source: auth, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         content.addUserScript(WKUserScript(
             source: DashboardBridge.shareFallbackScript, injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
@@ -94,6 +93,7 @@ struct DashboardWebView: UIViewRepresentable {
         context.coordinator.webView = webView
         context.coordinator.lastReloadKey = reloadKey
         context.coordinator.lastBootGeneration = bootGeneration
+        context.coordinator.lastCredentials = credentials
         context.coordinator.load(CoachSite.dashboard(base: site))
         return webView
     }
@@ -102,6 +102,17 @@ struct DashboardWebView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.onState = onState
         coordinator.onShare = onShare
+        if coordinator.lastCredentials != credentials {
+            // a refreshed token for the same account (another account rebuilds the whole view):
+            // later loads get it at document start, the open page through its hook
+            coordinator.lastCredentials = credentials
+            installScripts(webView.configuration.userContentController)
+            if case .bearer(let token, let athlete) = credentials {
+                webView.evaluateJavaScript(
+                    DashboardBridge.setAuthScript(accessToken: token, athleteID: athlete, origin: site), completionHandler: nil
+                )
+            }
+        }
         if coordinator.lastBootGeneration != bootGeneration {
             coordinator.lastBootGeneration = bootGeneration
             // later loads boot with the new data; the open page gets it straight away, a page
@@ -130,6 +141,7 @@ struct DashboardWebView: UIViewRepresentable {
         weak var webView: WKWebView?
         var lastReloadKey = 0
         var lastBootGeneration = 0
+        var lastCredentials: AuthCredentials = .none
         /// Whether the page has finished loading once (later reloads happen behind it), and the
         /// fresher data waiting for that.
         var delivery = BootDataDelivery()

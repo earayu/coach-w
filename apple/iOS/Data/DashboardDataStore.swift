@@ -7,8 +7,9 @@ import Observation
 /// Stale-while-revalidate: the cached JSON is read off the main thread at launch and handed to
 /// the web page as `window.__COACHW_BOOT_DATA__`; then `GET /v1/me/dashboard?year=all` runs in
 /// the background, and a newer answer replaces the cache and goes to the open page. Disk, JSON
-/// and script building never run on the main thread. The cache belongs to one site, athlete id
-/// and invite code; another account, or none, clears it.
+/// and script building never run on the main thread. The cache belongs to one site and account
+/// (the signed-in account, or the athlete id and invite code); another account, or none, clears
+/// it, and so do sign-out and account deletion (`wipe`).
 @MainActor
 @Observable
 final class DashboardDataStore {
@@ -35,9 +36,23 @@ final class DashboardDataStore {
     private init() {}
 
     private static func owner(for settings: AppSettings) -> DashboardCacheOwner? {
-        settings.isConfigured
-            ? DashboardCacheOwner(site: settings.siteURL, athleteID: settings.athleteID, inviteCode: settings.trimmedInviteCode)
-            : nil
+        settings.cacheOwner
+    }
+
+    /// Sign-out or account deletion (COCH-41): `dashboard_cache.json` is removed before this
+    /// returns and nothing of the account stays in memory; a late answer for it is refused.
+    func wipe() async {
+        refreshing?.cancel()
+        refreshing = nil
+        refreshID = nil
+        lastRefresh = nil
+        bootJSON = nil
+        boot = nil
+        owner = nil
+        started = true
+        isReady = true
+        generation += 1
+        _ = await disk.switchTo(nil)
     }
 
     /// The store holds `settings`' account and has read its cache: only then may the page boot
@@ -83,18 +98,17 @@ final class DashboardDataStore {
         if !force, let lastRefresh, Date.now.timeIntervalSince(lastRefresh) < Self.minRefreshInterval { return }
         if refreshing != nil, !force { return }
         refreshing?.cancel()
-        guard let request = try? DashboardAPI.request(
-            base: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-        ) else { return }
+        let base = settings.apiBaseURL
+        guard ServerAddress.parse(base) != nil else { return }
         let disk = disk
         let id = UUID()
         refreshID = id
         refreshing = Task { [weak self] in
             defer { if self?.refreshID == id { self?.refreshing = nil } }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                // Bearer when signed in (a 401 refreshes once), the invite headers otherwise
+                let (data, status) = try await settings.perform { try DashboardAPI.request(base: base, credentials: $0) }
                 try Task.checkCancellation()
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 // saved only while `owner` is still the disk's account (checked inside the actor)
                 guard let fresh = try await disk.save(status: status, data: data, for: owner) else { return }
                 guard let self, !Task.isCancelled, self.owner == owner else { return }

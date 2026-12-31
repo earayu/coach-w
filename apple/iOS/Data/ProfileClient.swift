@@ -5,16 +5,14 @@ import Foundation
 enum ProfileClient {
     @MainActor
     static func load(_ settings: AppSettings) async throws -> AthleteProfile {
-        try await run(ProfileAPI.getRequest(
-            base: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-        ))
+        let base = settings.apiBaseURL
+        return try await run(settings) { try ProfileAPI.getRequest(base: base, credentials: $0) }
     }
 
     @MainActor
     static func save(_ changes: ProfileChanges, _ settings: AppSettings) async throws -> AthleteProfile {
-        try await run(ProfileAPI.patchRequest(
-            changes, base: settings.apiBaseURL, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-        ))
+        let base = settings.apiBaseURL
+        return try await run(settings) { try ProfileAPI.patchRequest(changes, base: base, credentials: $0) }
     }
 
     /// Plain words for any error the calls above throw.
@@ -22,9 +20,12 @@ enum ProfileClient {
         (error as? ProfileError)?.message ?? "网络好像不太通，请稍后再试"
     }
 
-    private static func run(_ request: URLRequest) async throws -> AthleteProfile {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    /// Bearer when signed in (a 401 refreshes once), the invite headers otherwise.
+    @MainActor
+    private static func run(
+        _ settings: AppSettings, _ build: @escaping @Sendable (AuthCredentials) throws -> URLRequest
+    ) async throws -> AthleteProfile {
+        let (data, status) = try await settings.perform(build)
         do {
             return try ProfileAPI.decode(status: status, data: data)
         } catch ProfileError.rejected(let detail) {

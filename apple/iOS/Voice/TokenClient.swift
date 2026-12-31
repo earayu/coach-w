@@ -47,7 +47,7 @@ enum TokenError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidBaseURL: "服务地址不对"
-        case .unknownInvite: "邀请码无效，请在设置里检查"
+        case .unknownInvite: "登录已过期，请到设置里重新登录"
         case .quotaExhausted: "今天的教练时长已经用完，明天再来"
         case .providerUnavailable: "这位教练暂时不在，换「推荐教练」试试"
         case .server: "服务暂时不可用，请稍后再试"
@@ -56,27 +56,29 @@ enum TokenError: LocalizedError {
 }
 
 enum TokenClient {
+    /// `POST /v1/session`. Bearer when signed in (the body then carries no invite code), the
+    /// invite code and athlete id otherwise; a 401 with a session refreshes the token once.
+    @MainActor
     static func requestSession(
-        baseURL: String,
-        inviteCode: String,
-        athleteID: String,
+        settings: AppSettings,
         cueWriter: String = "",
         voiceProvider: String = ""
     ) async throws -> SessionGrant {
-        // http / https only: anything else would send the invite code somewhere unexpected
-        guard let base = ServerAddress.parse(baseURL) else { throw TokenError.invalidBaseURL }
-        var request = URLRequest(url: base.appending(path: "v1/session"), timeoutInterval: 15)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode([
-            "invite_code": inviteCode.trimmedForSettings,
-            "athlete_id": athleteID,
-            "cue_writer": cueWriter,
-            "voice_provider": voiceProvider,
-        ])
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        // http / https only: anything else would send credentials somewhere unexpected
+        guard let base = ServerAddress.parse(settings.apiBaseURL) else { throw TokenError.invalidBaseURL }
+        let (data, status) = try await settings.perform { credentials in
+            var request = URLRequest(url: base.appending(path: "v1/session"), timeoutInterval: 15)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            credentials.apply(to: &request)
+            request.httpBody = try JSONEncoder().encode([
+                "invite_code": credentials.bodyInviteCode,
+                "athlete_id": credentials.bodyAthleteID,
+                "cue_writer": cueWriter,
+                "voice_provider": voiceProvider,
+            ])
+            return request
+        }
         switch status {
         case 200:
             let decoder = JSONDecoder()
@@ -92,17 +94,17 @@ enum TokenClient {
         }
     }
 
-    static func fetchProviders(baseURL: String, inviteCode: String) async throws -> ProviderCatalog {
-        guard let base = ServerAddress.parse(baseURL) else { throw TokenError.invalidBaseURL }
-        var request = URLRequest(url: base.appending(path: "v1/providers"), timeoutInterval: 10)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode([
-            "invite_code": inviteCode.trimmedForSettings,
-        ])
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    @MainActor
+    static func fetchProviders(settings: AppSettings) async throws -> ProviderCatalog {
+        guard let base = ServerAddress.parse(settings.apiBaseURL) else { throw TokenError.invalidBaseURL }
+        let (data, status) = try await settings.perform { credentials in
+            var request = URLRequest(url: base.appending(path: "v1/providers"), timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            credentials.apply(to: &request)
+            request.httpBody = try JSONEncoder().encode(["invite_code": credentials.bodyInviteCode])
+            return request
+        }
         switch status {
         case 200:
             let decoder = JSONDecoder()

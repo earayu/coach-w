@@ -125,7 +125,7 @@ struct CoachHomeView<Records: View>: View {
             } else if let lastError {
                 Text(lastError).foregroundStyle(Theme.red)
             } else if !isConfigured {
-                Text("手表照常记录 · 填好邀请码后教练陪跑")
+                Text("手表照常记录 · 登录后教练陪跑")
                     .foregroundStyle(Theme.secondaryText)
             } else if voice.isActive {
                 HStack(spacing: 6) {
@@ -325,14 +325,14 @@ struct CoachPickerSheet: View {
                     }
                 } else {
                     Section {
-                        Button("去填写邀请码") {
+                        Button("去登录") {
                             // asks for Settings once this sheet has gone (the parent's onDismiss)
                             onOpenSettings()
                             dismiss()
                         }
                         .font(.body.weight(.semibold))
                     } footer: {
-                        Text("填好邀请码后，就能选择陪你跑的教练。")
+                        Text("登录后，就能选择陪你跑的教练。")
                     }
                 }
             }

@@ -22,7 +22,7 @@ final class CoachCatalog {
     }
 
     func refresh(_ settings: AppSettings, force: Bool = false) {
-        let key = "\(settings.apiBaseURL.trimmedForSettings)|\(settings.trimmedInviteCode)"
+        let key = settings.accountKey
         guard settings.isConfigured else {
             loading?.cancel()
             choices = [.recommended]
@@ -33,9 +33,8 @@ final class CoachCatalog {
         if !force, loadedKey == key || (loading != nil && isLoading) { return }
         loading?.cancel()
         isLoading = true
-        let base = settings.apiBaseURL, invite = settings.trimmedInviteCode
         loading = Task { [weak self] in
-            let catalog = try? await TokenClient.fetchProviders(baseURL: base, inviteCode: invite)
+            let catalog = try? await TokenClient.fetchProviders(settings: settings)
             guard let self, !Task.isCancelled else { return }
             self.isLoading = false
             self.loading = nil

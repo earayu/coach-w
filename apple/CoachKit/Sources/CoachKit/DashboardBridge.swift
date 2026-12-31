@@ -30,6 +30,51 @@ public enum DashboardBridge {
         """
     }
 
+    /// The sign-in for `credentials` (COCH-41). Signed in with Apple:
+    /// `window.__COACHW_AUTH__ = { accessToken, athleteId }`, left replaceable so a refreshed token
+    /// can follow (`setAuthScript`); an athlete who has not signed in keeps the frozen
+    /// `{ inviteCode, athleteId }` of `authScript(inviteCode:athleteID:origin:)`. Nil without any.
+    public static func authScript(credentials: AuthCredentials, origin: URL) -> String? {
+        switch credentials {
+        case .bearer(let token, let athlete):
+            let originJS = originLiteral(origin)
+            return """
+            (function () {
+              if (window.location.origin !== \(originJS)) { return; }
+              Object.defineProperty(window, "__COACHW_AUTH__", {
+                value: Object.freeze({ accessToken: \(jsStringLiteral(token)), athleteId: \(jsStringLiteral(athlete)) }),
+                writable: true, configurable: true, enumerable: false
+              });
+            })();
+            """
+        case .legacy(let legacy):
+            return authScript(inviteCode: legacy.inviteCode, athleteID: legacy.athleteID, origin: origin)
+        case .none:
+            return nil
+        }
+    }
+
+    /// The event fired on `window` when the app hands an open page a refreshed sign-in.
+    public static let authEvent = "coachw:auth"
+
+    /// JavaScript to run on an open page after the access token was refreshed: replaces
+    /// `window.__COACHW_AUTH__`, calls `window.__COACHW_SET_AUTH__` when the page defines it and
+    /// fires `coachw:auth`, so the page keeps going without a reload.
+    public static func setAuthScript(accessToken: String, athleteID: String, origin: URL) -> String {
+        let originJS = originLiteral(origin)
+        return """
+        (function () {
+          if (window.location.origin !== \(originJS)) { return; }
+          var auth = Object.freeze({ accessToken: \(jsStringLiteral(accessToken)), athleteId: \(jsStringLiteral(athleteID)) });
+          try {
+            Object.defineProperty(window, "__COACHW_AUTH__", { value: auth, writable: true, configurable: true, enumerable: false });
+          } catch (e) {}
+          if (typeof window.__COACHW_SET_AUTH__ === "function") { window.__COACHW_SET_AUTH__(auth); }
+          window.dispatchEvent(new CustomEvent(\(jsStringLiteral(authEvent)), { detail: auth }));
+        })();
+        """
+    }
+
     /// The event fired on `window` when the app hands the page newer cached data.
     public static let bootDataEvent = "coachw:boot-data"
 

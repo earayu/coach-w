@@ -8,6 +8,15 @@ enum Keychain {
     private static let service = "com.earayu.coachw"
 
     static func get(_ account: String) -> String? {
+        data(account).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    static func set(_ account: String, _ value: String?) {
+        // Readable while locked after first unlock: voice sessions run with the screen off.
+        setData(account, value.flatMap { $0.isEmpty ? nil : Data($0.utf8) }, accessible: kSecAttrAccessibleAfterFirstUnlock)
+    }
+
+    static func data(_ account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -15,12 +24,11 @@ enum Keychain {
             kSecReturnData as String: true,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
     }
 
-    static func set(_ account: String, _ value: String?) {
+    static func setData(_ account: String, _ value: Data?, accessible: CFString) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -29,10 +37,35 @@ enum Keychain {
         SecItemDelete(query as CFDictionary)
         guard let value, !value.isEmpty else { return }
         var attributes = query
-        attributes[kSecValueData as String] = Data(value.utf8)
-        // Readable while locked after first unlock: voice sessions run with the screen off.
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        attributes[kSecValueData as String] = value
+        attributes[kSecAttrAccessible as String] = accessible
         SecItemAdd(attributes as CFDictionary, nil)
+    }
+}
+
+/// The Sign in with Apple session in the Keychain (COCH-41), never in UserDefaults: access and
+/// refresh tokens, expiry, user and athlete id, as one JSON item. This device only (no backup,
+/// no iCloud Keychain), readable after the first unlock so a run in a locked pocket can still
+/// reach the coach and upload.
+struct KeychainAuthSessionStore: AuthSessionStorage {
+    static let account = "auth_session"
+
+    func load() -> AuthSession? {
+        guard let data = Keychain.data(Self.account) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try? decoder.decode(AuthSession.self, from: data)
+    }
+
+    func save(_ session: AuthSession) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        guard let data = try? encoder.encode(session) else { return }
+        Keychain.setData(Self.account, data, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+    }
+
+    func clear() {
+        Keychain.setData(Self.account, nil, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
     }
 }
 
@@ -42,8 +75,86 @@ enum Keychain {
 final class AppSettings {
     static let shared = AppSettings()
 
-    /// Generated once per install, kept in the Keychain. The only identity the server sees.
-    let athleteID: String
+    /// Generated once per install, kept in the Keychain: the identity of an athlete who has not
+    /// signed in yet, and the one a seed athlete's runs are claimed with.
+    let installAthleteID: String
+
+    /// The athlete every request speaks for: the signed-in account's, or this install's.
+    var athleteID: String { session?.athleteID ?? installAthleteID }
+
+    /// The Sign in with Apple session (COCH-41), mirrored from `auth` for the screens.
+    private(set) var session: AuthSession?
+    /// Holds the session in the Keychain and keeps its token fresh (single-flight refresh).
+    let auth: AuthSessionManager
+    @ObservationIgnored private var sessionChangeCount = 0
+
+    var isSignedIn: Bool { session != nil }
+
+    /// An athlete from the invite-code days who has not signed in with Apple yet: everything
+    /// keeps working, and the app offers to bind an Apple account.
+    var isLegacyOnly: Bool { session == nil && !trimmedInviteCode.isEmpty }
+
+    /// The invite code and this install's athlete id, when there is an invite code.
+    var legacyCredentials: LegacyCredentials? {
+        let legacy = LegacyCredentials(inviteCode: trimmedInviteCode, athleteID: installAthleteID)
+        return legacy.isUsable ? legacy : nil
+    }
+
+    /// What requests carry right now (no refresh: go through `auth.perform` for that).
+    var credentials: AuthCredentials { .choose(session: session, legacy: legacyCredentials) }
+
+    /// Identifies the account on this site, not its token: changes on sign-in, sign-out and
+    /// another invite code, never on a token refresh.
+    var accountKey: String {
+        let who = session.map { "account:\($0.accountID)" } ?? "invite:\(trimmedInviteCode)"
+        return "\(siteURL.absoluteString)|\(who)"
+    }
+
+    /// The dashboard cache's owner for the current account; nil when there is none.
+    var cacheOwner: DashboardCacheOwner? {
+        guard isConfigured else { return nil }
+        if let session { return .signedIn(site: siteURL, session: session) }
+        return DashboardCacheOwner(site: siteURL, athleteID: installAthleteID, inviteCode: trimmedInviteCode)
+    }
+
+    /// Sends a request built for the current credentials; a 401 with a session refreshes once
+    /// and retries. Returns the body and status.
+    func perform(_ build: @escaping @Sendable (AuthCredentials) throws -> URLRequest) async throws -> (Data, Int) {
+        try await auth.perform(legacy: legacyCredentials, build)
+    }
+
+    /// The session `auth` holds, mirrored on the main actor; an older notice that arrives late
+    /// (`count` not newer than the last one) is dropped.
+    func applySession(_ new: AuthSession?, _ count: Int) {
+        guard count > sessionChangeCount else { return }
+        sessionChangeCount = count
+        session = new
+        keepSessionFresh()
+    }
+
+    @ObservationIgnored private var freshness: Task<Void, Never>?
+
+    /// While signed in, refreshes the access token shortly before it expires, so the embedded
+    /// page (which sends the token itself) never holds a dead one. Refreshes are single-flight
+    /// in `auth`, so this never races a request's own refresh.
+    func keepSessionFresh() {
+        freshness?.cancel()
+        guard let expiresAt = session?.expiresAt else {
+            freshness = nil
+            return
+        }
+        let auth = auth
+        freshness = Task {
+            var due = expiresAt
+            while !Task.isCancelled {
+                // offline, a failed refresh tries again in half a minute, not in a tight loop
+                let wait = max(30, due.timeIntervalSinceNow - AuthSession.refreshLeeway)
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let fresh = await auth.validSession() else { return }
+                due = fresh.expiresAt
+            }
+        }
+    }
 
     /// As typed. Stored, compared and sent trimmed: pasted codes often carry a trailing newline.
     var inviteCode: String {
@@ -53,7 +164,11 @@ final class AppSettings {
     /// Server base URL: `https://coach.apemind.ai` unless a developer build points it elsewhere,
     /// e.g. `http://192.168.1.10:8000`. Nobody using the app has to know it exists.
     var apiBaseURL: String {
-        didSet { UserDefaults.standard.set(apiBaseURL.trimmedForSettings, forKey: "api_base_url") }
+        didSet {
+            UserDefaults.standard.set(apiBaseURL.trimmedForSettings, forKey: "api_base_url")
+            let base = apiBaseURL
+            Task { [auth] in await auth.setBase(base) }
+        }
     }
 
     /// Voice provider chosen by the athlete (`""` = server default `COACHW_PROVIDER`).
@@ -85,8 +200,11 @@ final class AppSettings {
         ("qwen3.8-max", "Qwen3.8 Max 先写稿", "约慢 1.5 秒，最懂常识"),
         ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash 先写稿", "约慢 0.6 秒"),
     ]
-    #endif
     static let defaultCueWriter = "qwen3.8-flash"
+    #else
+    /// Release builds send none and leave it to the server: no model name ships in the app.
+    static let defaultCueWriter = ""
+    #endif
 
     var trimmedInviteCode: String { inviteCode.trimmedForSettings }
 
@@ -96,7 +214,8 @@ final class AppSettings {
     /// Only `http` / `https` with a host counts as configured.
     var serverURL: URL? { ServerAddress.parse(apiBaseURL) }
 
-    var isConfigured: Bool { !trimmedInviteCode.isEmpty && serverURL != nil }
+    /// Signed in, or still on an invite code: the app has someone to speak for.
+    var isConfigured: Bool { serverURL != nil && (session != nil || !trimmedInviteCode.isEmpty) }
 
     /// Drops surrounding whitespace from the in-memory values too, e.g. when the settings close.
     func normalize() {
@@ -107,10 +226,10 @@ final class AppSettings {
 
     private init() {
         if let existing = Keychain.get("athlete_id") {
-            athleteID = existing
+            installAthleteID = existing
         } else {
-            athleteID = UUID().uuidString.lowercased()
-            Keychain.set("athlete_id", athleteID)
+            installAthleteID = UUID().uuidString.lowercased()
+            Keychain.set("athlete_id", installAthleteID)
         }
         inviteCode = (Keychain.get("invite_code") ?? "").trimmedForSettings
         #if DEBUG
@@ -124,6 +243,10 @@ final class AppSettings {
         voiceProvider = UserDefaults.standard.string(forKey: "voice_provider") ?? ""
         cueWriter = UserDefaults.standard.string(forKey: "cue_writer") ?? Self.defaultCueWriter
         coachJoinsWorkouts = UserDefaults.standard.object(forKey: "coach_joins_workouts") as? Bool ?? true
+        #if !DEBUG
+        // a model name saved by an older build is not sent any more
+        cueWriter = Self.defaultCueWriter
+        #endif
         #if DEBUG
         // Development builds can be configured at launch, e.g.
         // `xcrun devicectl device process launch --environment-variables '{"COACHW_API_BASE_URL": "..."}'`
@@ -141,6 +264,12 @@ final class AppSettings {
             UserDefaults.standard.set(provider, forKey: "voice_provider")
         }
         #endif
+        let storage = KeychainAuthSessionStore()
+        session = storage.load()
+        auth = AuthSessionManager(storage: storage, base: _apiBaseURL, onChange: { new, count in
+            Task { @MainActor in AppSettings.shared.applySession(new, count) }
+        })
+        keepSessionFresh()
     }
 
     #if DEBUG
