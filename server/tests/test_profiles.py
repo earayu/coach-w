@@ -5,7 +5,6 @@ import pytest
 
 from coachw.coach.events import SplitTrend, Sustained, WindowVsBaseline, WindowVsTarget
 from coachw.profiles.base import Mode
-from coachw.profiles.cycling import CYCLING
 from coachw.profiles.fallback import FALLBACK
 from coachw.profiles.registry import PROFILES, profile_for
 from coachw.profiles.running import RUNNING
@@ -17,10 +16,10 @@ ACTIVITY_NAMES = ("running", "walking", "hiking", "cycling", "swimming", "yoga")
 
 def test_registry_maps_activities():
     assert profile_for("running") is RUNNING
-    assert profile_for("cycling") is CYCLING
-    assert PROFILES == (RUNNING, CYCLING)
-    # walking, hiking and other were dropped (COCH-24): older apps still get a coach, not an error
-    for activity in ("walking", "hiking", "other", "yoga", "swimming"):
+    assert PROFILES == (RUNNING,)
+    # walking, hiking, other (COCH-24) and cycling (COCH-25) were dropped: older apps still get a
+    # coach, not an error
+    for activity in ("cycling", "walking", "hiking", "other", "yoga", "swimming"):
         other = profile_for(activity)
         assert other.name == FALLBACK.name and other.activity_types == (activity,)
 
@@ -61,19 +60,6 @@ def test_running_profile_shape():
     readings = {m.field: m.read for m in RUNNING.metrics}
     assert readings["speed_mps"](1000 / 330) == "每公里 5 分 30 秒"
     assert readings["speed_mps"](0.0) is None
-
-
-def test_cycling_reads_speed_as_km_per_hour():
-    assert CYCLING.mode is Mode.COACH
-    assert not CYCLING.speed_as_pace
-    readings = {m.field: m.read for m in CYCLING.metrics}
-    assert readings["speed_mps"](25 / 3.6) == "每小时 25 公里"
-    assert readings["speed_mps"](0.0) is None
-    assert readings["cadence_spm"](85) == "每分钟 85 转"
-    assert "配速" not in [m.label for m in CYCLING.metrics]
-    assert CYCLING.cadence.max_per_minute <= 2
-    rules = {r.kind: r for r in CYCLING.rules}
-    assert rules["cadence_drop"].field == "cadence_spm" and rules["power_drop"].field == "power_w"
 
 
 def test_fallback_needs_only_heart_rate_time_and_energy():

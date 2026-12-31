@@ -14,16 +14,14 @@ enum HealthReadings {
             return recent.map { .heartRate(bpm: $0.doubleValue(for: perMinute)) }
         case HKQuantityType(.activeEnergyBurned):
             return sum.map { .activeEnergy(kilocalories: $0.doubleValue(for: .kilocalorie())) }
-        case HKQuantityType(.distanceWalkingRunning), HKQuantityType(.distanceCycling):
+        case HKQuantityType(.distanceWalkingRunning):
             return sum.map { .distance(meters: $0.doubleValue(for: .meter())) }
-        case HKQuantityType(.runningSpeed), HKQuantityType(.cyclingSpeed):
+        case HKQuantityType(.runningSpeed):
             return recent.map { .speed(metersPerSecond: $0.doubleValue(for: metersPerSecond)) }
         case HKQuantityType(.stepCount):
             guard derivesCadenceFromSteps else { return nil }
             return sum.map { .steps(count: $0.doubleValue(for: .count())) }
-        case HKQuantityType(.cyclingCadence):
-            return recent.map { .cadence(perMinute: $0.doubleValue(for: perMinute)) }
-        case HKQuantityType(.runningPower), HKQuantityType(.cyclingPower):
+        case HKQuantityType(.runningPower):
             return recent.map { .power(watts: $0.doubleValue(for: .watt())) }
         case HKQuantityType(.runningStrideLength):
             return recent.map { .strideLength(meters: $0.doubleValue(for: .meter())) }

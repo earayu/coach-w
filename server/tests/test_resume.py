@@ -64,17 +64,10 @@ def test_resume_seeds_whole_workout_means():
 def test_resume_is_applied_once_and_never_over_first_hand_splits():
     s = Session()
     s.run.run(400, speed=1000 / 300)  # one split of its own
-    assert not s.brain.resume(resume(activity="cycling"))
+    assert not s.brain.resume(resume(activity="yoga"))
     assert s.brain.resume(resume())
     assert [x.index for x in s.brain.state.splits] == [1]
     assert not s.brain.resume(resume())
-
-
-def test_resume_for_a_bike_uses_5_km_splits():
-    marks = [300.0 * i for i in range(1, 12)]
-    s = Session(activity="cycling")
-    s.brain.resume(resume(activity="cycling", km_marks_s=marks, elapsed_s=3400.0))
-    assert [(x.index, x.elapsed_s) for x in s.brain.state.splits] == [(1, 1500.0), (2, 3000.0)]
 
 
 def test_resumed_time_marks_are_not_announced_late():
@@ -116,9 +109,9 @@ def test_inbox_routes_metrics():
     s = Session()
     inbox = AthleteInbox()
     inbox.attach(s.brain, "athlete")
-    frame = {"v": 1, "seq": 1, "ts": 1, "activity": "cycling", "state": "running", "elapsed_s": 1}
+    frame = {"v": 1, "seq": 1, "ts": 1, "activity": "yoga", "state": "running", "elapsed_s": 1}
     inbox.on_data(packet(frame, METRICS_TOPIC))
-    assert s.brain.profile.name == "cycling"
+    assert s.brain.profile.name == "fallback"
 
 
 def test_greeting_waits_for_resume_then_falls_back(monkeypatch):

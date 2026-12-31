@@ -19,7 +19,7 @@ import Testing
     ])
 
     // Duplicate start while launching is ignored.
-    #expect(sm.handle(.startOnWatch(activity: "cycling")).isEmpty)
+    #expect(sm.handle(.startOnWatch(activity: "running")).isEmpty)
 
     sm.handle(.slowStartTimerFired(generation: sg))
     #expect(sm.isWatchSlowToStart)
@@ -129,14 +129,14 @@ import Testing
     let oldDiscGen = sm.sessionGeneration
 
     // A brand-new workout (also with nil startDate) attaches before the old reattach timer fires.
-    let effects = sm.handle(.sessionAttached(activity: "cycling", startedAt: nil, state: .running))
+    let effects = sm.handle(.sessionAttached(activity: "running", startedAt: nil, state: .running))
     #expect(effects.contains(.notifySessionEnded))
-    #expect(effects.contains(.notifySessionStarted(activity: "cycling")))
-    #expect(sm.activeActivity == "cycling")
+    #expect(effects.contains(.notifySessionStarted(activity: "running")))
+    #expect(sm.activeActivity == "running")
 
-    // The old reattach timer fires: must NOT close the new cycling workout!
+    // The old reattach timer fires: must NOT close the new workout!
     #expect(sm.handle(.reattachTimerFired(generation: oldDiscGen)).isEmpty)
-    #expect(sm.isActive && sm.activeActivity == "cycling")
+    #expect(sm.isActive && sm.activeActivity == "running")
 }
 
 @Test func mirrorNeverStartsZombieWorkoutFromAlreadyEndedSession() {

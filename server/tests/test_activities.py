@@ -1,4 +1,4 @@
-"""Cycling and fallback profiles driven end to end through CoachBrain (M4)."""
+"""The fallback profile and whole-workout behaviour driven end to end through CoachBrain."""
 
 import json
 
@@ -17,40 +17,6 @@ def facts(s: Session, kind: str) -> str:
     return next(d.cue.event.facts for d in s.deliveries if d.cue.event.kind == kind)
 
 
-def test_cycling_speaks_km_per_hour_and_splits_every_5_km():
-    s = Session(activity="cycling")
-    s.run.run(30 * 60, speed=7.0, hr=140, cadence=None)  # 25.2 km/h, 12.6 km
-    assert [k for k in s.kinds() if k.startswith("split:")] == ["split:1", "split:2"]
-    assert "第 10 公里" in facts(s, "split:2") and "每小时" in facts(s, "split:2")
-    m = s.brain.get_metrics()
-    assert m["speed_kmh"] == 25.2
-    assert "pace_per_km" not in m
-    assert m["spoken"]["速度"] == "每小时 25 公里"
-
-
-def test_cycling_without_cadence_or_power_sensors_never_mentions_them():
-    s = Session(activity="cycling")
-    s.run.run(40 * 60, speed=7.0, hr=140, cadence=None, power=None)
-    assert alerts(s) == []
-    assert "cadence_spm" not in s.brain.get_metrics()
-
-
-def test_cycling_cadence_and_power_rules_with_sensors():
-    s = Session(activity="cycling")
-    s.run.run(16 * 60, speed=7.0, hr=140, cadence=90, power=200)
-    assert alerts(s) == []
-    s.run.run(4 * 60, speed=6.0, hr=140, cadence=72, power=150)
-    assert set(alerts(s)) == {"cadence_drop", "power_drop"}
-
-
-def test_cycling_heart_rate_emergency():
-    s = Session(activity="cycling")
-    s.run.run(120, speed=7.0, hr=140)
-    s.run.run(30, speed=7.0, hr=190)
-    assert alerts(s) == ["hr_emergency"]
-    assert "停下来" in facts(s, "hr_emergency")
-
-
 def test_fallback_marks_time_and_energy_without_distance():
     s = Session(activity="yoga")
     s.run.run(25 * 60, speed=None, hr=120, cadence=None, kcal_per_s=0.1)
@@ -64,8 +30,9 @@ def test_fallback_marks_time_and_energy_without_distance():
 
 
 def test_dropped_activities_get_the_fallback():
-    # walking / hiking / other are no longer offered (COCH-24); an older app may still send them
-    for activity in ("walking", "hiking", "other"):
+    # walking / hiking / other (COCH-24) and cycling (COCH-25) are no longer offered; an older
+    # app may still send them
+    for activity in ("cycling", "walking", "hiking", "other"):
         s = Session(activity=activity)
         s.run.run(60, speed=1.3, hr=110)
         assert s.brain.profile.name == "fallback"
@@ -97,17 +64,10 @@ def test_end_of_run_is_one_sentence_summary_with_whole_workout_numbers():
     assert "一句话总结" in text
 
 
-def test_end_of_ride_reads_speed():
-    s = Session(activity="cycling")
-    s.run.run(11 * 60, speed=7.0, hr=140)
-    s.run.run(15, state=WorkoutState.ENDED)
-    assert "平均速度每小时 25 公里" in facts(s, "end")
-
-
 def test_gps_coordinates_never_reach_the_model():
-    s = Session(activity="cycling")
-    s.run.run(60, speed=6.0, hr=130)
-    s.run.send(speed_mps=6.0, hr_bpm=130, lat=39.9042, lon=116.4074, alt_m=845.0)
+    s = Session()
+    s.run.run(60, speed=3.0, hr=130)
+    s.run.send(speed_mps=3.0, hr_bpm=130, lat=39.9042, lon=116.4074, alt_m=845.0)
     results = [
         s.brain.get_metrics(),
         s.brain.get_progress(),

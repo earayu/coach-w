@@ -9,6 +9,9 @@ cd "$root/server"
 uv sync --locked --quiet
 uv run ruff check .
 uv run ruff format --check .
+if [ -z "${COACHW_TEST_DATABASE_URL:-}" ]; then
+  echo "    note: COACHW_TEST_DATABASE_URL unset, PostgreSQL tests are skipped (CI runs them)"
+fi
 uv run pytest -q
 
 if command -v swift >/dev/null 2>&1; then

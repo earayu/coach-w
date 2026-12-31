@@ -35,7 +35,7 @@ PLACES_METHOD = "coach.places"
 # RPC the coach calls on the athlete's phone to start a workout on the watch (spec 7.6), and the
 # activities the phone offers (`apple/Shared/WorkoutActivity.swift` wire names).
 START_METHOD = "coach.start"
-STARTABLE_ACTIVITIES = ("running", "cycling")
+STARTABLE_ACTIVITIES = ("running",)
 
 # RPC the coach calls on the athlete's phone to pause, resume or end the workout (spec 7.6).
 CONTROL_METHOD = "coach.control"

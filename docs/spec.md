@@ -4,7 +4,7 @@
 |---|---|
 | 版本 | v0.1 |
 | 日期 | 2026-11-21 |
-| 状态 | 草案。M1 待户外真机验收；M2 服务端已部署上云，iOS 已接入 LiveKit（手机端开口对话待实测）；M3 教练大脑代码完成，待真实跑步验收；M4 扩展（骑行 / 兜底档案、断网兜底与重连续接、跑后总结与本机记录、手表 GPS）代码完成，待两种运动户外实测（第 13 节）。COCH-24 起只做跑步和骑行。 |
+| 状态 | 草案。M1 待户外真机验收；M2 服务端已部署上云，iOS 已接入 LiveKit（手机端开口对话待实测）；M3 教练大脑代码完成，待真实跑步验收；M4 扩展（骑行 / 兜底档案、断网兜底与重连续接、跑后总结与本机记录、手表 GPS）代码完成，待两种运动户外实测（第 13 节）。COCH-24 起只做跑步和骑行，COCH-25 起只做跑步，跑步记录存进 PostgreSQL，并提供个人与公开主页的数据接口（11.2）。 |
 
 这是 coach-w 最核心的文档。产品范围、领域模型、架构、技术选型都以本文为准；改动这些内容时先改本文，再改代码。
 
@@ -20,7 +20,7 @@
 
 1. **实时双工语音。** 不是"生成一句台词再播放"，而是像打电话一样的对话：用户随时插话，教练随时被打断，延迟以秒内为目标。
 2. **数据驱动、不靠猜。** 教练说出的每个数字都来自手表数据（工具调用或注入的状态），模型不估计、不编造。
-3. **通用内核，运动档案。** 数据通路、语音通路、教练编排与运动类型无关；每种运动的差异只写在运动档案（Activity Profile）里。跑步是主线，另外只做骑行（维护者 2026-12-30 要求做减法，COCH-24 删掉了散步、徒步和"其他"）。其余运动名（例如旧版 App 发来的 `walking`）由通用兜底档案接住，不报错。
+3. **通用内核，运动档案。** 数据通路、语音通路、教练编排与运动类型无关；每种运动的差异只写在运动档案（Activity Profile）里。只做跑步（维护者 2026-12-30 起要求做减法：COCH-24 删掉了散步、徒步和"其他"，COCH-25 删掉了骑行）。其余运动名（例如旧版 App 发来的 `cycling`、`walking`）由通用兜底档案接住，不报错。
 
 ### 1.2 一等对象是"这次运动"，教练是陪伴者
 
@@ -46,7 +46,7 @@
 
 1. 安装 iPhone App，手表上的 App 随之安装（watchOS App 打包在 iOS App 内）。首次打开授权 HealthKit、麦克风、定位。
 2. （可选）运动前在 iPhone 上点「和教练聊聊」，和教练商量今天怎么练（轻松跑、配速 5'30"、心率不超过 Z3、只是随便走走聊聊）。
-3. 开始：在 iPhone 上点一种运动（跑步 / 骑行），或者直接在手表上开始。手表开始 workout，**教练随之自动接通**（7.6），用一句话打招呼。用户不需要单独"连接教练"。
+3. 开始：在 iPhone 上点「跑步」，或者直接在手表上开始。手表开始 workout，**教练随之自动接通**（7.6），用一句话打招呼。用户不需要单独"连接教练"。
 4. 运动中：教练按阶段和节点陪跑，异常时主动提醒，用户随时说话。关键提醒同时在手表上震动。
 5. 用户说"安静一会儿"或按耳机键，教练静音几分钟；紧急情况（心率过高）除外。
 6. 结束：手表保存 workout 到 Apple 健康；教练做一句话总结，接着和用户复盘；双方安静一会儿后教练自己下线。App 里留下本次的指标曲线和教练说过的话。
@@ -158,13 +158,13 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 - 阶段由运动档案定义，例如跑步：准备 → 热身 → 主训练 → 放松 → 结束。
 - 节点：开始、每公里（或每 N 分钟）分段、半程、最后一公里、结束。
 - 节点之间的"陪伴"：按档案的间隔主动搭话，例如询问感受、谈话测试（"能说完整句子吗？"）。跑步的间隔从 4 分钟改为 2 分钟、话题加了跑姿、呼吸、阶段要点（COCH-22：用户觉得比骑电瓶车陪跑的真人教练话少太多）。
-- **真正开始运动的时间**（COCH-22）：手表可能早就开始计时了（那次用户先开了 6 分钟车）。档案可以给一个 `moving(读数)`，判断这一秒像不像在做这项运动（跑步：步频 ≥ 120 且速度不超过 7.5 米/秒；没有步频时速度 1.5–7.5 米/秒；骑行：速度 2–25 米/秒）。`MetricsState.moving_since_s` 记下第一次像的时刻。在那之前 Director 不播开始、分段、阶段和陪伴，期间跑过的分段以后也不补报；开始节点在真正开始时才播，晚于 60 秒的还会说明"手表已经计时 6 分钟，用户现在才真正开始跑步"。热身等阶段和规则的 `after_s` 从真正开始算（`effort_s`）。【运动状态】写明"用户从手表计时 6 分起才真正开始跑步，实际跑步了约…"，`get_progress` 多了 `moving_since_elapsed_s`、`active_s`。安全规则（心率）不受影响。
+- **真正开始运动的时间**（COCH-22）：手表可能早就开始计时了（那次用户先开了 6 分钟车）。档案可以给一个 `moving(读数)`，判断这一秒像不像在做这项运动（跑步：步频 ≥ 120 且速度不超过 7.5 米/秒；没有步频时速度 1.5–7.5 米/秒）。`MetricsState.moving_since_s` 记下第一次像的时刻。在那之前 Director 不播开始、分段、阶段和陪伴，期间跑过的分段以后也不补报；开始节点在真正开始时才播，晚于 60 秒的还会说明"手表已经计时 6 分钟，用户现在才真正开始跑步"。热身等阶段和规则的 `after_s` 从真正开始算（`effort_s`）。【运动状态】写明"用户从手表计时 6 分起才真正开始跑步，实际跑步了约…"，`get_progress` 多了 `moving_since_elapsed_s`、`active_s`。安全规则（心率）不受影响。
 
 ### 4.4 EventEngine：看趋势，不看瞬时值
 
 - 输入 MetricsState，输出 CoachEvent。规则写在运动档案里。
 - 规则基于窗口而非单点，例如"心率连续 20 秒高于区间上限"、"最近 2 公里每公里掉速超过 10 秒"、"后半程触地时间比前半程增加 8%"。
-- 传感器缺失时规则自动失效，不能产生误报（例如没有骑行功率计就没有功率规则）。
+- 传感器缺失时规则自动失效，不能产生误报（例如没有跑步功率就没有功率规则）。
 - **地形与海拔累计**（COCH-22）：`MetricsState` 保留 10 分钟窗口并做 2 米死区滤波累计整场爬升/下降（`session_ascent_m` / `session_descent_m`）。`MetricsState.climb(window_s)` 用窗口两端各 3 个样本的平均海拔之差除以这段距离（至少 80 米，避免慢走或气压抖动误报）得到坡度。规则 `Grade` 同时检查坡度与最小海拔变化（`min_alt_m`），跑步档案配了短陡坡（60 秒、坡度 ≥ 3%、海拔变化 ≥ 4 米）和长缓坡（180 秒、坡度 ≥ 2%、海拔变化 ≥ 6 米）两条规则（共用 `terrain` 冷却键，冷却 5 分钟）："上坡心率升高、配速变慢是正常的，步子收小、保持步频、按用力感跑"。最近 1 分钟（坡度 ≥ 2% 且海拔变化 ≥ 3 米）或 3 分钟（坡度 ≥ 2% 且海拔变化 ≥ 6 米）满足条件时，【运动状态】和每条非安全 cue 都带上地形说明，累计爬升/下降 ≥ 10 米时也一并写入；`get_metrics` 给出 `alt_change_1min_m`、`grade_pct`、3 分钟坡度及本场累计爬升/下降。跑步档案的指标加了海拔。
 - **分段掉速不重复**：`SplitTrend`（`pace_drift:<n>`）对 `coach.resume` 恢复的旧分段不回放，且每个新分段索引只触发一次（`cooldown_s = inf`），避免续接或慢走停顿时重复念前几公里用时。
 
@@ -181,8 +181,8 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 
 | 模式 | 适用 | 行为 |
 |---|---|---|
-| 教练 | 跑步、骑行 | 有目标，主动纠正和鼓励，节点播报完整 |
-| 陪伴 | 通用兜底（COCH-24 删掉散步、徒步后没有专属档案用它） | 以自由聊天为主，偶尔报距离和时间，加安全关怀；几乎不纠正 |
+| 教练 | 跑步 | 有目标，主动纠正和鼓励，节点播报完整 |
+| 陪伴 | 通用兜底（COCH-24、COCH-25 删掉散步、徒步、骑行后没有专属档案用它） | 以自由聊天为主，偶尔报距离和时间，加安全关怀；几乎不纠正 |
 | 引导 | 瑜伽、拉伸、冥想（后续） | 慢语速，按节奏带着做 |
 
 ### 4.7 工具
@@ -197,7 +197,7 @@ M3 的工具：
 
 | 工具 | 返回 |
 |---|---|
-| `get_metrics` | 最新一帧里有的指标、`age_s`、`pace_per_km`（档案按速度读的运动改为 `speed_kmh`）、`spoken`（档案给出的各指标口语读法，如骑行"每小时 25 公里"）；超过 10 秒没有新帧时 `available: false`；不含坐标 |
+| `get_metrics` | 最新一帧里有的指标、`age_s`、`pace_per_km`（档案按速度读的运动改为 `speed_kmh`）、`spoken`（档案给出的各指标口语读法，如跑步"每公里 5 分 30 秒"）；超过 10 秒没有新帧时 `available: false`；不含坐标 |
 | `get_progress` | 阶段、用时、距离、最近 5 个分段（用时和分段平均值）、目标与剩余距离、静音剩余时间 |
 | `set_quiet(minutes)` | 静音 0–30 分钟（0 取消），期间只放行紧急 cue |
 | `end_workout_summary` | 总用时、距离、档案关心的各指标全程平均值及口语读法、能量、全部分段、最快 / 最慢分段、各类提醒次数 |
@@ -238,7 +238,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 
 - `activity_types`：对应的 `HKWorkoutActivityType`（如 `running`）。
 - `mode`：教练 / 陪伴 / 引导。
-- `metrics`：关心哪些指标、怎么读（跑步说"配速 5 分 30"，骑行说"时速 28"）。
+- `metrics`：关心哪些指标、怎么读（跑步说"配速 5 分 30"）。
 - `phases`、`milestones`：Director 用。
 - `rules`：EventEngine 用。
 - `cadence`：陪伴间隔、每分钟最多几次。
@@ -252,8 +252,7 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 | 档案 | 优先级 | 指标 | 说明 |
 |---|---|---|---|
 | 跑步（室外 / 跑步机） | P0 | 心率、配速、距离、步频、功率、步幅、触地时间、垂直振幅、GPS、海拔 | 维护者的手表是 Apple Watch Series 8（watchOS 26.6.1），支持跑步功率和跑姿指标；实际上报情况待实测（14.2） |
-| 骑行（室外 / 室内） | P1 | 心率、速度、距离、海拔；踏频和功率需要蓝牙传感器 | 语音要短；路上安全优先 |
-| 通用兜底 | P1 | 心率、时长、卡路里 | 接住没有专属档案的运动名（含旧版 App 的 `walking` / `hiking` / `other`），陪伴模式 |
+| 通用兜底 | P1 | 心率、时长、卡路里 | 接住没有专属档案的运动名（含旧版 App 的 `cycling` / `walking` / `hiking` / `other`），陪伴模式 |
 | 力量 / HIIT | P2 | 心率 | 只能按组间休息和心率引导 |
 | 游泳 | 不做语音 | — | 只做手表震动 |
 
@@ -284,24 +283,11 @@ CoachLoop（每秒一次）─▶ CoachBrain.tick ─▶ EventEngine + Director 
 
 ### 5.4 实现（M4）
 
-`ActivityProfile` 新增字段（都有默认值，跑步档案不变）：`start_hint` / `end_hint`（开始节点、结束总结的话术）、`speed_as_pace`（速度读作配速还是时速，决定 `get_metrics` 给 `pace_per_km` 还是 `speed_kmh`）、`time_mark_s` / `time_mark_facts`（没有距离分段时的时间节点）。注册表：`running` → 跑步，`cycling` → 骑行，其余 → 兜底。内核仍不出现运动类型（`tests/test_profiles.py` 检查）。
+`ActivityProfile` 新增字段（都有默认值，跑步档案不变）：`start_hint` / `end_hint`（开始节点、结束总结的话术）、`speed_as_pace`（速度读作配速还是时速，决定 `get_metrics` 给 `pace_per_km` 还是 `speed_kmh`）、`time_mark_s` / `time_mark_facts`（没有距离分段时的时间节点）。注册表：`running` → 跑步，其余 → 兜底（COCH-25 起没有骑行档案）。内核仍不出现运动类型（`tests/test_profiles.py` 检查）。
 
 COCH-24（2026-12-30）删掉了散步 / 徒步档案（`walking.py`）和 iOS 的"其他"：App 只能选跑步和骑行，`start_workout` 只接受这两种，说"散步""爬山"也不再自动开始。旧版 App 或手机本地旧记录里的 `walking` / `hiking` / `other` 不会报错：服务端交给兜底档案，手机的 `WorkoutActivity(wireName:)` 按跑步读（配速、步频），记录列表仍显示原来的名称（步行 / 徒步 / 其他）。
 
-骑行（`cycling.py`）：
-
-| 项 | 内容 |
-|---|---|
-| 模式 | 教练，但每次一句、很短，路况安全优先 |
-| 阶段 | 热身 → 主骑行（10 分钟后）→ 放松（完成目标距离 90%） |
-| 分段 | 每 5 公里，播报用时和这 5 公里的平均时速 |
-| 读法 | 速度读"每小时多少公里"（`speed_as_pace = False`），踏频"每分钟多少转"，功率"多少瓦" |
-| 心率过高（紧急）/ 偏高（纠正） | 连续 15 秒高于安全上限 / 连续 45 秒高于目标上限（最大心率 90%），共用冷却键 |
-| 踏频下降（纠正） | 热身后，最近 2 分钟平均踏频比基线低 10% 以上；冷却 10 分钟 |
-| 功率下降（纠正） | 热身后，最近 3 分钟平均功率比基线低 15% 以上；冷却 15 分钟 |
-| 密度 | 陪伴每 7 分钟，每分钟最多 2 条，两条至少间隔 20 秒 |
-
-没有蓝牙踏频 / 功率传感器时这两个字段缺省，窗口和基线都没有数据，规则不触发（有单元测试）。
+COCH-25（2026-12-31）删掉了骑行档案（`cycling.py`）：App 和手表只剩「跑步」，`start_workout` 只接受 `running`，HealthKit 不再申请骑行的距离、速度、功率、踏频读取权限。用户说"骑车""出发，骑起来"不会开始跑步（`voice_start.NOT_OFFERED`），教练告诉他目前只陪跑步。旧版 App 或手机本地旧记录里的 `cycling` 照样不报错：服务端交给兜底档案，手机按跑步读，记录列表仍显示"骑行"，`get_history` 对旧的骑行记录仍不算配速。内核里按时速读速度的能力（`speed_as_pace = False`）保留为通用字段，目前没有档案用它。
 
 通用兜底（`fallback.py`）：陪伴模式，只用心率、时长、能量；不分距离段，每 10 分钟一个时间节点（"已经运动 20 分钟，消耗了 150 千卡"）；心率过高（紧急，15 秒）和心率偏高（纠正，60 秒，冷却 10 分钟）；提示词要求不提距离、配速。
 
@@ -321,8 +307,8 @@ COCH-24（2026-12-30）删掉了散步 / 徒步档案（`walking.py`）和 iOS �
 - 备选：`WatchConnectivity`。
 - 参考：Apple 示例 [Building a multidevice workout app](https://developer.apple.com/documentation/healthkit/building-a-multidevice-workout-app)（WWDC23 10023，MIT 许可）。M1 按它的结构重写，没有逐字复制文件。
 - 实现：手表 `apple/Watch/WorkoutController.swift`（主会话、采集、发帧），iPhone `apple/iOS/MirrorReceiver.swift`（接镜像会话、解帧、统计）。读数换算成线协议单位、节流（最多 1 帧/秒，状态变化立即发）、由步数推算步频都在 `CoachKit.FrameBuilder`，命令行可测。运动进行中手表每秒发一帧心跳（没有新读数也发），保证时长持续更新；这样收不到帧就能判断为链路断开，而不是"暂时没有新数据"。首次真机运行时只靠 HealthKit 回调驱动，平均间隔为 1.82 秒，所以加了心跳。
-- GPS（M4）：跑步和骑行手表都用 `CLLocationManager` 定位（`apple/Watch/LocationFeed.swift`，首次使用时请求"使用期间"定位权限，水平精度差于 50 米的点丢弃），定位点写进 `HKLiveWorkoutBuilder.seriesBuilder(for: .workoutRoute())` 返回的 `HKWorkoutRouteBuilder`，随 workout 一起保存到 Apple 健康（不单独调 `finishRoute`）；最新一个点经 `FrameBuilder` 填进指标帧的 `lat` / `lon` / `alt_m`（没有有效垂直精度时不更新海拔）。坐标不打日志。
-- 步频：HealthKit 的跑步数据没有直接的步频类型，跑步由累计步数在 15 秒窗口内推算；骑行用传感器的 `cyclingCadence`。
+- GPS（M4）：跑步时手表用 `CLLocationManager` 定位（`apple/Watch/LocationFeed.swift`，首次使用时请求"使用期间"定位权限，水平精度差于 50 米的点丢弃），定位点写进 `HKLiveWorkoutBuilder.seriesBuilder(for: .workoutRoute())` 返回的 `HKWorkoutRouteBuilder`，随 workout 一起保存到 Apple 健康（不单独调 `finishRoute`）；最新一个点经 `FrameBuilder` 填进指标帧的 `lat` / `lon` / `alt_m`（没有有效垂直精度时不更新海拔）。坐标不打日志。
+- 步频：HealthKit 的跑步数据没有直接的步频类型，由累计步数在 15 秒窗口内推算。
 - 手机端统计在 `CoachKit.FrameStats`：收到、丢失、乱序帧数，平均间隔，最近一帧的手机与手表时间差（包含时钟偏差）。界面上的"数据流"一节用来回答 14.2 的频率和后台问题。
 
 ### 6.3 线协议 v1
@@ -412,7 +398,7 @@ COCH-24（2026-12-30）删掉了散步 / 徒步档案（`walking.py`）和 iOS �
 ```
 
 - data channel topic `coach.resume`，可靠传输。手机在连上房间时（Agent 已在）和 Agent 加入房间时各发一次，服务端只采纳第一份。
-- 必填：`v`、`ts`（手机 Unix 毫秒）、`activity`、`state`、`elapsed_s`。可缺省：`distance_m`、`energy_kcal`、`km_marks_s`（第 i+1 公里完成时的运动用时，单调不减；服务端按档案分段长度取，例如骑行取每第 5 个）、`means`（全程均值，键是指标帧字段名）、`samples`（均值对应的运行帧数）。空列表 / 空对象不上线。
+- 必填：`v`、`ts`（手机 Unix 毫秒）、`activity`、`state`、`elapsed_s`。可缺省：`distance_m`、`energy_kcal`、`km_marks_s`（第 i+1 公里完成时的运动用时，单调不减；服务端按档案分段长度取）、`means`（全程均值，键是指标帧字段名）、`samples`（均值对应的运行帧数）。空列表 / 空对象不上线。
 - **不含坐标。** 只有分段时刻和均值，没有任何位置。
 - 服务端（`CoachBrain.resume`）：按 `activity` 加载档案，用公里时刻重建已完成分段（分段编号接着来，当前分段从上一个分段点开始计时）、写入全程均值；Director 把开始节点、已完成的分段和时间节点标为已播。已有本会话亲眼看到的分段时不覆盖；分段内均值、跑姿基线、提醒次数和 `adjust_target_pace` 设的目标不恢复。
 
@@ -483,7 +469,7 @@ Python Agent Worker（LiveKit Agents）⇄ Qwen Realtime（DashScope WebSocket�
 实现（M4）：
 
 - **手机跟踪这次运动**：`CoachKit.WorkoutTracker` 吃手表发来的每一帧（只算 running 帧，时间轴用 `elapsed_s`，不保留坐标），得到公里时刻（跨公里点插值）、全程均值、最高心率、能量。`WorkoutRecorder`（`apple/iOS/Records/`）在镜像会话开始时新建一份，用于续接摘要、本地兜底和运动记录。
-- **本地兜底规则**：`CoachKit.LocalCoach`，纯逻辑、命令行可测。只有紧急和节点：心率连续 15 秒高于 184（与服务端默认安全上限一致；缺测打断连续；冷却 90 秒）、每 N 公里（跑步 1 公里，骑行 5 公里，与服务端档案的分段一致，表在 `WorkoutActivity.offlineCoach`）、结束。每条带 20 秒过期时间。它在联网时也跑，所以断网那一刻不会补报之前的节点；只有"想要教练但当前没连上"（`VoiceSession.needsLocalFallback`，含重连中）时才由 `LocalSpeaker` 播报并经镜像会话发给手表震动；联网时这些由服务端负责。过期的不播。
+- **本地兜底规则**：`CoachKit.LocalCoach`，纯逻辑、命令行可测。只有紧急和节点：心率连续 15 秒高于 184（与服务端默认安全上限一致；缺测打断连续；冷却 90 秒）、每 N 公里（跑步 1 公里，与服务端档案的分段一致，表在 `WorkoutActivity.offlineCoach`）、结束。每条带 20 秒过期时间。它在联网时也跑，所以断网那一刻不会补报之前的节点；只有"想要教练但当前没连上"（`VoiceSession.needsLocalFallback`，含重连中）时才由 `LocalSpeaker` 播报并经镜像会话发给手表震动；联网时这些由服务端负责。过期的不播。
 - **播报**：`LocalSpeaker` 用 `AVSpeechSynthesizer`（zh-CN）。LiveKit 还占着 `.playAndRecord` 时直接借用；否则临时切到 `.playback` + `voicePrompt` + `duckOthers`，说完交还。紧急提醒打断正在播的本地话。已建立的连接断开时先说一句"网络断了，教练暂时离线…"。
 - **自动重连**：`VoiceSession` 把断开分两类（`CoachKit.ReconnectPolicy`）：服务端有意结束（房间被删——会话时长到了、被移出、身份重复）和被拒（邀请码无效、当日分钟用完、其他 4xx）不重连；其余（网络、5xx、LiveKit 自身重连失败、心跳连续不通）按 1、2、5、10、20、30 秒退避重试（之后每 30 秒），每次重新向 token API 申请 token；`NWPathMonitor` 发现网络恢复时立即重试。状态栏显示"网络断开，本机播报中，正在重连…"和自动重连次数。用户点"结束语音"停止一切重试。
 - **一次运动一个房间**（COCH-15）：token API 记住每个（邀请码，`athlete_id`）当前的房间，LiveKit 发来 `room_finished` 之前再申请都签同一个房间，所以无论是 LiveKit SDK 自己重连还是应用层重连，手机都回到原来的房间、原来的教练。房间配置和 `livekit.yaml` 把 `departure_timeout` 设为 120 秒（LiveKit 默认 20 秒）：2026-11-22 户外蜂窝网络实测，手机掉线后 30–90 秒才回来，默认值下房间和教练早已关闭。分钟账本按房间计，重进同一房间不另占预留；掉线连接和重进连接在 LiveKit 里短暂并存时只算一次。复用前 token API 经 LiveKit 服务端 API 确认房间里还有教练；教练的会话一结束（用户主动挂断、模型出错），Agent 就退出房间，不留一个不会说话的教练，这样的房间不再复用，下次换新房间、新教练（带对话续接）。
@@ -515,8 +501,8 @@ Python Agent Worker（LiveKit Agents）⇄ Qwen Realtime（DashScope WebSocket�
 - **自动接通**：设置里的「运动开始时接通教练」，默认开（`AppSettings.coachJoinsWorkouts`）。关掉后只由手表记录和震动，需要时点「和教练聊聊」。没配置邀请码和服务器时不接通。
 - **自动挂断**（`CoachKit.CoachPresence`，手机每 15 秒检查一次）：运动中从不挂断；运动结束后双方 2 分钟没说话（按 `lk.transcription` 的整句计）就挂断，最长 10 分钟；运动前接通、10 分钟没开始运动也没人说话就挂断。挂断后手机本机播报一句"教练先下线了"。网络重连不重置运动后的计时。
 - **会话到时长上限时续上**：单次会话上限（`COACHW_SESSION_MAX_MINUTES`，默认 60 分钟）到了，Agent 删除房间，手机原先把它当成服务端有意结束、不再重连，长于一小时的运动后半程就没有教练。现在运动还在进行、这个会话已经接通超过 2 分钟（更短的说明是被移出或身份重复，不是时长上限，重连会循环）时，手机 3 秒后重新申请会话，新教练从 `coach.resume` 和对话续接接着陪（7.4）。告别语改成"换一下线路，几秒后自动回来"。当日分钟用完时 token API 返回 429，不再重试。
-- **说"开始吧"就开始**：工具 `start_workout(activity)`（`activity` 为手机可选的 `running` / `cycling`，`session.STARTABLE_ACTIVITIES`）。只在用户明确要开始时调用，看不出运动类型先问。服务端发现手表正在记录（有 10 秒内的非结束帧）时直接拒绝；否则经 LiveKit RPC `coach.start`（`{"activity": "running"}`，5 秒超时）请手机调用 `MirrorReceiver.startOnWatch`，手机不等手表响应就回 `{"ok": true, "status": "waking the watch"}`，首页对应那一行显示进度。失败时教练让用户在手表上点开始。教练只是替用户按了"开始"，开始的时机仍由用户决定。
-- **不靠模型记得调用工具**：2026-11-24 生产冒烟（`smoke_start.py`）里，模型三次中两次只口头答应"好嘞，开起来"，或把"[工具调用] start_workout"当成话说出来，手表没开始；提示词加重后三次全错。所以 Agent 也看用户自己的话（`agent/voice_start.py`）：还没在运动时，用户这一句的最终转写里有"开始 / 开跑 / 开骑 / 出发 / 走起 / 开练"、又没有"别 / 等一下 / 还没 / 吗"这类词时，直接请手机开始。运动类型取这句话里提到的，否则取运动前聊天里最近提到的（各档案的 `spoken_names`，跑步"跑"、骑行"骑"）；都没提到就不动，交给模型去问。工具和这条路径 30 秒内只请手机开始一次。改完后生产冒烟三次全部开始成功。
+- **说"开始吧"就开始**：工具 `start_workout(activity)`（`activity` 只能是 `running`，`session.STARTABLE_ACTIVITIES`）。只在用户明确要开始时调用。服务端发现手表正在记录（有 10 秒内的非结束帧）时直接拒绝；否则经 LiveKit RPC `coach.start`（`{"activity": "running"}`，5 秒超时）请手机调用 `MirrorReceiver.startOnWatch`，手机不等手表响应就回 `{"ok": true, "status": "waking the watch"}`，首页对应那一行显示进度。失败时教练让用户在手表上点开始。教练只是替用户按了"开始"，开始的时机仍由用户决定。
+- **不靠模型记得调用工具**：2026-11-24 生产冒烟（`smoke_start.py`）里，模型三次中两次只口头答应"好嘞，开起来"，或把"[工具调用] start_workout"当成话说出来，手表没开始；提示词加重后三次全错。所以 Agent 也看用户自己的话（`agent/voice_start.py`）：还没在运动时，用户这一句的最终转写里有"开始 / 开跑 / 出发 / 走起 / 开练"、又没有"别 / 等一下 / 还没 / 吗"这类词、也没提到不支持的运动（"骑 / 散步 / 徒步 / 爬山 / 游泳"）时，直接请手机开始。运动类型取这句话里提到的，否则取运动前聊天里最近提到的（档案的 `spoken_names`，跑步"跑"）；都没提到就不动，交给模型去问。工具和这条路径 30 秒内只请手机开始一次。改完后生产冒烟三次全部开始成功。
 - **用嘴操作手表**（COCH-22）：用户说"帮我暂停"，教练回"我没法控制手表"。现在教练有 `pause_workout` / `resume_workout` / `end_workout`，经 LiveKit RPC `coach.control`（`{"action": "pause" | "resume" | "end"}`，`session.CONTROL_ACTIONS`，5 秒超时）请手机执行，和仪表盘上的按钮走同一条路（`MirrorReceiver.pause / resume / end`）。和开始一样不只靠模型：运动进行中，用户的话里有"暂停"就暂停，暂停中有"继续跑 / 恢复 / 取消暂停"就继续；带"别 / 先不 / 了吗 / 是不是 / 应该 / 能够 / 功能 / 待会"这类词的不算（用户说"教练应该能帮我暂停"是在提意见）。结束只能由模型调用，因为不能撤回。工具和这条路径 10 秒内同一个动作只执行一次。旧版 App 不认识这个 RPC，教练会得到 `ok: false` 并让用户自己按。
 - **手表上的教练圆点**：手表运动页标题旁一个小圆点，绿色在线、橙色连接中或离线、灰色没接通；手机超过 90 秒没发 `coach.status`（6.3）就不显示。
 - 运动前定下的目标：提示词让教练记住，开始后再调用 `adjust_target_pace` 设上（档案工具要等第一帧才注册）。模型是否照做待真机验证。
@@ -585,9 +571,11 @@ server/
     protocol.py      线协议 v1
     session.py       token API 与 Agent 之间的约定：Agent 名、SessionMeta、athlete_id 校验
     agent/           LiveKit Agent：worker（入口、会话上限）、coach（提示词、工具）、loop（每秒教练循环）
-    api/             token API：app（FastAPI）、invites、quota（分钟账本）、tokens、config
+    api/             token API：app（FastAPI）、invites、quota（分钟账本）、tokens、config；running_page（11.1）、profiles（个人 / 公开主页数据，11.2）、migrate_running_page（旧 JSON 导入）
+    db/              PostgreSQL 连接池与幂等迁移（migrations/*.sql，`python -m coachw.db.migrate`，11.2）
+    workouts/        跑步记录：store（入库、合并、导出）、privacy（起终点裁剪 + polyline）、dashboard（统计）
     coach/           MetricsState、Director、EventEngine、CueQueue、CoachBrain（M3，4.8）
-    profiles/        运动档案：base（结构）、registry、running、cycling、fallback（5.3、5.4）
+    profiles/        运动档案：base（结构）、registry、running、fallback（5.3、5.4）
     providers/       实时模型注册表；qwen.py（从 voicelab 迁移，含插件缺陷绕行，4.7）
   tests/             单元测试；tests/e2e/smoke_voice.py 是需要真 Key 的端到端冒烟，不被 pytest 收集
   Dockerfile         api 和 agent 共用的镜像
@@ -629,7 +617,7 @@ docs/                文档
 
 ## 11. 隐私与密钥
 
-- 心率、位置是健康和隐私数据。服务端只在会话内存里使用，第一版不持久化；日志里不打指标原值和坐标。
+- 心率、位置是健康和隐私数据。教练会话里的指标流只在服务端内存里使用，不持久化；日志里不打指标原值和坐标。例外是跑步记录（11.1、11.2）。
 - 指标会随工具结果发给模型厂商（DashScope），这是实时教练的前提。坐标不发：`get_metrics`、`get_trend`、`get_history`（`coach.history` RPC，不含坐标和对话全文）都不返回 `lat` / `lon`，服务端的窗口、分段、摘要、cue 都不含坐标（有单元测试），`coach.resume` 也不带坐标。
 - GPS（M4）：手表把轨迹存进 Apple 健康（随 workout），最新坐标随指标帧经 iPhone 转给服务端，只在会话内存里；手表、iPhone、服务端都不打印坐标。
 - 本机运动记录（M4）：iPhone 在 Application Support 下每次运动存一个 JSON（指标摘要、每公里用时、教练说过的话和用户说过的话（服务端转写的最终句，2026-11-22 COCH-13 起），不含坐标），文件保护级别 `completeUntilFirstUserAuthentication`，只在本机，可在记录列表里左滑删除。运动中每分钟存一次进度（同一个文件覆盖），镜像会话断开 2 分钟内手表没有重新镜像就在手机上结束并保存：结束信号没传到手机时记录也不丢（2026-11-22 COCH-15，一小时跑步结束时镜像断开、记录全丢）。
@@ -638,17 +626,33 @@ docs/                文档
 - 用户交代的事和产品意见（2026-11-24，COCH-22）：开着对话记录时，教练把用户交代的要求存到 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json`（4.2.2），把口述的产品意见存到 `feedback/<日期>.jsonl`（时间、`athlete_id`、原话）。只有用户的话，没有指标值；和对话记录一样只留在主机上。
 - 客户端不持有模型 Key。LiveKit token 短期有效、限定房间。
 - 仓库公开：不提交任何凭据、`.env`、个人数据、真实运动记录。测试样例使用合成数据。
-- running_page 同步（COCH-23，11.1）：主人自己打开时，跑步记录（含原始路线）存在服务器上，供 running_page 裁剪后发布。
+- running_page 同步（COCH-23，11.1）与跑步主页（COCH-25，11.2）：上传的跑步记录（含原始路线）存在服务器的 PostgreSQL 里；原始路线只用于 token 保护的 running_page 导出和重算裁剪，任何展示接口只给裁剪后的 polyline。
 
 ### 11.1 running_page 同步（2026-12-30，维护者要求，COCH-23）
 
 替代付费的 Health Auto Export：把 Apple 健康里**全部跑步**（coach-w 记录的和手表自带「体能训练」记录的）发布到维护者的公开 running_page 主页（`earayu/running_page`）。这是第 11 节"健康数据不持久化"的一个例外，由维护者在 COCH-23 提出。
 
-- **链路**：iPhone 读 HealthKit → `POST /v1/running-page/workouts`（邀请码 + `athlete_id`）→ 服务端按 workout id 存到 `RUNNING_PAGE_DATA_DIR`（生产为 docker 卷 `running_page`，每次跑步一个 JSON，文件名是 id 的哈希，权限 600）→ 服务端用 `workflow_dispatch` 触发 running_page 的 `run_data_sync.yml` → workflow 用只读 token `GET /v1/running-page/workouts` 拉取 → running_page 的 `health_auto_export_sync.py` 导入，`IGNORE_START_END_RANGE: 200` 裁掉每条路线起终点 200 米后再写进公开仓库。原始路线只在服务器上，不进任何公开仓库。
+- **链路**：iPhone 读 HealthKit → `POST /v1/running-page/workouts`（邀请码 + `athlete_id`）→ 服务端按（运动者，workout id）存进 PostgreSQL（11.2；COCH-23 时是 `RUNNING_PAGE_DATA_DIR` 里每次跑步一个 JSON，COCH-25 用 `migrate_running_page` 一次导入）→ 服务端用 `workflow_dispatch` 触发 running_page 的 `run_data_sync.yml` → workflow 用只读 token `GET /v1/running-page/workouts` 拉取 → running_page 的 `health_auto_export_sync.py` 导入，`IGNORE_START_END_RANGE: 200` 裁掉每条路线起终点 200 米后再写进公开仓库。原始路线只在服务器上，不进任何公开仓库。
 - **格式**：Health Auto Export Workouts JSON v2（`{"data": {"workouts": [...]}}`），字段 `id`（`HKWorkout.uuid`）、`name`（`Outdoor Run` / `Indoor Run`，看 `HKMetadataKeyIndoorWorkout`）、`start` / `end`（`yyyy-MM-dd HH:mm:ss Z`，跑步所在时区 `HKMetadataKeyTimeZone`，没有就用手机时区，`en_US_POSIX`）、`duration`（秒）、`distance`（米）、`isIndoor`，可选 `avgHeartRate`（bpm）、`elevationUp`（`HKMetadataKeyElevationAscended`，米）、`route`（`HKWorkoutRouteQuery` 的经纬度，室内跑不带）。样例 `protocol/running_page/workouts_hae_v2.json`（不是 LiveKit 线协议，所以不放 `protocol/fixtures/`），两端测试共用。转换在 `CoachKit/RunningPage.swift`（不依赖 HealthKit）。
 - **手机端**（`apple/iOS/RunningPage/RunningPageSync.swift`）：设置里「running_page 同步」默认关。打开时申请 HealthKit 读取权限，对 workout 和 workout route 两种类型注册 `HKObserverQuery` + `enableBackgroundDelivery(.immediate)`（entitlement `com.apple.developer.healthkit.background-delivery`），App 启动（包括被 HealthKit 后台拉起）时重新注册。每次同步：`HKAnchoredObjectQuery` 从保存的锚点取新增跑步（首次只看打开前 24 小时，更早的交给「同步全部历史跑步」），再重读最近 48 小时的跑步以补上晚到的路线；本机账本记着每个 id 已上传版本的指纹，只传服务端还没有的；按每批 25 条、从旧到新上传，只有最后一批带 `trigger_sync: true`；网络错误和 5xx 重试 3 次。处理完才回调 observer 的 `completionHandler`。手机锁屏（受保护数据不可读）时跳过，解锁或回到前台时补同步。账本、锚点存在 Application Support/running_page，只有 id 和指纹，不含坐标。
-- **服务端**（`server/src/coachw/api/running_page.py`）：不设 `RUNNING_PAGE_DATA_DIR` 时两个接口都是 404。写入要求邀请码有效且 `athlete_id` 在 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 里（空 = 谁都不能写），防止拿到邀请码的其他人把跑步写进主人的主页。逐条校验（必填字段、时间格式、时长 > 0、距离 > 0.1 米、经纬度范围、单次最多 50 条、每条路线最多 10 万点），校验错误不回显输入。按 id 合并：后来的上传缺少可选字段时保留已存的值（与 running_page 合并导出的规则一致）。读取要求 `Authorization: Bearer <RUNNING_PAGE_READ_TOKEN>`（`hmac.compare_digest`），不设 token 时 404；支持 `?since=<带时区的 ISO 8601>`。GitHub 触发：有新增或变化且请求带 `trigger_sync` 时触发，同一分钟内（`RUNNING_PAGE_DISPATCH_INTERVAL_S`）的请求合并成一次；GitHub 失败只记日志、不影响上传成功，变化留到下次上传再触发。日志只记 `athlete_id` 和条数，不记坐标、邀请码、token。
+- **服务端**（`server/src/coachw/api/running_page.py`）：不设 `COACHW_DATABASE_URL` 时两个接口都是 404（COCH-23 时看 `RUNNING_PAGE_DATA_DIR`）。写入要求邀请码有效且 `athlete_id` 在 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 里（空 = 谁都不能写），防止拿到邀请码的其他人把跑步写进主人的主页。逐条校验（必填字段、时间格式、时长 > 0、距离 > 0.1 米、经纬度范围、单次最多 50 条、每条路线最多 10 万点），校验错误不回显输入。按（运动者，id）合并：后来的上传缺少可选字段时保留已存的值（与 running_page 合并导出的规则一致），一个请求一个事务。读取只返回 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 里运动者的跑步（含原始路线，格式和 COCH-23 完全相同），要求 `Authorization: Bearer <RUNNING_PAGE_READ_TOKEN>`（`hmac.compare_digest`），不设 token 时 404；支持 `?since=<带时区的 ISO 8601>`。GitHub 触发：有新增或变化且请求带 `trigger_sync` 时触发，同一分钟内（`RUNNING_PAGE_DISPATCH_INTERVAL_S`）的请求合并成一次；GitHub 失败只记日志、不影响上传成功，变化留到下次上传再触发。日志只记 `athlete_id` 和条数，不记坐标、邀请码、token。
 - **待验证**（14.2）：真机上后台推送的实际延迟；锁屏时 observer 回调读不到数据后，解锁补同步是否可靠；长时间历史导入在后台被系统挂起后能否从账本续上；workflow 实跑把服务端数据导入 running_page。
+
+### 11.2 跑步记录库与主页数据接口（2026-12-31，维护者要求，COCH-25）
+
+coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的底座。这里只有数据和接口；Web 主页（P1.2）、Sign in with Apple（P2.1）不在这一步。
+
+- **存储**：一个 `postgres:16-alpine` 容器（`deploy/docker-compose.yml`，卷 `postgres_data`，只听 127.0.0.1，内存上限 384 MB，`pg_isready` 健康检查），用 `pg_dump` 备份（`deploy/README.md`）。服务端用 psycopg 3 + 小连接池（`coachw/db/database.py`），不用 ORM。`COACHW_DATABASE_URL` 不设时，跑步、个人资料和主页接口都是 404。
+- **迁移**：`server/src/coachw/db/migrations/NNNN_*.sql` 按编号执行，在 advisory lock 下记进 `schema_migrations`；每条语句都是 `IF NOT EXISTS`，重复执行安全。API 每次启动自动迁移；也可手动 `python -m coachw.db.migrate`。
+- **表**：`users`（`id` UUID、`athlete_id` 唯一——承接现在 App 的运动者 ID、`apple_sub` 唯一可空——留给 Sign in with Apple、`handle` 唯一可空且 `^[a-z0-9][a-z0-9_-]{1,29}$`、`display_name` ≤ 40 字、`is_public` 默认 false、`privacy_trim_m` 默认 200 且 0–1000、`created_at` / `updated_at`）；`workouts`（`id` UUID、`user_id`、`external_id` 即 HealthKit uuid，`UNIQUE(user_id, external_id)`；`start_time` / `end_time`、`tz_offset`（如 `+08:00`）、`local_date`（跑步所在时区的日期）；`distance_m`、`duration_s`、`avg_speed_mps`、`avg_heart_rate`、`elevation_gain_m`、`is_indoor`；`summary_polyline`；私有的 `raw_route_json`（原始路线）和 `source_json`（上传的 HAE 记录去掉路线，保证 running_page 导出与合并规则和 COCH-23 一致）。删掉用户时级联删掉他的跑步。
+- **路线隐私**（`coachw/workouts/privacy.py`）：写入时就按用户的 `privacy_trim_m` 算 `summary_polyline`：去掉沿路线的前后 `privacy_trim_m` 米，并去掉离起点或终点直线距离不到 `privacy_trim_m` 的所有点（绕回家门口的环线中途也不露），剩下的用 Douglas-Peucker（5 米）简化后编码成 Google polyline（精度 5）；剩不到两个点就是空。为避免恶意的 10 万点折线拖慢请求，简化前先抽稀到最多 2000 点。用户改 `privacy_trim_m` 时在同一个事务里重算他所有跑步的折线。展示接口只读显示列，从不读 `raw_route_json`。
+- **写入**：`POST /v1/running-page/workouts` 请求和响应格式不变（现有 iPhone build 不用改），按 `athlete_id` 自动建用户。谁能写仍由 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 决定（健康数据最小化，对所有受邀用户开放写入要维护者另行决定）。
+- **旧数据**：`python -m coachw.api.migrate_running_page`（默认读 `RUNNING_PAGE_DATA_DIR`，运动者取 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 里唯一的那个，或 `--athlete-id`）把 COCH-23 的 JSON 文件按上传同样的校验和合并规则导入；重复执行全部 `unchanged`，导出和原文件逐字段一致（有测试），文件不动；`--dry-run` 只校验。只输出条数。
+- **个人接口**：`GET` / `PATCH /v1/me/profile`、`GET /v1/me/dashboard?year=all|YYYY`。现在用请求头 `X-Invite-Code` + `X-Athlete-Id` 认人（`profiles.authenticate`，以后在这里接 Bearer JWT；现在带 Bearer 一律 401）。`PATCH` 只改传了的字段（`handle`、`display_name`、`is_public`、`privacy_trim_m`），`handle` 先去空格转小写再校验，保留名（`me`、`u`、`api`、`admin` 等）不能用，重名 409，未知字段 422。
+- **公开接口**：`GET /v1/u/{handle}/dashboard?year=all|YYYY` 不需登录；只有用户存在且 `is_public = true` 才返回，不存在、未公开、handle 不合法一律同样的 404。返回结构和个人 dashboard 完全相同。
+- **dashboard 结构**：`profile`（`handle`、`display_name`）、`year`、`years`（有跑步的年份，倒序）、`summary`（次数、活跃天数、总距离（米 / 公里）、总时长、平均配速、按时长加权的平均心率、总爬升、最长一次、跑量最多的月份）、`heatmap`（每天的公里数和次数）、`monthly`（每月公里数、次数、平均配速）、`runs`（倒序：`id`、`local_date`、`start_local`、`distance_m`、`duration_s`、`avg_pace_s_per_km`、`avg_heart_rate`、`elevation_gain_m`、`is_indoor`、裁剪后的 `summary_polyline`）。不含 `athlete_id`、`apple_sub`、隐私设置、HealthKit id、原始坐标（有测试）。
+- **测试**：`tests/test_db.py`（表结构、约束、迁移幂等）、`tests/test_privacy.py`（裁剪、环线、polyline、抽稀上限）、`tests/test_dashboard.py`（统计、按年、权限边界、handle、重算裁剪）、`tests/test_running_page.py`（上传 / 导出兼容、多租户）、`tests/test_migrate_running_page.py`（112 条导入、无损、幂等）。需要 `COACHW_TEST_DATABASE_URL`（CI 用 `postgres:16-alpine` 服务）；本机没设时这些测试跳过，CI 里没设则失败。
+- **待验证**（14.2）：香港机上 112 条真实记录的导入与导出比对；`postgres` 容器在 2 核 4G 上和 LiveKit、Agent 一起时的内存。
 
 ## 12. 参考项目与许可
 
@@ -669,7 +673,7 @@ docs/                文档
 | **M1 数据通路** | 基于 Apple 示例的 iOS + watchOS App，镜像会话，iPhone 实时显示指标帧 | 真机跑一次 1 公里：iPhone 锁屏也持续收到 ≥1 Hz 心率和配速 |
 | **M2 语音通路** | 服务端部署（LiveKit + agent + token API），iOS 接入 LiveKit，耳机对话 | 户外戴韶音边走边和教练聊天，可打断 |
 | **M3 教练大脑** | MetricsState、Director、EventEngine、CueQueue、跑步档案、工具、手表震动 | 真实 5 公里：分段播报、超心率提醒、问配速答得对 |
-| **M4 扩展** | 骑行、通用兜底档案；断网兜底；跑后总结；手表 GPS | 跑步、骑行各实测一次 |
+| **M4 扩展** | 骑行（COCH-25 已删）、通用兜底档案；断网兜底；跑后总结；手表 GPS | 跑步实测一次 |
 
 ### 13.1 M0 进度
 
@@ -726,7 +730,7 @@ docs/                文档
 | 项 | 状态 |
 |---|---|
 | 散步 / 徒步档案 | COCH-24 删除（只做跑步和骑行，5.4） |
-| 骑行档案（教练模式、短句、时速读法、每 5 公里、踏频 / 功率规则缺传感器自动失效，5.4） | 完成，有单元测试；本机冒烟问速度答"每小时 25 公里"（14.1） |
+| 骑行档案（教练模式、短句、时速读法、每 5 公里、踏频 / 功率规则缺传感器自动失效，5.4） | 做过，本机冒烟问速度答"每小时 25 公里"（14.1）；COCH-25 删除（只做跑步，5.4） |
 | 通用兜底档案（心率 / 时长 / 能量、每 10 分钟时间节点，5.4） | 完成，有单元测试 |
 | 内核无运动类型分支 | 测试检查通过 |
 | 跑后一句话总结（结束节点带全程数据，4.8） | 完成，有单元测试 |
@@ -736,12 +740,11 @@ docs/                文档
 | iOS 断网播报（`LocalSpeaker`）、自动重连（退避 + 网络恢复立即重试）、发 `coach.resume`（7.4） | 代码完成，模拟器构建通过；真机断网待测 |
 | iOS 本机运动记录（保存、列表、详情：指标、每公里、教练说过的话），首页"刚刚完成" | 代码完成，模拟器构建通过；真机待测 |
 | 手表 GPS：定位权限、`HKWorkoutRouteBuilder`、帧里的 `lat` / `lon` / `alt_m`（6.2） | 代码完成，模拟器构建通过；真机待测 |
-| 跑步、骑行各户外实测一次（M4 完成标志） | 待维护者实测，见下 |
+| 跑步户外实测一次（M4 完成标志；COCH-25 起不再测骑行） | 待维护者实测，见下 |
 
 需要维护者真机户外实测的验收项（iPhone + Apple Watch + 韶音耳机，手机连生产服务）：
 
-1. **骑行（30 分钟以上，有条件时带踏频 / 功率传感器各骑一次）**：每句话都很短；问速度读"每小时多少公里"；每 5 公里播报一次；没有传感器时从不提踏频、功率；有传感器时数值读法正确；路上不干扰安全。
-2. **跑步 + 断网（5 公里，中途开飞行模式 1–2 分钟再关）**：断网后耳机里听到"网络断了…"，之后整公里由手机本地播报、手表照常震动、心率过高（可用高强度冲刺触发）本地播报；关飞行模式后几秒内自动重连，教练说"我在线了…"并带上用时和距离，分段编号接着原来的继续，不重报开始和已过的公里；结束后 App"运动记录"里有这次的指标、每公里用时和教练 / 本机说过的话；Apple 健康里这次 workout 有路线地图。
+1. **跑步 + 断网（5 公里，中途开飞行模式 1–2 分钟再关）**：断网后耳机里听到"网络断了…"，之后整公里由手机本地播报、手表照常震动、心率过高（可用高强度冲刺触发）本地播报；关飞行模式后几秒内自动重连，教练说"我在线了…"并带上用时和距离，分段编号接着原来的继续，不重报开始和已过的公里；结束后 App"运动记录"里有这次的指标、每公里用时和教练 / 本机说过的话；Apple 健康里这次 workout 有路线地图。
 
 ## 14. 验证记录
 
@@ -799,7 +802,8 @@ docs/                文档
 - M4 真机：手表定位权限弹窗与 `HKWorkoutRouteBuilder` 是否把路线存进 Apple 健康；锁屏 / 后台时 iPhone 能否用 `AVSpeechSynthesizer` 播报（依赖镜像会话保持 App 运行和音频会话可激活），与 LiveKit 音频会话的切换是否有冲突；`NWPathMonitor` 在蜂窝网络切换时的触发；服务端删房间（会话时长到）在 Swift SDK 里是否报 `roomDeleted`（据此不重连）。
 - `lk.transcription` 在 Qwen 插件下是否稳定给出教练的完整文字（运动记录里"教练说过的话"依赖它；本机冒烟的 Python 客户端能收到）。
 - running_page 同步（11.1）真机：HealthKit 后台推送的延迟、锁屏后解锁补同步、后台历史导入续传，以及 running_page workflow 实际拉取导入。
-- M4 新档案的阈值与密度（骑行 45 秒心率 / 踏频 10% / 功率 15%、兜底 10 分钟节点）在真实运动中是否合适。
+- M4 兜底档案的阈值与密度（10 分钟节点）在真实运动中是否合适。
+- 跑步记录库（11.2）：香港机上 112 条 running_page JSON 的导入与导出比对；`postgres` 容器与 LiveKit、Agent 同机时的内存占用。
 
 ## 15. 未决问题
 

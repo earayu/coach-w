@@ -13,6 +13,8 @@ dependencies = [
     "livekit-plugins-openai==1.8.10",
     "livekit-plugins-silero==1.8.10",
     "livekit-plugins-xai==1.8.10",
+    "psycopg-pool==3.3.0",
+    "psycopg[binary]==3.3.11",
     "uvicorn==0.54.0",
 ]
 

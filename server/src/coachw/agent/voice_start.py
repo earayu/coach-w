@@ -12,9 +12,11 @@ import re
 
 from coachw.profiles.registry import activity_spoken_in
 
-START = re.compile(r"开始|开跑|开骑|出发|走起|开练")
+START = re.compile(r"开始|开跑|出发|走起|开练")
 # "not yet", "wait", or a question: not a request to start now
 HOLD = re.compile(r"不要|不想|不用|别|还没|没开始|等一下|等等|等会|待会|一会儿|先不|吗|么|没有")
+# activities coach-w does not coach (COCH-24, COCH-25): never start a run for "出发，骑起来"
+NOT_OFFERED = re.compile(r"骑|散步|徒步|爬山|游泳")
 
 
 class VoiceStart:
@@ -28,7 +30,7 @@ class VoiceStart:
         named = activity_spoken_in(text)
         if named:
             self.mentioned = named
-        if not START.search(text) or HOLD.search(text):
+        if not START.search(text) or HOLD.search(text) or NOT_OFFERED.search(text):
             return None
         return named or self.mentioned
 

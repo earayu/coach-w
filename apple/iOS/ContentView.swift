@@ -281,20 +281,20 @@ private enum UIPreviewFixtures {
             ]
         ),
         WorkoutRecord(
-            activity: "cycling",
+            activity: "running",
             startedAt: Date().addingTimeInterval(-90_000),
             endedAt: Date().addingTimeInterval(-86_400),
             durationS: 3600,
-            distanceM: 24_800,
-            energyKcal: 610,
-            avgHrBpm: 141,
-            maxHrBpm: 162,
-            avgSpeedMps: 6.89,
-            avgCadenceSpm: 84,
-            avgPowerW: 185,
-            kmSplitsS: [],
+            distanceM: 10_120,
+            energyKcal: 640,
+            avgHrBpm: 148,
+            maxHrBpm: 163,
+            avgSpeedMps: 2.81,
+            avgCadenceSpm: 172,
+            avgPowerW: 241,
+            kmSplitsS: [362, 358, 357, 355, 356, 354, 357, 355, 352, 349],
             lines: [
-                CoachLine(at: Date().addingTimeInterval(-88_200), text: "已骑行 15 公里，当前均速每小时 24.8 公里，前方路口注意控速。", source: .coach),
+                CoachLine(at: Date().addingTimeInterval(-88_200), text: "第 5 公里用时 5 分 56 秒，节奏很稳，后半程保持这个呼吸。", source: .coach),
             ]
         ),
     ]
