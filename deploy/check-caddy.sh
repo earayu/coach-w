@@ -51,6 +51,8 @@ asset="$(grep -o '/web-assets/assets/[^"]*\.js' <<< "$page" | sed -n '1p')"
 check "$asset" 200 'immutable' -I   # headers only: the bundle is over 64 KB
 check /web-assets/assets/missing.js 404
 check /v1/me/dashboard 502   # → token API (127.0.0.1:8000)
+check /healthz 502           # → LiveKit, never the token API's internal /healthz (COCH-53)
+check /livekit/webhook 502   # likewise internal
 check / 502                  # → LiveKit (127.0.0.1:7880)
 check /rtc 502
 check /twirp/livekit.RoomService/ListRooms 502

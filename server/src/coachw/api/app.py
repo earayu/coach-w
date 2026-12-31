@@ -55,6 +55,21 @@ logger = logging.getLogger("coachw.api")
 Authorization = Annotated[str, Header()]
 
 RUNNER_USER_TIMEOUT_S = 2.0
+HEALTH_DB_TIMEOUT_S = 3.0
+
+
+def database_health(database: Database) -> dict[str, int | None]:
+    """The schema version and row counts `/healthz` reports; raises when the database cannot
+    answer. Counts only: nothing here can name a person."""
+    with database.connection() as conn:
+        version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()
+        users = conn.execute("SELECT count(*) AS n FROM users").fetchone()
+        workouts = conn.execute("SELECT count(*) AS n FROM workouts").fetchone()
+    return {
+        "schema_version": version["v"] if version else None,
+        "users_count": users["n"] if users else 0,
+        "workouts_count": workouts["n"] if workouts else 0,
+    }
 
 
 class SessionRequest(BaseModel):
@@ -229,9 +244,35 @@ def create_app(
             logger.warning("runner user lookup failed: %s", type(e).__name__)
             return ""
 
+    started = time.monotonic()
+
+    # Internal only: bound to 127.0.0.1:8000 and never proxied by Caddy (deploy/Caddyfile only
+    # forwards /v1/*). Counts and versions, never an id, a name, a key or a coordinate.
     @app.get("/healthz")
-    def healthz() -> dict:
-        return {"ok": True}
+    async def healthz() -> JSONResponse:
+        body: dict[str, object] = {
+            "ok": True,
+            "db_ok": None,  # no database configured (tests, invite-only dev runs)
+            "schema_version": None,
+            "users_count": None,
+            "workouts_count": None,
+            "active_sessions": ledger.active_sessions(),
+            "uptime_s": int(time.monotonic() - started),
+        }
+        if database is None:
+            return JSONResponse(body)
+        try:
+            body.update(
+                await asyncio.wait_for(
+                    asyncio.to_thread(database_health, database), HEALTH_DB_TIMEOUT_S
+                )
+            )
+            body["db_ok"] = True
+        except (TimeoutError, psycopg.Error) as e:
+            logger.warning("healthz: database check failed: %s", type(e).__name__)
+            body.update(ok=False, db_ok=False)
+            return JSONResponse(body, status_code=503)
+        return JSONResponse(body)
 
     @app.post("/v1/providers")
     async def list_providers(

@@ -147,6 +147,10 @@ class MinuteLedger:
     def day(self, now: float) -> date:
         return datetime.fromtimestamp(now, self._tz).date()
 
+    def active_sessions(self) -> int:
+        """Rooms with the athlete in them right now (for `/healthz`)."""
+        return sum(1 for s in self._rooms.values() if s.state is SessionState.ACTIVE)
+
     def state_of(self, room: str) -> SessionState | None:
         s = self._rooms.get(room)
         return s.state if s is not None else None
