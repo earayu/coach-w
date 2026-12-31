@@ -63,7 +63,7 @@ struct RecordRow: View {
                 .frame(width: 44, height: 44)
                 .background(Theme.accent.opacity(0.16), in: Circle())
             VStack(alignment: .leading, spacing: 2) {
-                Text(activity.title)
+                Text(WorkoutActivity.recordTitle(wireName: record.activity))
                     .font(.subheadline)
                     .foregroundStyle(.white)
                 Text(record.distanceM.map(Format.distance) ?? Format.duration(record.durationS))
@@ -94,7 +94,7 @@ struct RecordDetailView: View {
                         .frame(width: 56, height: 56)
                         .background(Theme.accent.opacity(0.16), in: Circle())
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(activity.title)
+                        Text(WorkoutActivity.recordTitle(wireName: record.activity))
                             .font(.title3.weight(.semibold))
                         Text(timeRange)
                             .font(.footnote)

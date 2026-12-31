@@ -4,7 +4,7 @@
 
 ## 项目
 
-coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPhone 把指标和用户的声音送到服务端的教练 Agent，教练用实时语音模型（首选 Qwen Realtime）在耳机里陪练、纠正、鼓励、聊天。跑步是主线，骑行、散步随后，其余运动由通用档案覆盖。
+coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPhone 把指标和用户的声音送到服务端的教练 Agent，教练用实时语音模型（首选 Qwen Realtime）在耳机里陪练、纠正、鼓励、聊天。只做跑步和骑行（COCH-24 删掉了散步、徒步和"其他"）；其他运动名由通用兜底档案接住，不报错。
 
 注意区分两个"agent"：读本文件的你是开发 coach-w 的 coding agent；文档里的"教练 Agent"指 coach-w 服务端的产品组件。
 
@@ -12,7 +12,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 
 ## 当前状态
 
-进度见 `docs/spec.md` 13.1–13.4。已有：文档、线协议 v1（`protocol/fixtures/`、`apple/CoachKit`、`server/src/coachw/protocol.py`）、CI；iOS + watchOS App 的数据通路（手表采集 → 镜像会话 → iPhone 显示），已在真机跑通，户外锁屏实测待做。M2 服务端（教练 Agent、token API、部署文件）已部署到阿里云香港 2 核 4G，公网端到端语音冒烟通过（部署与复测见 `deploy/README.md`）；iOS 已接入 LiveKit（语音、转发指标），可用 `./scripts/dev.sh --lan` 在局域网内连本机服务。M3 教练大脑（MetricsState / Director / EventEngine / CueQueue、跑步档案、教练工具、`coach.cue` 手表震动）代码完成，本机端到端冒烟通过，待真实跑步验收。M4 扩展（散步 / 徒步 / 骑行 / 通用兜底档案、跑后一句话总结、断网本机播报 + 自动重连 + `coach.resume` 续接、本机运动记录、手表 GPS 轨迹）代码完成，单元测试和本机冒烟通过，待三种运动户外实测（spec 13.5）。
+进度见 `docs/spec.md` 13.1–13.4。已有：文档、线协议 v1（`protocol/fixtures/`、`apple/CoachKit`、`server/src/coachw/protocol.py`）、CI；iOS + watchOS App 的数据通路（手表采集 → 镜像会话 → iPhone 显示），已在真机跑通，户外锁屏实测待做。M2 服务端（教练 Agent、token API、部署文件）已部署到阿里云香港 2 核 4G，公网端到端语音冒烟通过（部署与复测见 `deploy/README.md`）；iOS 已接入 LiveKit（语音、转发指标），可用 `./scripts/dev.sh --lan` 在局域网内连本机服务。M3 教练大脑（MetricsState / Director / EventEngine / CueQueue、跑步档案、教练工具、`coach.cue` 手表震动）代码完成，本机端到端冒烟通过，待真实跑步验收。M4 扩展（骑行 / 通用兜底档案、跑后一句话总结、断网本机播报 + 自动重连 + `coach.resume` 续接、本机运动记录、手表 GPS 轨迹）代码完成，单元测试和本机冒烟通过，待跑步、骑行户外实测（spec 13.5）。
 
 代码地图：
 
@@ -37,7 +37,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - `server/src/coachw/agent/turns.py`：不回答 0 字的转写（杂音）、不把模型的"[ERROR…]""[工具调用]"当成教练的话；`memory.py`：用户交代的事（`coach/requests.py`）和口述的产品意见，存在对话记录目录旁边
 - `server/src/coachw/agent/worker.py`：Agent 入口、`AthleteInbox`（订阅 `coach.metrics` / `coach.resume`，身份确认前暂存）、续接开场白、下发 `coach.cue`、会话时长上限；`coach.py`：系统提示词、工具、档案工具包装、状态摘要；`loop.py`：每秒教练循环（cue → `generate_reply(user_input=...)`、紧急打断、状态摘要）
 - `server/src/coachw/coach/`：通用教练内核，不出现运动类型（spec 4.8）。`metrics_state.py`（窗口、连续时长、分段、基线）、`events.py`（`CoachEvent`、通用规则、`EventEngine`）、`director.py`（阶段、节点、陪伴）、`cue_queue.py`（优先级 / 冷却 / 过期 / 不插话 / 静音 / 密度）、`brain.py`（每会话编排与工具结果）、`format.py`
-- `server/src/coachw/profiles/`：运动档案（spec 5.3、5.4）。`base.py`（`ActivityProfile`）、`registry.py`（`activity` → 档案）、`running.py`（P0 跑步）、`walking.py`（散步、徒步）、`cycling.py`（骑行）、`fallback.py`（通用兜底）
+- `server/src/coachw/profiles/`：运动档案（spec 5.3、5.4）。`base.py`（`ActivityProfile`）、`registry.py`（`activity` → 档案）、`running.py`（P0 跑步）、`cycling.py`（骑行）、`fallback.py`（通用兜底，接住其他运动名）
 - `server/src/coachw/providers/`：实时模型注册表；`qwen.py` 含 `livekit-plugins-aliyun` 工具调用缺陷的绕行（spec 4.7），升级插件前先跑冒烟
 - `server/src/coachw/api/`：`app.py`（`POST /v1/session`、LiveKit webhook）、`running_page.py`（`/v1/running-page/workouts` 写入 / 只读导出、按 id 落盘、触发 running_page workflow，spec 11.1）、`invites.py`、`quota.py`（每日分钟账本）、`tokens.py`、`config.py`（环境变量）
 - `deploy/`：docker compose、Caddyfile、`livekit.yaml`（生产）/ `livekit.dev.yaml`（本机）、`.env.example`；`server/Dockerfile`

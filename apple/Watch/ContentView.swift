@@ -37,7 +37,7 @@ struct ContentView: View {
     private var liveBody: some View {
         if workout.state.isActive {
             ActiveWorkoutView(
-                activity: workout.activity ?? .other,
+                activity: workout.activity ?? .running,
                 frame: workout.latest,
                 isRunning: workout.isRunning,
                 isFinishing: workout.isFinishing,

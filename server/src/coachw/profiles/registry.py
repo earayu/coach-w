@@ -8,9 +8,9 @@ from coachw.profiles.base import ActivityProfile
 from coachw.profiles.cycling import CYCLING
 from coachw.profiles.fallback import FALLBACK
 from coachw.profiles.running import RUNNING
-from coachw.profiles.walking import HIKING, WALKING
 
-PROFILES: tuple[ActivityProfile, ...] = (RUNNING, WALKING, HIKING, CYCLING)
+# coach-w coaches running and cycling only (COCH-24)
+PROFILES: tuple[ActivityProfile, ...] = (RUNNING, CYCLING)
 
 
 def _index(profiles: tuple[ActivityProfile, ...]) -> dict[str, ActivityProfile]:
@@ -38,7 +38,8 @@ def activity_spoken_in(text: str) -> str | None:
 
 
 def profile_for(activity: str) -> ActivityProfile:
-    """The profile for `activity`; every activity without its own profile gets the fallback."""
+    """The profile for `activity`; any other name (e.g. a walking workout started from an older
+    app) gets the fallback rather than an error."""
     if profile := _BY_ACTIVITY.get(activity):
         return profile
     # claim the activity so the session does not reload the fallback on every frame

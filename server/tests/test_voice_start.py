@@ -11,9 +11,9 @@ from coachw.profiles.registry import activity_spoken_in
 
 def test_activities_are_named_in_the_athletes_words():
     assert activity_spoken_in("好，我们开始跑步吧") == "running"
-    assert activity_spoken_in("今天出去散散步") == "walking"
-    assert activity_spoken_in("今天出去散步") == "walking"
-    assert activity_spoken_in("去爬山") == "hiking"
+    # only running and cycling can be started (COCH-24)
+    assert activity_spoken_in("今天出去散散步") is None
+    assert activity_spoken_in("去爬山") is None
     assert activity_spoken_in("骑车去，路上跑一段") == "cycling"
     assert activity_spoken_in("今天天气不错") is None
 

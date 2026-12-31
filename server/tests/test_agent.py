@@ -284,14 +284,16 @@ def start_tool_agent(started: list[str]) -> CoachAgent:
 def test_start_workout_tool_starts_only_when_no_workout_runs():
     started: list[str] = []
     agent = start_tool_agent(started)
-    ok = json.loads(asyncio.run(agent.start_workout(None, "walking")))
-    assert ok["ok"] is True and started == ["walking"]
-    assert json.loads(asyncio.run(agent.start_workout(None, "swimming")))["ok"] is False
+    for dropped in ("walking", "hiking", "other", "swimming"):
+        assert json.loads(asyncio.run(agent.start_workout(None, dropped)))["ok"] is False
+    ok = json.loads(asyncio.run(agent.start_workout(None, "cycling")))
+    assert ok["ok"] is True and started == ["cycling"]
     agent.brain.on_frame(MetricsFrame.from_dict(FULL))
     busy = json.loads(asyncio.run(agent.start_workout(None, "running")))
     assert busy == {"ok": False, "reason": "a workout is already running"}
-    assert started == ["walking"]
+    assert started == ["cycling"]
 
 
 def test_the_coach_starts_the_workout_only_when_asked():
     assert "start_workout" in INSTRUCTIONS and "明确要开始" in INSTRUCTIONS
+    assert "只支持跑步和骑行" in INSTRUCTIONS

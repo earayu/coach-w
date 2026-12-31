@@ -1,8 +1,7 @@
-"""Walking, hiking, cycling and fallback profiles driven end to end through CoachBrain (M4)."""
+"""Cycling and fallback profiles driven end to end through CoachBrain (M4)."""
 
 import json
 
-import pytest
 from test_brain import Session
 
 from coachw.protocol import CuePriority, WorkoutState
@@ -16,33 +15,6 @@ def alerts(s: Session) -> list[str]:
 
 def facts(s: Session, kind: str) -> str:
     return next(d.cue.event.facts for d in s.deliveries if d.cue.event.kind == kind)
-
-
-@pytest.mark.parametrize(("activity", "label"), [("walking", "散步"), ("hiking", "徒步")])
-def test_a_walk_is_company_not_coaching(activity, label):
-    s = Session(activity=activity)
-    s.run.run(40 * 60, speed=1.3, hr=110, cadence=110)  # ~3.1 km
-    assert s.brain.profile.label == label
-    kinds = s.kinds()
-    assert kinds[0] == "start" and "陪着" in facts(s, "start")
-    assert [k for k in kinds if k.startswith("split:")] == ["split:1", "split:2", "split:3"]
-    assert "不用点评" in facts(s, "split:1")
-    assert "companion" in kinds
-    assert alerts(s) == []
-
-
-def test_a_walk_still_watches_heart_rate():
-    s = Session(activity="walking")
-    s.run.run(120, speed=1.3, hr=110)
-    s.run.run(40, speed=1.3, hr=188)
-    assert alerts(s) == ["hr_emergency"]
-    assert s.deliveries[-1].watch is not None
-
-
-def test_a_walk_without_sensors_raises_nothing():
-    s = Session(activity="hiking")
-    s.run.run(30 * 60, speed=None, hr=None, cadence=None)
-    assert alerts(s) == []
 
 
 def test_cycling_speaks_km_per_hour_and_splits_every_5_km():
@@ -91,14 +63,23 @@ def test_fallback_marks_time_and_energy_without_distance():
     assert s.brain.get_metrics()["spoken"]["能量"] == "150 千卡"
 
 
+def test_dropped_activities_get_the_fallback():
+    # walking / hiking / other are no longer offered (COCH-24); an older app may still send them
+    for activity in ("walking", "hiking", "other"):
+        s = Session(activity=activity)
+        s.run.run(60, speed=1.3, hr=110)
+        assert s.brain.profile.name == "fallback"
+        assert alerts(s) == []
+
+
 def test_fallback_without_heart_rate_raises_nothing():
-    s = Session(activity="other")
+    s = Session(activity="yoga")
     s.run.run(30 * 60, speed=None, hr=None, cadence=None)
     assert alerts(s) == []
 
 
 def test_fallback_heart_rate_emergency():
-    s = Session(activity="other")
+    s = Session(activity="yoga")
     s.run.run(60, speed=None, hr=120)
     s.run.run(30, speed=None, hr=190)
     assert alerts(s) == ["hr_emergency"]
@@ -124,9 +105,9 @@ def test_end_of_ride_reads_speed():
 
 
 def test_gps_coordinates_never_reach_the_model():
-    s = Session(activity="hiking")
-    s.run.run(60, speed=1.2, hr=110)
-    s.run.send(speed_mps=1.2, hr_bpm=110, lat=39.9042, lon=116.4074, alt_m=845.0)
+    s = Session(activity="cycling")
+    s.run.run(60, speed=6.0, hr=130)
+    s.run.send(speed_mps=6.0, hr_bpm=130, lat=39.9042, lon=116.4074, alt_m=845.0)
     results = [
         s.brain.get_metrics(),
         s.brain.get_progress(),
