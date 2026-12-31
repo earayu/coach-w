@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { yearGrid, heatLevel, heatYears } from "../src/lib/calendar";
+import { scrollTarget } from "../src/components/Heatmap";
 import { areasOf, fit, hitTest, routesOf, toScreen } from "../src/lib/geo";
 import { encodePolyline } from "../src/lib/polyline";
 import type { Run } from "../src/lib/types";
@@ -74,5 +75,30 @@ describe("heatmap calendar", () => {
     ];
     expect(heatYears(days, "all")).toEqual([2026, 2024]);
     expect(heatYears(days, 2025)).toEqual([2025]);
+  });
+});
+
+describe("heatmap start position on a narrow screen", () => {
+  const view = 330;
+  it("opens on the last week with a run, not on an empty December", () => {
+    const g = yearGrid(2026, [
+      { date: "2026-01-05", distance_km: 5, count: 1 },
+      { date: "2026-02-10", distance_km: 8, count: 1 },
+    ]);
+    const width = 22 + g.weeks * 14;
+    const left = scrollTarget(g, view, width);
+    const feb10 = g.cells.find((c) => c.date === "2026-02-10")!;
+    const x = 22 + feb10.col * 14;
+    expect(x).toBeGreaterThanOrEqual(left);
+    expect(x + 11).toBeLessThanOrEqual(left + view);
+    expect(left).toBeLessThan(width - view);
+  });
+
+  it("opens on the year's end without runs, and late runs stay in view", () => {
+    const empty = yearGrid(2026, []);
+    const width = 22 + empty.weeks * 14;
+    expect(scrollTarget(empty, view, width)).toBe(width - view);
+    const late = yearGrid(2026, [{ date: "2026-12-30", distance_km: 5, count: 1 }]);
+    expect(scrollTarget(late, view, width)).toBe(width - view);
   });
 });

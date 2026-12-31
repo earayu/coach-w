@@ -29,12 +29,37 @@ function font(ctx: Ctx, weight: number, size: number): void {
   ctx.font = `${weight} ${size}px ${FONT}`;
 }
 
-function text(ctx: Ctx, s: string, x: number, y: number, color: string, align: CanvasTextAlign = "left"): void {
+function text(
+  ctx: Ctx,
+  s: string,
+  x: number,
+  y: number,
+  color: string,
+  align: CanvasTextAlign = "left",
+  maxWidth?: number,
+): void {
   ctx.fillStyle = color;
   ctx.textAlign = align;
   ctx.textBaseline = "alphabetic";
-  ctx.fillText(s, x, y);
+  const fitted = maxWidth === undefined ? s : ellipsize(ctx, s, maxWidth);
+  ctx.fillText(fitted, x, y);
 }
+
+/** `s` cut with "…" to fit `maxWidth` in the current font (long nicknames). */
+export function ellipsize(ctx: Ctx, s: string, maxWidth: number): string {
+  if (ctx.measureText(s).width <= maxWidth) return s;
+  const chars = [...s];
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(chars.slice(0, mid).join("") + "…").width <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(0, lo).join("") + "…";
+}
+
+const CONTENT_W = PAGE_W - 48;
 
 function background(ctx: Ctx): void {
   const g = ctx.createLinearGradient(0, 0, 0, PAGE_H);
@@ -73,24 +98,39 @@ function brand(ctx: Ctx, y: number): void {
 function footer(ctx: Ctx, shareUrl?: string): void {
   ctx.fillStyle = "rgba(255,255,255,0.08)";
   ctx.fillRect(24, PAGE_H - 52, PAGE_W - 48, 1);
+  const url = shareUrl?.replace(/^https?:\/\//, "") ?? "";
+  font(ctx, 500, 10);
+  const urlW = url ? ctx.measureText(url).width : 0;
   font(ctx, 600, 10);
-  text(ctx, "Coach W · 实时语音跑步教练", 24, PAGE_H - 28, COLORS.muted);
-  if (shareUrl) {
+  // a long handle (up to 30 characters) leaves room only for the short brand, then gets cut
+  const full = "Coach W · 实时语音跑步教练";
+  const brandText = urlW + ctx.measureText(full).width + 12 <= CONTENT_W ? full : "Coach W";
+  const brandW = ctx.measureText(brandText).width;
+  text(ctx, brandText, 24, PAGE_H - 28, COLORS.muted);
+  if (url) {
     font(ctx, 500, 10);
-    text(ctx, shareUrl.replace(/^https?:\/\//, ""), PAGE_W - 24, PAGE_H - 28, COLORS.lime, "right");
+    text(ctx, url, PAGE_W - 24, PAGE_H - 28, COLORS.lime, "right", CONTENT_W - brandW - 12);
   }
 }
 
-function stat(ctx: Ctx, x: number, y: number, value: string, label: string, unit = ""): void {
-  font(ctx, 800, 20);
-  text(ctx, value, x, y, COLORS.text);
+/** A number with its unit and label, kept inside a column `width` wide. */
+function stat(ctx: Ctx, x: number, y: number, value: string, label: string, unit = "", width = 100, size = 20): void {
+  font(ctx, 600, 10);
+  const unitW = unit ? ctx.measureText(unit).width + 3 : 0;
+  font(ctx, 800, size);
+  let s = size;
+  while (s > 12 && ctx.measureText(value).width + unitW > width - 6) {
+    s -= 1;
+    font(ctx, 800, s);
+  }
+  text(ctx, value, x, y, COLORS.text, "left", width - 6 - unitW);
   if (unit) {
-    const w = ctx.measureText(value).width;
+    const w = Math.min(ctx.measureText(value).width, width - 6 - unitW);
     font(ctx, 600, 10);
     text(ctx, unit, x + w + 3, y, COLORS.muted);
   }
   font(ctx, 500, 10);
-  text(ctx, label, x, y + 16, COLORS.muted);
+  text(ctx, label, x, y + 16, COLORS.muted, "left", width - 6);
 }
 
 function owner(profile: Profile): string {
@@ -108,7 +148,7 @@ export function drawYearPoster(ctx: Ctx, d: Dashboard, opts: PosterOptions = {})
   text(ctx, d.year === "all" ? "ALL TIME" : `${d.year} RUNNING`, PAGE_W - 24, 40, COLORS.muted, "right");
 
   font(ctx, 700, 15);
-  text(ctx, owner(d.profile), 24, 76, COLORS.text);
+  text(ctx, owner(d.profile), 24, 76, COLORS.text, "left", CONTENT_W);
   font(ctx, 500, 11);
   text(ctx, d.year === "all" ? "全部跑步" : `${d.year} 年度跑步`, 24, 94, COLORS.muted);
 
@@ -135,18 +175,18 @@ export function drawYearPoster(ctx: Ctx, d: Dashboard, opts: PosterOptions = {})
   const s = d.summary;
   font(ctx, 900, 64);
   const km = formatTotalKm(s.total_distance_km);
-  text(ctx, km, 22, 418, COLORS.lime);
+  text(ctx, km, 22, 418, COLORS.lime, "left", CONTENT_W - 40);
   const kmW = ctx.measureText(km).width;
   font(ctx, 800, 16);
   text(ctx, "KM", 22 + kmW + 6, 418, COLORS.text);
 
-  const col = (PAGE_W - 48) / 3;
-  stat(ctx, 24, 456, String(s.run_count), "跑步次数", "次");
-  stat(ctx, 24 + col, 456, formatHours(s.total_duration_s), "总时长", "h");
-  stat(ctx, 24 + col * 2, 456, formatPace(s.avg_pace_s_per_km), "平均配速", "/km");
-  stat(ctx, 24, 500, String(s.active_days), "活跃天数", "天");
-  stat(ctx, 24 + col, 500, formatHeartRate(s.avg_heart_rate), "平均心率", "bpm");
-  stat(ctx, 24 + col * 2, 500, s.longest_run ? (s.longest_run.distance_m / 1000).toFixed(1) : "--", "最长单次", "km");
+  const col = CONTENT_W / 3;
+  stat(ctx, 24, 456, String(s.run_count), "跑步次数", "次", col);
+  stat(ctx, 24 + col, 456, formatHours(s.total_duration_s), "总时长", "h", col);
+  stat(ctx, 24 + col * 2, 456, formatPace(s.avg_pace_s_per_km), "平均配速", "/km", col);
+  stat(ctx, 24, 500, String(s.active_days), "活跃天数", "天", col);
+  stat(ctx, 24 + col, 500, formatHeartRate(s.avg_heart_rate), "平均心率", "bpm", col);
+  stat(ctx, 24 + col * 2, 500, s.longest_run ? (s.longest_run.distance_m / 1000).toFixed(1) : "--", "最长单次", "km", col);
 
   // heatmap for a year, monthly bars for all time
   const top = 536;
@@ -184,9 +224,11 @@ export function drawRunPoster(ctx: Ctx, run: Run, profile: Profile, opts: Poster
   font(ctx, 700, 15);
   text(ctx, runTitle(run.start_local, run.is_indoor), 24, 76, COLORS.text);
   font(ctx, 500, 11);
-  text(ctx, `${owner(profile)} · ${formatWeekday(run.local_date)}`, 24, 94, COLORS.muted);
+  const weekday = ` · ${formatWeekday(run.local_date)}`;
+  const nameW = CONTENT_W - ctx.measureText(weekday).width;
+  text(ctx, ellipsize(ctx, owner(profile), nameW) + weekday, 24, 94, COLORS.muted, "left", CONTENT_W);
 
-  const rect = { x: 24, y: 112, w: PAGE_W - 48, h: 300, pad: 30 };
+  const rect = { x: 24, y: 108, w: CONTENT_W, h: 272, pad: 30 };
   const routes = routesOf([run]);
   if (routes.length) {
     drawRoutesInRect(ctx, routes, routes[0].box, rect, {
@@ -219,16 +261,17 @@ export function drawRunPoster(ctx: Ctx, run: Run, profile: Profile, opts: Poster
 
   font(ctx, 900, 72);
   const km = (run.distance_m / 1000).toFixed(2);
-  text(ctx, km, 22, 494, COLORS.lime);
+  text(ctx, km, 22, 456, COLORS.lime);
   const kmW = ctx.measureText(km).width;
   font(ctx, 800, 16);
-  text(ctx, "KM", 22 + kmW + 6, 494, COLORS.text);
+  text(ctx, "KM", 22 + kmW + 6, 456, COLORS.text);
 
-  const col = (PAGE_W - 48) / 4;
-  stat(ctx, 24, 540, formatPace(run.avg_pace_s_per_km), "配速");
-  stat(ctx, 24 + col, 540, formatDuration(run.duration_s), "时长");
-  stat(ctx, 24 + col * 2, 540, formatHeartRate(run.avg_heart_rate), "心率");
-  stat(ctx, 24 + col * 3, 540, formatElevation(run.elevation_gain_m), "爬升 m");
+  // 2×2: a 7-character H:MM:SS needs more than a quarter of the page (COCH-27 review)
+  const col = CONTENT_W / 2;
+  stat(ctx, 24, 502, formatPace(run.avg_pace_s_per_km), "配速", "/km", col, 22);
+  stat(ctx, 24 + col, 502, formatDuration(run.duration_s), "时长", "", col, 22);
+  stat(ctx, 24, 548, formatHeartRate(run.avg_heart_rate), "平均心率", "bpm", col, 22);
+  stat(ctx, 24 + col, 548, formatElevation(run.elevation_gain_m), "爬升", "m", col, 22);
   footer(ctx, opts.shareUrl);
 }
 

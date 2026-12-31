@@ -200,6 +200,32 @@ try {
       await p2.close();
     });
 
+    await step("app share bridge gets the poster PNG", async () => {
+      const p4 = await context.newPage();
+      p4.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p4.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      await p4.addInitScript(([i, a]) => {
+        window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a };
+        window.__shared = [];
+        window.webkit = { messageHandlers: { coachwShare: { postMessage: (m) => window.__shared.push(m) } } };
+      }, [INVITE, ATHLETE]);
+      await p4.goto(`${base}/app/dashboard`);
+      await p4.waitForSelector(".hero .num");
+      await p4.getByRole("button", { name: /分享海报/ }).click();
+      await p4.waitForSelector("[data-testid=poster-img]", { timeout: 15000 });
+      await p4.getByRole("button", { name: "保存 / 分享图片" }).click();
+      await p4.waitForFunction(() => window.__shared.length === 1);
+      const msg = await p4.evaluate(() => {
+        const m = window.__shared[0];
+        return { type: m.type, filename: m.filename, prefix: m.dataUrl.slice(0, 22), bytes: atob(m.dataUrl.split(",")[1]).length };
+      });
+      if (msg.type !== "png" || msg.prefix !== "data:image/png;base64," || !/^coachw-.*\.png$/.test(msg.filename) || msg.bytes < 20000) {
+        fail(`${vp.name}: bad coachwShare message ${JSON.stringify(msg)}`);
+      }
+      results.push({ viewport: vp.name, bridge: msg });
+      await p4.close();
+    });
+
     await step("app page without credentials", async () => {
       const p3 = await browser.newPage({ viewport: vp.viewport });
       p3.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));

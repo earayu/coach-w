@@ -3,7 +3,8 @@ import { createCanvas } from "@napi-rs/canvas";
 import { describe, expect, it } from "vitest";
 import { dashboardOf, makeRuns } from "../scripts/fixture.mjs";
 import { normalize } from "../src/lib/api";
-import { paintPoster, PAGE_H, PAGE_W, posterFileName, type PosterSpec } from "../src/lib/poster";
+import { drawRunPoster, drawYearPoster, paintPoster, PAGE_H, PAGE_W, posterFileName, type PosterSpec } from "../src/lib/poster";
+import type { Run } from "../src/lib/types";
 import type { Dashboard } from "../src/lib/types";
 
 const PNG = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -41,5 +42,67 @@ describe("posters", () => {
   it("names files without personal data", () => {
     expect(posterFileName({ kind: "year", dashboard: all })).toBe("coachw-all-time.png");
     expect(posterFileName({ kind: "run", run: runs[0], profile: all.profile })).toBe(`coachw-run-${runs[0].local_date}.png`);
+  });
+});
+
+interface Drawn {
+  text: string;
+  left: number;
+  right: number;
+  y: number;
+}
+
+/** Draw on a real canvas while recording where every piece of text lands. */
+function layout(draw: (ctx: CanvasRenderingContext2D) => void): Drawn[] {
+  const ctx = createCanvas(PAGE_W, PAGE_H).getContext("2d") as unknown as CanvasRenderingContext2D;
+  const drawn: Drawn[] = [];
+  const fill = ctx.fillText.bind(ctx);
+  ctx.fillText = (t: string, x: number, y: number, maxWidth?: number) => {
+    const w = Math.min(ctx.measureText(t).width, maxWidth ?? Infinity);
+    const left = ctx.textAlign === "center" ? x - w / 2 : ctx.textAlign === "right" || ctx.textAlign === "end" ? x - w : x;
+    drawn.push({ text: t, left, right: left + w, y });
+    fill(t, x, y, maxWidth);
+  };
+  draw(ctx);
+  return drawn;
+}
+
+function expectNoCollisions(drawn: Drawn[]) {
+  for (const d of drawn) {
+    expect(d.left, d.text).toBeGreaterThanOrEqual(20);
+    expect(d.right, d.text).toBeLessThanOrEqual(PAGE_W - 20);
+  }
+  for (let i = 0; i < drawn.length; i++) {
+    for (let j = i + 1; j < drawn.length; j++) {
+      const a = drawn[i];
+      const b = drawn[j];
+      if (Math.abs(a.y - b.y) > 4) continue;
+      const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      expect(overlap, `"${a.text}" and "${b.text}" collide`).toBeLessThanOrEqual(0);
+    }
+  }
+}
+
+const longName = "一个名字特别特别特别特别特别特别长的半程马拉松跑者阿杰";
+const halfMarathon: Run = {
+  ...runs.find((r) => !r.is_indoor)!,
+  distance_m: 21110,
+  duration_s: 10166, // 2:49:26
+  avg_pace_s_per_km: 482,
+  avg_heart_rate: 162,
+  elevation_gain_m: 1234,
+};
+
+describe("poster layout", () => {
+  it("keeps a 2:49:26 half marathon and a long nickname apart and inside the page", () => {
+    const drawn = layout((ctx) => drawRunPoster(ctx, halfMarathon, { handle: "x", display_name: longName }, { shareUrl: "https://coach.example.com/u/a-very-long-handle-x" }));
+    expect(drawn.some((d) => d.text === "2:49:26")).toBe(true);
+    expect(drawn.some((d) => d.text.includes("…"))).toBe(true);
+    expectNoCollisions(drawn);
+  });
+
+  it("keeps the year poster numbers apart with a long nickname", () => {
+    const d = { ...all, profile: { handle: "x", display_name: longName } };
+    expectNoCollisions(layout((ctx) => drawYearPoster(ctx, d)));
   });
 });

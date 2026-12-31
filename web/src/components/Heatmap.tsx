@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { heatLevel, heatYears, HEAT_COLORS, yearGrid, type Cell } from "../lib/calendar";
+import { heatLevel, heatYears, HEAT_COLORS, yearGrid, type Cell, type YearGrid } from "../lib/calendar";
 import { formatDate, formatWeekday } from "../lib/format";
 import type { HeatDay } from "../lib/types";
 
@@ -39,13 +39,25 @@ export function Heatmap({ days, year }: { days: HeatDay[]; year: "all" | number 
   );
 }
 
+/**
+ * Where a narrow screen starts: the last week with a run sits near the right edge, so a year
+ * that only has runs in January does not open on an empty December. No runs: the year's end.
+ */
+export function scrollTarget(grid: YearGrid, viewWidth: number, scrollWidth: number): number {
+  const max = Math.max(0, scrollWidth - viewWidth);
+  const active = grid.cells.filter((c) => c.count > 0);
+  if (!active.length) return max;
+  const lastCol = Math.max(...active.map((c) => c.col));
+  const right = LEFT + (lastCol + 1) * STEP + STEP * 2; // two empty weeks of air on the right
+  return Math.max(0, Math.min(max, right - viewWidth));
+}
+
 function YearRow({ year, days, picked, onPick, label }: { year: number; days: HeatDay[]; picked: Cell | null; onPick: (c: Cell) => void; label: boolean }) {
   const grid = useMemo(() => yearGrid(year, days), [year, days]);
   const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    // the latest weeks first on a narrow screen
     const el = scroller.current;
-    if (el) el.scrollLeft = el.scrollWidth;
+    if (el) el.scrollLeft = scrollTarget(grid, el.clientWidth, el.scrollWidth);
   }, [grid]);
   const w = LEFT + grid.weeks * STEP;
   const h = TOP + 7 * STEP;

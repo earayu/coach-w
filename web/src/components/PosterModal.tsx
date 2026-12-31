@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { paintPoster, posterBlob, posterFileName, type PosterSpec } from "../lib/poster";
+import { sharePng } from "../lib/share";
 
 interface Props {
   spec: PosterSpec;
@@ -7,7 +8,7 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-/** Renders the poster at 3× into a PNG, previews it, then shares (iOS share sheet) or downloads it. */
+/** Renders the poster at 3× into a PNG, previews it, then hands it to the app, the share sheet or a download (lib/share.ts). */
 export function PosterModal({ spec, onClose, onToast }: Props) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -49,24 +50,13 @@ export function PosterModal({ spec, onClose, onToast }: Props) {
 
   const save = async () => {
     const b = blob.current;
-    if (!b || !url) return;
-    const name = posterFileName(spec);
-    const file = new File([b], name, { type: "image/png" });
-    if (typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: "Coach W 跑步海报" });
-        return;
-      } catch (e) {
-        if ((e as Error).name === "AbortError") return;
-      }
+    if (!b) return;
+    try {
+      const result = await sharePng(b, posterFileName(spec));
+      if (result === "download") onToast("已下载；在手机上也可以长按图片保存");
+    } catch {
+      onToast("保存失败，请长按图片保存");
     }
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    onToast("已下载；在手机上也可以长按图片保存");
   };
 
   return (

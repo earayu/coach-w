@@ -30,16 +30,24 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
   const [toast, setToast] = useState<string | null>(null);
   const mapRef = useRef<HTMLElement>(null);
 
+  // A year switch closes the poster and the picked run: both belong to the data on screen.
+  const changeYear = useCallback((y: Year) => {
+    setPoster(null);
+    setSelected(null);
+    setYear(y);
+  }, []);
+
   useEffect(() => {
     const ctrl = new AbortController();
     setLoading(true);
+    setError(null);
     load(year, ctrl.signal)
       .then((d) => {
         setData(d);
         setError(null);
         setSelected(null);
         // a year with no runs (an old link): fall back to all years
-        if (year !== "all" && d.summary.run_count === 0 && d.years.length) setYear("all");
+        if (year !== "all" && d.summary.run_count === 0 && d.years.length) changeYear("all");
       })
       .catch((e: unknown) => {
         if ((e as Error).name === "AbortError") return;
@@ -79,9 +87,8 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
     setToast((await copyText(shareUrl)) ? "主页链接已复制" : "复制失败，请长按地址栏复制");
   }, [shareUrl]);
 
-  if (error && !data) {
-    return <Notice kind={error} onRetry={error === "network" || error === "server" ? () => setAttempt((n) => n + 1) : undefined} />;
-  }
+  const retry = error === "network" || error === "server" ? () => setAttempt((n) => n + 1) : undefined;
+  if (error && !data) return <Notice kind={error} onRetry={retry} />;
   if (!data) return <Skeleton />;
 
   const name = data.profile.display_name || (data.profile.handle ? `@${data.profile.handle}` : "我的跑步");
@@ -115,21 +122,24 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
       {yearOptions.length > 1 && (
         <nav class="chips years" aria-label="选择年份">
           {yearOptions.map((y) => (
-            <button key={y} class={`chip ${y === year ? "on" : ""}`} aria-pressed={y === year} onClick={() => setYear(y)}>
+            <button key={y} class={`chip ${y === year ? "on" : ""}`} aria-pressed={y === year} onClick={() => changeYear(y)}>
               {y === "all" ? "全部" : y}
             </button>
           ))}
         </nav>
       )}
 
-      {empty ? (
+      {error ? (
+        // the chosen year failed: never leave another year's numbers under its label
+        <Notice kind={error} onRetry={retry} />
+      ) : empty ? (
         <Notice kind="empty" />
       ) : (
         <>
           <Kpis summary={data.summary} />
           <div class="cta-row">
-            <button class="btn primary" onClick={() => setPoster({ kind: "year", dashboard: data, shareUrl })}>
-              生成{year === "all" ? "总计" : `${year} 年度`}分享海报
+            <button class="btn primary" disabled={loading} onClick={() => setPoster({ kind: "year", dashboard: data, shareUrl })}>
+              生成{data.year === "all" ? "总计" : `${data.year} 年度`}分享海报
             </button>
           </div>
 

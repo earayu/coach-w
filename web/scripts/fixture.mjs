@@ -68,14 +68,15 @@ export function makeRuns(count = 112, seed = 7) {
     const date = day.toISOString().slice(0, 10);
     const [lat, lng] = trip ? [31.23, 121.47] : [22.33, 114.17];
     const pts = indoor ? [] : route(rand, lat, lng, km);
+    const half = i === 0 && !indoor; // the newest run is a long half marathon (H:MM:SS on posters)
     runs.push({
       id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
       local_date: date,
       start_local: `${date}T${pad(hour)}:${pad(Math.floor(rand() * 60))}:00+08:00`,
-      distance_m: Math.round(km * 10000) / 10,
-      duration_s: Math.round(km * pace * 10) / 10,
-      avg_pace_s_per_km: Math.round(pace),
-      avg_heart_rate: rand() < 0.08 ? null : Math.round((138 + rand() * 30) * 10) / 10,
+      distance_m: half ? 21110 : Math.round(km * 10000) / 10,
+      duration_s: half ? 10166 : Math.round(km * pace * 10) / 10,
+      avg_pace_s_per_km: half ? 482 : Math.round(pace),
+      avg_heart_rate: half ? 162 : rand() < 0.08 ? null : Math.round((138 + rand() * 30) * 10) / 10,
       elevation_gain_m: indoor ? null : Math.round(rand() * 120),
       is_indoor: indoor,
       summary_polyline: indoor ? null : encode(pts),

@@ -6,10 +6,10 @@ const COPY: Record<Kind, { title: string; body: string }> = {
   not_found: { title: "该跑步主页未公开或不存在", body: "请确认链接是否正确，或联系主人在 Coach W App 里公开主页。" },
   no_credentials: {
     title: "请在 Coach W App 内打开",
-    body: "这里是 App 内的个人跑步主页。打开 Coach W，在「跑步主页」里即可查看。",
+    body: "这里是 App 内的个人跑步主页。打开 Coach W，在「数据」页即可查看。",
   },
-  unauthorized: { title: "身份验证失败", body: "邀请码或运动者 ID 无效，请在 Coach W App 设置里检查后重新打开。" },
-  forbidden: { title: "无权查看", body: "这个运动者 ID 不属于当前邀请码。" },
+  unauthorized: { title: "登录信息无效", body: "登录信息无效，请返回 Coach W App 重试。" },
+  forbidden: { title: "无权查看", body: "当前账号无权查看，请返回 Coach W App 重新打开。" },
   network: { title: "网络不太好", body: "暂时连不上服务器，请稍后再试。" },
   server: { title: "服务器开小差了", body: "请稍后再试。" },
   unknown: { title: "页面不存在", body: "检查一下链接吧。" },

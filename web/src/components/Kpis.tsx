@@ -57,7 +57,9 @@ export function MonthlyBars({ months }: { months: Month[] }) {
       {shown.map((m) => (
         <div class="bar" role="listitem" key={m.month} title={`${formatMonth(m.month)} ${m.distance_km} km`}>
           <span class="bar-value">{m.distance_km >= 100 ? Math.round(m.distance_km) : m.distance_km.toFixed(0)}</span>
-          <span class={`bar-fill ${m.distance_km === max ? "max" : ""}`} style={{ height: `${Math.max(3, (m.distance_km / max) * 100)}%` }} />
+          <span class="bar-track">
+            <span class={`bar-fill ${m.distance_km === max ? "max" : ""}`} style={{ height: `${Math.max(3, (m.distance_km / max) * 100)}%` }} />
+          </span>
           <span class="bar-label">{Number(m.month.slice(5))}月</span>
         </div>
       ))}
