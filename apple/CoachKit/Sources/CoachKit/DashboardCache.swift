@@ -17,6 +17,12 @@ public struct DashboardCacheOwner: Equatable, Sendable {
         inviteFingerprint = digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// A signed-in account (COCH-41): keyed by the account, not the access token, so a token
+    /// refresh keeps the cache and another account never sees it.
+    public static func signedIn(site: URL, session: AuthSession) -> DashboardCacheOwner {
+        DashboardCacheOwner(site: site, athleteID: session.athleteID, inviteCode: "account:\(session.accountID)")
+    }
+
     /// No account to cache for: nothing is read or written.
     public var isEmpty: Bool {
         athleteID.isEmpty || inviteFingerprint == Self.emptyInvite || origin.host == nil
@@ -108,6 +114,15 @@ public enum DashboardAPI {
     public static func request(
         base: String, inviteCode: String, athleteID: String, year: String = "all"
     ) throws -> URLRequest {
+        try request(
+            base: base,
+            credentials: .legacy(LegacyCredentials(inviteCode: inviteCode, athleteID: athleteID)),
+            year: year
+        )
+    }
+
+    /// Bearer when signed in, the invite headers otherwise (COCH-41).
+    public static func request(base: String, credentials: AuthCredentials, year: String = "all") throws -> URLRequest {
         guard let url = ServerAddress.parse(base) else { throw ProfileError.invalidBaseURL }
         var components = URLComponents(url: url.appending(path: "v1/me/dashboard"), resolvingAgainstBaseURL: false)
         // the year is the only thing in the query; credentials go in headers
@@ -116,8 +131,7 @@ public enum DashboardAPI {
         var request = URLRequest(url: full, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(inviteCode.trimmedForSettings, forHTTPHeaderField: ProfileAPI.inviteHeader)
-        request.setValue(athleteID, forHTTPHeaderField: ProfileAPI.athleteHeader)
+        credentials.apply(to: &request)
         return request
     }
 

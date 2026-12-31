@@ -111,8 +111,7 @@ struct DataHomeView: View {
                 if dataStore.isReady(for: settings) {
                     DashboardWebView(
                         site: settings.siteURL,
-                        inviteCode: settings.trimmedInviteCode,
-                        athleteID: settings.athleteID,
+                        credentials: settings.credentials,
                         reloadKey: runningPage.syncGeneration + retryCount,
                         boot: dataStore.boot,
                         bootGeneration: dataStore.generation,
@@ -137,10 +136,8 @@ struct DataHomeView: View {
         }
     }
 
-    /// Site and invite code: changing either is another account.
-    private var accountKey: String {
-        "\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)"
-    }
+    /// Site and account (not its token): changing either is another account.
+    private var accountKey: String { settings.accountKey }
 
     @ViewBuilder
     private var overlay: some View {
@@ -190,17 +187,19 @@ struct DataHomeView: View {
     // MARK: Top card
 
     private enum TopCard: Equatable {
-        case inviteCode
         case connectHealth
         case syncing
         case syncFailed(String)
+        /// A seed athlete still on an invite code (COCH-41): bind Apple to keep the runs for good.
+        case bindApple
     }
 
     private var topCardKind: TopCard? {
-        if !settings.isConfigured { return .inviteCode }
+        guard settings.isConfigured else { return nil }
         if runningPage.isSyncing, runningPage.progress != nil { return .syncing }
         if runningPage.needsHealthAccess || !runningPage.isEnabled { return .connectHealth }
         if let error = runningPage.lastError { return .syncFailed(error) }
+        if settings.isLegacyOnly { return .bindApple }
         return nil
     }
 
@@ -209,13 +208,16 @@ struct DataHomeView: View {
     private var topCard: AnyView? {
         guard let kind = topCardKind else { return nil }
         switch kind {
-        case .inviteCode:
+        case .bindApple:
             return AnyView(card(
-                icon: "ticket.fill",
-                title: "填好邀请码，开始记录你的跑步",
-                detail: "邀请码在你收到的邀请信息里。",
-                button: "去填写"
-            ) { showSettings = true })
+                icon: "apple.logo",
+                title: "绑定 Apple 账号，永久同步数据",
+                detail: "换手机也不丢，你的跑步记录一条不少。",
+                button: "去绑定"
+            ) {
+                diag("phone-ui", "bind apple banner tapped")
+                showSettings = true
+            })
         case .connectHealth:
             return AnyView(card(
                 icon: "heart.fill",

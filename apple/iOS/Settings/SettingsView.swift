@@ -3,46 +3,26 @@ import SwiftUI
 import UIKit
 
 /// Settings as a plain iOS form. Everything technical (server, models, keys) is managed on the
-/// server: release builds show only the invite code, running sync, the coach and diagnostics.
+/// server: release builds show only the account, running sync, the coach and diagnostics. The
+/// account section signs out and deletes the account (App Store Guideline 5.1.1(v), COCH-41), or
+/// binds Apple for an athlete still on an invite code.
 struct SettingsView: View {
     @Bindable var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
     @State private var showInviteCode = false
     @State private var copiedAthleteID = false
+    @State private var isSigningIn = false
+    @State private var accountError: String?
+    @State private var confirmSignOut = false
+    @State private var confirmDelete = false
+    @State private var accountBusy: String?
     private let runningPage = RunningPageSync.shared
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    LabeledContent("邀请码") {
-                        HStack(spacing: 8) {
-                            Group {
-                                if showInviteCode {
-                                    TextField("", text: $settings.inviteCode, prompt: Text("必填"))
-                                } else {
-                                    SecureField("", text: $settings.inviteCode, prompt: Text("必填"))
-                                }
-                            }
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .multilineTextAlignment(.trailing)
-                            Button {
-                                showInviteCode.toggle()
-                            } label: {
-                                Image(systemName: showInviteCode ? "eye.slash" : "eye")
-                                    .foregroundStyle(Theme.secondaryText)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(showInviteCode ? "隐藏邀请码" : "显示邀请码")
-                        }
-                    }
-                } header: {
-                    Text("账户")
-                } footer: {
-                    Text("邀请码只保存在这台手机上。")
-                }
+                accountSection
 
                 Section {
                     Toggle("自动同步跑步", isOn: Binding(
@@ -134,19 +114,117 @@ struct SettingsView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
+        .disabled(accountBusy != nil)
+        .overlay {
+            if let accountBusy {
+                ProgressView(accountBusy)
+                    .padding(24)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+        .confirmationDialog("退出登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { Task { await signOut() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这台手机上的数据缓存会被清除。你的跑步记录仍安全保存在账号里，重新登录就能看到。")
+        }
+        .alert("永久注销账号？", isPresented: $confirmDelete) {
+            Button("永久注销", role: .destructive) { Task { await deleteAccount() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将永久删除你的账号，以及全部跑步数据、教练记忆和公开主页，无法恢复。Apple 健康里的记录不受影响。")
+        }
+    }
+
+    // MARK: Account
+
+    @ViewBuilder
+    private var accountSection: some View {
+        if settings.isSignedIn {
+            Section {
+                Label("已通过 Apple 登录", systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(.white)
+                Button("退出登录") { confirmSignOut = true }
+                Button("注销账号", role: .destructive) { confirmDelete = true }
+            } header: {
+                Text("账号")
+            } footer: {
+                Text(accountError ?? "跑步数据跟着你的 Apple 账号走，换手机登录也不会丢。注销账号会永久删除全部数据。")
+                    .foregroundStyle(accountError == nil ? Theme.secondaryText : Theme.red)
+            }
+        } else {
+            Section {
+                AppleSignInButton(settings: settings, label: settings.isLegacyOnly ? .continue : .signIn, isWorking: $isSigningIn) {
+                    accountError = $0
+                } onSignedIn: { response in
+                    diag("phone-ui", "apple bound in settings, claimed=\(response.claimed ?? false)")
+                }
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                .listRowBackground(Color.clear)
+            } header: {
+                Text(settings.isLegacyOnly ? "绑定 Apple 账号以永久同步数据" : "账号")
+            } footer: {
+                Text(accountError ?? (settings.isLegacyOnly
+                    ? "绑定后，这台手机上的全部跑步记录和公开主页都会归到你的 Apple 账号，换手机也不丢。现在的数据不受影响。"
+                    : "用 Apple 账号登录，同步你的跑步数据，和 AI 教练一起跑。"))
+                    .foregroundStyle(accountError == nil ? Theme.secondaryText : Theme.red)
+            }
+        }
+    }
+
+    private func signOut() async {
+        diag("phone-ui", "sign out confirmed")
+        accountBusy = "正在退出…"
+        await AccountService.signOut(settings: settings)
+        accountBusy = nil
+        dismiss()
+    }
+
+    private func deleteAccount() async {
+        diag("phone-ui", "delete account confirmed")
+        accountError = nil
+        accountBusy = "正在注销…"
+        defer { accountBusy = nil }
+        do {
+            try await AccountService.deleteAccount(settings: settings)
+            dismiss()
+        } catch let error as AuthError {
+            accountError = error == .signedOut ? "登录已过期，请重新登录后再注销。" : "注销没有完成：\(error.message)"
+        } catch {
+            accountError = "网络好像不太通，连上后再注销。"
+        }
     }
 
     private var runningFooter: String {
         if let error = runningPage.lastError { return "同步失败：\(error)" }
-        if !settings.isConfigured { return "先填好邀请码。" }
+        if !settings.isConfigured { return "先登录。" }
         return "Apple 健康里的跑步（包括手表自带「体能训练」记的）会自动同步，跑完几分钟就能在「数据」里看到，不用开着 App。公开主页时，每条轨迹的起点和终点附近会自动隐藏，保护住址隐私。已同步的跑步不会重复。"
     }
 
     #if DEBUG
-    /// Developer builds only: point the app at a development server and try cue writers.
+    /// Developer builds only: point the app at a development server, use an invite code and try
+    /// cue writers.
     @ViewBuilder
     private var developerSection: some View {
         Section {
+            HStack(spacing: 8) {
+                Group {
+                    if showInviteCode {
+                        TextField("", text: $settings.inviteCode, prompt: Text(verbatim: "invite code"))
+                    } else {
+                        SecureField("", text: $settings.inviteCode, prompt: Text(verbatim: "invite code"))
+                    }
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Button {
+                    showInviteCode.toggle()
+                } label: {
+                    Image(systemName: showInviteCode ? "eye.slash" : "eye")
+                        .foregroundStyle(Theme.secondaryText)
+                }
+                .buttonStyle(.borderless)
+            }
             TextField("", text: $settings.apiBaseURL, prompt: Text(verbatim: CoachSite.defaultBase.absoluteString))
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)

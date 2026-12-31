@@ -161,8 +161,8 @@ public enum ProfileError: Error, Equatable, Sendable {
     public var message: String {
         switch self {
         case .invalidBaseURL: "服务地址不对，请在设置里检查"
-        case .unknownInvite: "邀请码无效，请在设置里检查"
-        case .otherInvite: "这台手机已绑定到另一个邀请码"
+        case .unknownInvite: "登录已过期，请到设置里重新登录"
+        case .otherInvite: "这台手机的跑步记录属于另一个账号"
         case .handleTaken: "这个短名已经被别人用了，换一个吧"
         case .rejected: "填写的内容有误，请检查后再保存"
         case .unavailable: "主页服务暂时不可用，请稍后再试"
@@ -178,13 +178,23 @@ public enum ProfileAPI {
     public static let athleteHeader = "X-Athlete-Id"
 
     public static func getRequest(base: String, inviteCode: String, athleteID: String) throws -> URLRequest {
-        try request(method: "GET", base: base, inviteCode: inviteCode, athleteID: athleteID)
+        try getRequest(base: base, credentials: legacy(inviteCode, athleteID))
+    }
+
+    public static func getRequest(base: String, credentials: AuthCredentials) throws -> URLRequest {
+        try request(method: "GET", base: base, credentials: credentials)
     }
 
     public static func patchRequest(
         _ changes: ProfileChanges, base: String, inviteCode: String, athleteID: String
     ) throws -> URLRequest {
-        var request = try request(method: "PATCH", base: base, inviteCode: inviteCode, athleteID: athleteID)
+        try patchRequest(changes, base: base, credentials: legacy(inviteCode, athleteID))
+    }
+
+    public static func patchRequest(
+        _ changes: ProfileChanges, base: String, credentials: AuthCredentials
+    ) throws -> URLRequest {
+        var request = try request(method: "PATCH", base: base, credentials: credentials)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(changes)
         return request
@@ -208,13 +218,17 @@ public enum ProfileAPI {
     }
 
     /// Credentials travel in headers, never in the URL (they would end up in server logs).
-    static func request(method: String, base: String, inviteCode: String, athleteID: String) throws -> URLRequest {
+    static func legacy(_ inviteCode: String, _ athleteID: String) -> AuthCredentials {
+        .legacy(LegacyCredentials(inviteCode: inviteCode, athleteID: athleteID))
+    }
+
+    /// Bearer when signed in, the invite headers otherwise (COCH-41).
+    static func request(method: String, base: String, credentials: AuthCredentials) throws -> URLRequest {
         guard let url = ServerAddress.parse(base) else { throw ProfileError.invalidBaseURL }
         var request = URLRequest(url: url.appending(path: "v1/me/profile"), timeoutInterval: 15)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(inviteCode.trimmedForSettings, forHTTPHeaderField: inviteHeader)
-        request.setValue(athleteID, forHTTPHeaderField: athleteHeader)
+        credentials.apply(to: &request)
         return request
     }
 }

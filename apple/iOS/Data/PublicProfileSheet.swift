@@ -206,7 +206,7 @@ struct PublicProfileSheet: View {
 
     private func load() async {
         guard settings.isConfigured else {
-            phase = .failed("先在设置里填好邀请码")
+            phase = .failed("先登录，再来设置主页")
             return
         }
         phase = .loading

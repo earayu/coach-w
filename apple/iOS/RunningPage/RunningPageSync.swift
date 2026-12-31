@@ -52,6 +52,10 @@ final class RunningPageSync {
     private var state: PersistedState
     private var observers: [HKObserverQuery] = []
     private var runAgain = false
+    /// Bumped by `forgetAccount()`: a sync or import still awaiting HealthKit or the server when
+    /// the account went away checks it after every suspension and stops without writing back
+    /// the old account's ledger, anchor or status (COCH-41).
+    private var accountGeneration = 0
     private var notificationTokens: [NSObjectProtocol] = []
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
@@ -108,12 +112,15 @@ final class RunningPageSync {
     /// bring in every past run right away.
     func connectHealth() async {
         diag("running_page", "connect health tapped")
+        let gen = accountGeneration
         do {
             try await store.requestAuthorization(toShare: HealthTypes.share, read: HealthTypes.read)
         } catch {
             diag("running_page", "authorization failed: \(error.localizedDescription)")
         }
+        guard gen == accountGeneration else { return staleAccount("connect") }
         await refreshHealthAccess()
+        guard gen == accountGeneration else { return staleAccount("connect") }
         if !isEnabled, state.autoSince == nil {
             state.autoSince = Date.now.addingTimeInterval(-Self.autoLookback)
             save()
@@ -121,6 +128,8 @@ final class RunningPageSync {
         // history first: an observer query registered now calls back at once, and its sync
         // would take `isSyncing` and make the import skip itself
         await syncAllHistory()
+        // signed out while importing: sync stays off for the next account
+        guard gen == accountGeneration else { return staleAccount("connect") }
         if !isEnabled {
             isEnabled = true
             UserDefaults.standard.set(true, forKey: "running_page_sync")
@@ -138,6 +147,23 @@ final class RunningPageSync {
         }
     }
 
+    /// Sign-out or account deletion (COCH-41): what was delivered for that account means
+    /// nothing for the next one. Sync stops; the next account connects Apple Health afresh and
+    /// sends its whole history.
+    func forgetAccount() {
+        accountGeneration &+= 1
+        runAgain = false
+        setEnabled(false)
+        stopObserving()
+        historyStatus = nil
+        progress = nil
+        state = PersistedState()
+        lastSyncAt = nil
+        lastError = nil
+        save()
+        diag("running_page", "sync state cleared for an account change")
+    }
+
     func setEnabled(_ on: Bool) {
         guard on != isEnabled else { return }
         isEnabled = on
@@ -148,12 +174,14 @@ final class RunningPageSync {
                 state.autoSince = Date.now.addingTimeInterval(-Self.autoLookback)
                 save()
             }
+            let gen = accountGeneration
             Task {
                 do {
                     try await store.requestAuthorization(toShare: HealthTypes.share, read: HealthTypes.read)
                 } catch {
                     diag("running_page", "authorization failed: \(error.localizedDescription)")
                 }
+                guard gen == accountGeneration, isEnabled else { return }
                 startObserving()
             }
         } else {
@@ -211,6 +239,7 @@ final class RunningPageSync {
             diag("running_page", "phone locked, sync deferred (\(reason))")
             return
         }
+        let gen = accountGeneration
         isSyncing = true
         beginBackgroundTime("running_page sync")
         defer {
@@ -222,16 +251,21 @@ final class RunningPageSync {
             do {
                 let since = state.autoSince ?? Date.now.addingTimeInterval(-Self.autoLookback)
                 let (added, anchor) = try await newRuns(since: since)
+                try checkAccount(gen)
                 let recentStart = max(since, Date.now.addingTimeInterval(-Self.recentWindow))
                 let recent = try await runs(since: recentStart)
+                try checkAccount(gen)
                 let workouts = try await convert(added + recent)
-                let sent = try await upload(state.ledger.pending(workouts), settings: settings)
+                try checkAccount(gen)
+                let sent = try await upload(state.ledger.pending(workouts), settings: settings, generation: gen)
+                try checkAccount(gen)
                 state.anchor = anchor
                 finish(sent: sent, reason: reason)
             } catch {
+                guard gen == accountGeneration else { return staleAccount(reason) }
                 fail(error)
             }
-        } while runAgain
+        } while runAgain && gen == accountGeneration
     }
 
     /// Every run in Apple Health. Repeatable: what the server already has is skipped here, and
@@ -242,6 +276,7 @@ final class RunningPageSync {
             lastError = "手机锁屏时读不到健康数据，解锁后再试。"
             return
         }
+        let gen = accountGeneration
         isSyncing = true
         beginBackgroundTime("running_page history")
         defer {
@@ -254,21 +289,26 @@ final class RunningPageSync {
         do {
             historyStatus = "正在读取健康数据…"
             let all = try await runs(since: nil)
+            try checkAccount(gen)
             progress = SyncProgress(stage: .reading, done: 0, total: all.count)
             let workouts = try await convert(all) { done, total in
+                guard gen == self.accountGeneration else { return }
                 self.historyStatus = "正在读取健康数据 \(done)/\(total)"
                 self.progress = SyncProgress(stage: .reading, done: done, total: total)
             }
+            try checkAccount(gen)
             let pending = state.ledger.pending(workouts)
             historyStatus = "正在同步 0/\(pending.count)"
             progress = SyncProgress(stage: .uploading, done: 0, total: pending.count)
-            let sent = try await upload(pending, settings: settings) { done in
+            let sent = try await upload(pending, settings: settings, generation: gen) { done in
                 self.historyStatus = "正在同步 \(done)/\(pending.count)"
                 self.progress = SyncProgress(stage: .uploading, done: done, total: pending.count)
             }
+            try checkAccount(gen)
             state.historyImported = true
             finish(sent: sent, reason: "history (\(workouts.count) runs)")
         } catch {
+            guard gen == accountGeneration else { return staleAccount("history") }
             fail(error)
         }
     }
@@ -285,6 +325,17 @@ final class RunningPageSync {
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
+    }
+
+    /// Thrown after a suspension when `forgetAccount()` ran meanwhile; never reaches `fail`.
+    private struct AccountChanged: Error {}
+
+    private func checkAccount(_ generation: Int) throws {
+        guard generation == accountGeneration else { throw AccountChanged() }
+    }
+
+    private func staleAccount(_ what: String) {
+        diag("running_page", "account changed mid-sync, dropped (\(what))")
     }
 
     private func finish(sent: Int, reason: String) {
@@ -322,14 +373,17 @@ final class RunningPageSync {
     /// Uploads oldest first in batches; each acknowledged batch goes into the ledger at once, so
     /// an interrupted import picks up where it stopped. Returns how many runs went up.
     private func upload(
-        _ workouts: [RunningPageWorkout], settings: AppSettings, progress: ((Int) -> Void)? = nil
+        _ workouts: [RunningPageWorkout], settings: AppSettings, generation: Int,
+        progress: ((Int) -> Void)? = nil
     ) async throws -> Int {
-        let batches = RunningPageUpload.batches(
-            workouts, inviteCode: settings.trimmedInviteCode, athleteID: settings.athleteID
-        )
+        // the credentials go in per request (`RunningPageUpload.carrying`), so a token refreshed
+        // halfway through a long import is picked up by the next batch
+        let batches = RunningPageUpload.batches(workouts, inviteCode: "", athleteID: "")
         var done = 0
         for batch in batches {
-            try await RunningPageClient.send(batch, baseURL: settings.apiBaseURL)
+            try await RunningPageClient.send(batch, settings: settings) { generation == self.accountGeneration }
+            // the old account's acknowledgement must not land in the next account's ledger
+            try checkAccount(generation)
             state.ledger.markSynced(batch.workouts)
             save()
             done += batch.workouts.count
@@ -438,7 +492,7 @@ enum RunningPageError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidBaseURL: "服务地址不对"
-        case .unknownInvite: "邀请码无效，请在设置里检查"
+        case .unknownInvite: "登录已过期，请到设置里重新登录"
         case .notAllowed: "这台手机还没开通跑步同步"
         case .disabled: "跑步同步暂未开放"
         case .rejected: "有几次跑步没能同步，请稍后再试"
@@ -450,18 +504,22 @@ enum RunningPageError: LocalizedError {
 enum RunningPageClient {
     static let attempts = 3
 
-    /// One batch, retried on network errors and 5xx. Client errors are final.
-    static func send(_ upload: RunningPageUpload, baseURL: String) async throws {
-        guard let base = ServerAddress.parse(baseURL) else { throw RunningPageError.invalidBaseURL }
-        var request = URLRequest(url: base.appending(path: "v1/running-page/workouts"), timeoutInterval: 60)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(upload)
+    /// One batch, retried on network errors and 5xx. Client errors are final. Bearer when
+    /// signed in (a 401 refreshes the token once), the invite code otherwise.
+    @MainActor
+    static func send(
+        _ upload: RunningPageUpload, settings: AppSettings, stillCurrent: @MainActor () -> Bool = { true }
+    ) async throws {
+        let base = settings.apiBaseURL
+        guard ServerAddress.parse(base) != nil else { throw RunningPageError.invalidBaseURL }
         var lastError: Error = RunningPageError.server(0)
         for attempt in 1...attempts {
+            // a retry after sign-out would carry the old account's runs under the next one's token
+            guard stillCurrent() else { throw CancellationError() }
             do {
-                let (_, response) = try await URLSession.shared.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let (_, status) = try await settings.perform { credentials in
+                    try upload.request(base: base, credentials: credentials)
+                }
                 switch status {
                 case 200: return
                 case 401: throw RunningPageError.unknownInvite

@@ -167,6 +167,26 @@ public struct RunningPageUpload: Encodable, Sendable, Equatable {
             )
         }
     }
+
+    /// The same batch for `credentials` (COCH-41): with a session the body carries no invite
+    /// code or athlete id (the server takes the athlete from the token).
+    public func carrying(_ credentials: AuthCredentials) -> RunningPageUpload {
+        RunningPageUpload(
+            inviteCode: credentials.bodyInviteCode, athleteID: credentials.bodyAthleteID,
+            workouts: workouts, triggerSync: triggerSync
+        )
+    }
+
+    /// The `POST /v1/running-page/workouts` request for this batch.
+    public func request(base: String, credentials: AuthCredentials) throws -> URLRequest {
+        guard let url = ServerAddress.parse(base) else { throw ProfileError.invalidBaseURL }
+        var request = URLRequest(url: url.appending(path: "v1/running-page/workouts"), timeoutInterval: 60)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        credentials.apply(to: &request)
+        request.httpBody = try JSONEncoder().encode(carrying(credentials))
+        return request
+    }
 }
 
 /// What the phone has already delivered, so neither the background sync nor a repeated history
