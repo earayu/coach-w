@@ -2,6 +2,7 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { createPosterCache, setPosterCache } from "../src/lib/autoPoster";
 import { pageOf, yearFromSearch } from "../src/route";
 
 let root: HTMLElement;
@@ -9,16 +10,21 @@ let root: HTMLElement;
 beforeEach(() => {
   // jsdom has no canvas; the map already skips drawing when getContext returns null.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  // jsdom cannot paint posters: a cache that fails at once, so no paint outlives its test
+  setPosterCache(createPosterCache(() => Promise.reject(new Error("no canvas in jsdom")), { schedule: (t) => t() }));
   root = document.createElement("div");
   document.body.appendChild(root);
   window.sessionStorage.clear();
+  window.localStorage.clear();
   delete window.__COACHW_AUTH__;
+  delete window.__COACHW_BOOT_DATA__;
 });
 afterEach(() => {
   render(null, root);
   root.remove();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  setPosterCache(null);
   window.history.replaceState(null, "", "/");
 });
 
@@ -111,5 +117,94 @@ describe("pages", () => {
 
     await click("全部");
     expect(root.textContent).toContain("总计高光");
+  });
+});
+
+describe("instant open in the app", () => {
+  const ATHLETE = "3f2b8c1e-9a4d-4e7f-b6a1-0c5d2e8f9a7b";
+  const signIn = () => (window.__COACHW_AUTH__ = { inviteCode: "invite-x", athleteId: ATHLETE });
+  const dash = (km: number, year: "all" | number = "all") => ({
+    profile: { handle: "x1", display_name: "" },
+    year,
+    years: [2026],
+    summary: { run_count: 3, active_days: 3, total_distance_m: km * 1000, total_distance_km: km, total_duration_s: 9000, avg_pace_s_per_km: 300, avg_heart_rate: null, total_elevation_gain_m: null, longest_run: null, hottest_month: null },
+    heatmap: [],
+    monthly: [],
+    runs: [],
+  });
+  const pending = () => {
+    let resolve!: (r: Response) => void;
+    const p = new Promise<Response>((r) => (resolve = r));
+    return { p, resolve };
+  };
+  const heroKm = () => root.querySelector(".hero .num")?.textContent;
+  const settle = () =>
+    act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+  it("paints the app-injected boot data before any request returns", async () => {
+    signIn();
+    window.__COACHW_BOOT_DATA__ = dash(123.4);
+    const req = pending();
+    vi.stubGlobal("fetch", vi.fn(() => req.p));
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("123");
+    expect(root.querySelector(".page.is-loading")).toBeNull();
+    req.resolve(new Response(JSON.stringify(dash(130.2)), { status: 200 }));
+    await settle();
+    expect(heroKm()).toBe("130"); // quietly refreshed
+  });
+
+  it("shows the local copy at once, then the fresh numbers; the next open starts from them", async () => {
+    signIn();
+    const first = vi.fn(async () => new Response(JSON.stringify(dash(88.8)), { status: 200 }));
+    vi.stubGlobal("fetch", first);
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("88.8");
+    render(null, root);
+
+    const req = pending();
+    vi.stubGlobal("fetch", vi.fn(() => req.p));
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("88.8"); // 0 ms from localStorage while the request is in flight
+    req.resolve(new Response(JSON.stringify(dash(99.1)), { status: 200 }));
+    await settle();
+    expect(heroKm()).toBe("99.1");
+  });
+
+  it("keeps the local copy quietly when offline, and drops it when the credentials are refused", async () => {
+    signIn();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(dash(50.5)), { status: 200 })));
+    await mount("/app/dashboard");
+    render(null, root);
+
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("offline"))));
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("50.5");
+    expect(root.textContent).not.toContain("网络不太好");
+    render(null, root);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
+    await mount("/app/dashboard");
+    expect(root.textContent).toContain("登录信息无效");
+    expect(Object.keys(window.localStorage).filter((k) => k.endsWith(".all"))).toEqual([]);
+  });
+
+  it("fills the other years in the background so the first switch is instant", async () => {
+    signIn();
+    const fn = vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("year=2026") ? dash(42.2, 2026) : dash(88.8)), { status: 200 }));
+    vi.stubGlobal("fetch", fn);
+    await mount("/app/dashboard");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1000));
+    });
+    expect(fn.mock.calls.some(([u]) => String(u).includes("year=2026"))).toBe(true);
+    // switch: hold the network, the cached year shows at once
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+    const chip = [...root.querySelectorAll("button")].find((b) => b.textContent === "2026")!;
+    await act(async () => chip.click());
+    expect(heroKm()).toBe("42.2");
+    expect(root.querySelector(".page.is-loading")).toBeNull();
   });
 });

@@ -298,6 +298,86 @@ try {
       await p4.close();
     });
 
+    await step("app page paints injected boot data before the API answers", async () => {
+      const p5 = await context.newPage();
+      p5.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p5.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      const held = [];
+      await p5.route("**/v1/me/dashboard**", (route) => void held.push(route)); // never answered during the check
+      await p5.addInitScript(([i, a, boot]) => {
+        window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a };
+        window.__COACHW_BOOT_DATA__ = boot;
+      }, [INVITE, ATHLETE, dashboardOf(runs, "all", { handle: "demo", display_name: "" })]);
+      await p5.goto(`${base}/app/dashboard`);
+      await p5.waitForSelector(".hero .num", { timeout: 3000 });
+      if (!held.length) fail(`${vp.name}: boot data check did not hold the API request`);
+      await waitGallery(p5);
+      await p5.unrouteAll({ behavior: "ignoreErrors" });
+      for (const r of held) await r.abort().catch(() => {});
+      await p5.close();
+    });
+
+    await step("app reopens from the local copy and switches years with the API held", async () => {
+      const p6 = await context.newPage();
+      p6.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      await p6.addInitScript(([i, a]) => (window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a }), [INVITE, ATHLETE]);
+      await p6.goto(`${base}/app/dashboard`);
+      await p6.waitForSelector(".hero .num");
+      // the other years are filled in the background
+      await p6.waitForFunction(() => Object.keys(localStorage).filter((k) => k.startsWith("coachw.dash.v1.")).length >= 3, null, { timeout: 15000 });
+      const held = [];
+      await p6.route("**/v1/me/dashboard**", (route) => void held.push(route));
+      await p6.reload();
+      await p6.waitForSelector(".hero .num", { timeout: 3000 });
+      // measured in the page: from the tap to the 2025 numbers on screen, with the API not answering
+      const ms = await p6.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            const chip = [...document.querySelectorAll(".chip")].find((c) => c.textContent === "2025");
+            const t0 = performance.now();
+            const done = () => document.querySelector(".chip.on")?.textContent === "2025" && !document.querySelector(".page.is-loading") && /2025/.test(document.querySelector(".story-sub")?.textContent ?? "");
+            const obs = new MutationObserver(() => done() && (obs.disconnect(), resolve(Math.round(performance.now() - t0))));
+            obs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+            setTimeout(() => reject(new Error("2025 not shown from the local copy within 3 s")), 3000);
+            chip.click();
+          }),
+      );
+      results.push({ viewport: vp.name, cachedYearSwitchMs: ms, heldRequests: held.length });
+      if (ms > 300) fail(`${vp.name}: cached year switch took ${ms} ms`);
+      if (!held.length) fail(`${vp.name}: cached reopen did not hold the API request`);
+      await p6.screenshot({ path: join(out, `${vp.name}-app-cached-2025.png`) });
+      await p6.unrouteAll({ behavior: "ignoreErrors" });
+      for (const r of held) await r.abort().catch(() => {});
+      await p6.close();
+    });
+
+    await step("app page feels native: no zoom, no selection", async () => {
+      const p7 = await context.newPage();
+      await p7.addInitScript(([i, a]) => (window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a }), [INVITE, ATHLETE]);
+      await p7.goto(`${base}/app/dashboard`);
+      await p7.waitForSelector(".hero .num");
+      const shell = await p7.evaluate(() => {
+        const cs = getComputedStyle(document.documentElement);
+        return {
+          inApp: document.documentElement.classList.contains("in-app"),
+          touch: cs.touchAction,
+          select: cs.userSelect || cs.webkitUserSelect,
+          viewport: document.querySelector("meta[name=viewport]")?.content ?? "",
+        };
+      });
+      if (!shell.inApp || shell.touch !== "pan-x pan-y" || shell.select !== "none") fail(`${vp.name}: app page not locked ${JSON.stringify(shell)}`);
+      for (const part of ["maximum-scale=1.0", "user-scalable=no", "viewport-fit=cover"]) if (!shell.viewport.includes(part)) fail(`${vp.name}: viewport lacks ${part}`);
+      const pub = await p7.evaluate(async (b) => {
+        const w = window.open(`${b}/u/demo`);
+        await new Promise((r) => setTimeout(r, 800));
+        const r = w ? w.document.documentElement.classList.contains("in-app") : null;
+        w?.close();
+        return r;
+      }, base);
+      if (pub) fail(`${vp.name}: the public page got the in-app lock`);
+      await p7.close();
+    });
+
     await step("app page without credentials", async () => {
       const p3 = await browser.newPage({ viewport: vp.viewport });
       p3.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
@@ -333,6 +413,7 @@ try {
 if (leaks.length) fail(`credentials in a query string: ${leaks.join(", ")}`);
 await writeFile(join(out, "smoke.json"), JSON.stringify({ results, failures }, null, 2));
 for (const r of results) if (r.poster) console.log(`  ${r.viewport} ${r.poster} poster: ${r.width}×${r.height}, ${r.bytes} bytes`);
+for (const r of results) if (r.cachedYearSwitchMs !== undefined) console.log(`  ${r.viewport} cached year switch with the API held: ${r.cachedYearSwitchMs} ms`);
 if (failures.length) {
   console.error(`smoke: ${failures.length} failure(s)`);
   for (const f of failures) console.error(`  - ${f}`);

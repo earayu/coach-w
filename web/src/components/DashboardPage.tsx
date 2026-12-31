@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { DashboardError, type ApiError } from "../lib/api";
-import { galleryCards, posterCache } from "../lib/autoPoster";
+import { galleryCards, posterCache, scheduleIdle } from "../lib/autoPoster";
+import type { DashCache } from "../lib/dashCache";
 import { routesOf } from "../lib/geo";
 import { posterFileName } from "../lib/poster";
 import { sharePng } from "../lib/share";
@@ -20,13 +21,25 @@ interface Props {
   initialYear: Year;
   load: (year: Year, signal: AbortSignal) => Promise<Dashboard>;
   shareUrl?: string;
+  /** Per-year local copies shown at once and refreshed in the background (lib/dashCache.ts). */
+  cache?: DashCache;
+  /** A dashboard the app injected for `initialYear` ("all"), shown before any request returns. */
+  boot?: Dashboard | null;
 }
 
-export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
+export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }: Props) {
   const [year, setYear] = useState<Year>(initialYear);
-  const [data, setData] = useState<Dashboard | null>(null);
+  // first paint: the app's injected data, else the local copy, else the skeleton
+  const [first] = useState(() => {
+    if (boot && initialYear === "all") return { data: boot, raw: cache ? cache.write("all", boot) : JSON.stringify(boot) };
+    const hit = cache?.read(initialYear);
+    return hit ? { data: hit.data, raw: hit.raw } : null;
+  });
+  const [data, setData] = useState<Dashboard | null>(first?.data ?? null);
   const [error, setError] = useState<ApiError | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!first);
+  const firstLoad = useRef(true);
+  const prefetched = useRef(false);
   const [attempt, setAttempt] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [active, setActive] = useState(0);
@@ -41,21 +54,45 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
     setYear(y);
   }, []);
 
+  // stale-while-revalidate: show the local copy of this year at once, fetch quietly, and only
+  // re-render when the fresh answer differs
   useEffect(() => {
     const ctrl = new AbortController();
-    setLoading(true);
+    let shownRaw: string | null = null;
+    if (firstLoad.current && first) {
+      shownRaw = first.raw;
+    } else {
+      const hit = cache?.read(year);
+      if (hit) {
+        setData(hit.data);
+        shownRaw = hit.raw;
+      }
+    }
+    firstLoad.current = false;
+    setLoading(!shownRaw);
     setError(null);
     load(year, ctrl.signal)
       .then((d) => {
-        setData(d);
+        const raw = cache ? cache.write(year, d) : JSON.stringify(d);
+        if (raw !== shownRaw) {
+          setData(d);
+          setSelected((id) => (id && d.runs.some((r) => r.id === id) ? id : null));
+        }
         setError(null);
-        setSelected(null);
         // a year with no runs (an old link): fall back to all years
         if (year !== "all" && d.summary.run_count === 0 && d.years.length) changeYear("all");
+        else if (cache && !prefetched.current) {
+          prefetched.current = true;
+          prefetchYears((["all", ...d.years] as Year[]).filter((y) => y !== year && !cache.has(y)));
+        }
       })
       .catch((e: unknown) => {
         if ((e as Error).name === "AbortError") return;
-        setError(e instanceof DashboardError ? e.kind : "server");
+        const kind = e instanceof DashboardError ? e.kind : "server";
+        // offline or a server hiccup: keep showing the local copy, quietly
+        if (shownRaw && (kind === "network" || kind === "server")) return;
+        if (kind !== "network" && kind !== "server") cache?.remove(year);
+        setError(kind);
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
@@ -63,6 +100,26 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
     return () => ctrl.abort();
     // `load` is a fresh closure on every render of the parent; the page is keyed by who it loads
   }, [year, attempt]);
+
+  // after the first fresh answer, fill the other years in idle time so the first switch is instant too
+  const prefetchCtrl = useRef<AbortController | null>(null);
+  useEffect(() => () => prefetchCtrl.current?.abort(), []);
+  const prefetchYears = (years: Year[]) => {
+    if (!cache || !years.length) return;
+    const ctrl = new AbortController();
+    prefetchCtrl.current = ctrl;
+    const next = (i: number) => {
+      if (i >= years.length || ctrl.signal.aborted) return;
+      scheduleIdle(() => {
+        if (ctrl.signal.aborted) return;
+        load(years[i], ctrl.signal)
+          .then((d) => void cache.write(years[i], d))
+          .catch(() => undefined)
+          .finally(() => next(i + 1));
+      });
+    };
+    next(0);
+  };
 
   useEffect(() => {
     if (mode !== "public") return;

@@ -242,6 +242,11 @@ h1, h2, p { margin: 0; }
 .sk-map { height: 340px; }
 @keyframes sk { to { background-position: -200% 0; } }
 
+/* in the Coach W app: feel like a native screen (lib/appShell.ts) */
+html.in-app, html.in-app body { touch-action: pan-x pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* the posters stay long-pressable to save, as the hint under the gallery says */
+html.in-app .gallery-img { -webkit-touch-callout: default; }
+
 @media (min-width: 900px) {
   .page { padding: 24px 32px 40px; gap: 18px; }
   .hello h1 { font-size: 32px; }
