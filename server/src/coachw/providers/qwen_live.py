@@ -441,7 +441,8 @@ def _mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
     return rtc.AudioFrame(first.tobytes(), frame.sample_rate, 1, frame.samples_per_channel)
 
 
-def create_live_duplex(env: Mapping[str, str]) -> llm.DuplexRealtimeAdapter:
+def create_live_duplex(env: Mapping[str, str], *, voice: str = "") -> llm.DuplexRealtimeAdapter:
+    """`voice`: the coach's own voice (COCH-42); "" keeps `QWEN_LIVE_VOICE` / the default."""
     key = _get(env, "DASHSCOPE_API_KEY", "")
     if not key:
         raise ValueError("DASHSCOPE_API_KEY is required")
@@ -449,7 +450,7 @@ def create_live_duplex(env: Mapping[str, str]) -> llm.DuplexRealtimeAdapter:
         LiveDuplexModel(
             api_key=key,
             model=_get(env, "QWEN_LIVE_MODEL", LIVE_MODEL),
-            voice=_get(env, "QWEN_LIVE_VOICE", LIVE_VOICE),
+            voice=voice or _get(env, "QWEN_LIVE_VOICE", LIVE_VOICE),
             url=_get(env, "QWEN_LIVE_BASE_URL", DEFAULT_URL),
         )
     )

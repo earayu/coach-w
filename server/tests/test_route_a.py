@@ -19,6 +19,7 @@ from coachw.providers import (
     create_agent_session,
     default_provider,
     provider_catalog,
+    route_a_default,
     uses_v2_core,
 )
 from coachw.providers.dashscope_asr import STT
@@ -216,12 +217,17 @@ def test_a_healthy_sol_answers_alone():
 # -- the catalog ----------------------------------------------------------------------------------
 
 
-def test_route_a_is_the_default_deep_when_magpie_has_a_key():
-    assert default_provider(BOTH) == SOL
-    assert default_provider(DASH) == FAST
+def test_route_a_is_the_default_engine_deep_when_magpie_has_a_key():
+    # the runner's default is the warm coach (COCH-42); among the engines Route A comes first
+    assert default_provider(BOTH) == default_provider(DASH) == "warm"
+    assert route_a_default(BOTH) == SOL and route_a_default(DASH) == FAST
     assert default_provider(DASH | {"COACHW_PROVIDER": "qwen"}) == "qwen"
-    assert [p.id for p in provider_catalog(BOTH)][:3] == [SOL, FAST, "qwen"]
-    assert [p.id for p in provider_catalog(DASH)][:3] == [FAST, SOL, "qwen"]
+
+    def engines(env: dict[str, str]) -> list[str]:
+        return [p.id for p in provider_catalog(env) if p.experimental]
+
+    assert engines(BOTH)[:3] == [SOL, FAST, "qwen"]
+    assert engines(DASH)[:3] == [FAST, SOL, "qwen"]
 
 
 def test_runners_see_product_names_not_models_or_keys():

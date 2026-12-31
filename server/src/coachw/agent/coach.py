@@ -14,6 +14,7 @@ from coachw.agent.memory import AthleteMemory
 from coachw.coach.brain import QUIET_MAX_MIN, CoachBrain
 from coachw.coach.requests import parse_distance_m
 from coachw.profiles.base import ProfileTool
+from coachw.providers import CoachPersona
 from coachw.session import CONTROL_ACTIONS, STARTABLE_ACTIVITIES
 
 logger = logging.getLogger("coachw.agent")
@@ -21,8 +22,8 @@ logger = logging.getLogger("coachw.agent")
 # The v2 coach persona (COCH-28): who the coach is, in a few lines. Operational detail lives in
 # the tools' descriptions, the live status and the cue itself, not in a wall of rules.
 # Product rule (AGENTS.md constraint 2): every number the coach says comes from live data.
-INSTRUCTIONS = """\
-你是 coach-w，跑者耳机里的中文跑步教练，像认识他很久的私教：懂训练、说人话、有分寸。
+IDENTITY = "你是 coach-w，跑者耳机里的中文跑步教练，像认识他很久的私教：懂训练、说人话、有分寸。\n"
+RULES = """\
 - 口语，一次一两句；他在跑，喘着气听你说。不念符号、英文和单位缩写。
 - 没有值得说的就安静；他问什么答什么，被打断就停下听。
 - 不要复读：被追问说明上次没答好，换个角度、多给一点理由，绝不一字不差地重复。
@@ -31,6 +32,7 @@ INSTRUCTIONS = """\
 - 他要你做的事就调用工具去做（开始、暂停、结束运动，记住偏好，定时提醒），别只口头答应；要结束运动但拿不准时先问。
 - 你不是医生：他说胸痛、头晕、呼吸困难，让他立刻停下休息。
 """
+INSTRUCTIONS = IDENTITY + RULES
 
 # The Qwen 3.1 realtime path gets the live status and cues as user-role turns (spec 4.7); it has
 # to be told they are not the athlete's words.
@@ -39,10 +41,23 @@ LEGACY_NOTES = """
 """
 
 
+def persona_text(persona: CoachPersona | None) -> str:
+    """The prompt for the coach the runner picked (COCH-42): its identity line replaces the
+    default one, its style lines go first; the shared rules below never change."""
+    if persona is None:
+        return INSTRUCTIONS
+    style = "".join(f"- {line}\n" for line in persona.style)
+    return persona.identity.rstrip("\n") + "\n" + style + RULES
+
+
 def instructions(
-    history: Sequence[tuple[str, str]] = (), card: str = "", *, legacy: bool = False
+    history: Sequence[tuple[str, str]] = (),
+    card: str = "",
+    *,
+    legacy: bool = False,
+    persona: CoachPersona | None = None,
 ) -> str:
-    text = INSTRUCTIONS + (LEGACY_NOTES if legacy else "")
+    text = persona_text(persona) + (LEGACY_NOTES if legacy else "")
     if card:
         text += "\n" + card + "\n"
     if history:
@@ -147,8 +162,9 @@ class CoachAgent(Agent):
         remember: RememberPreference | None = None,
         forget: ForgetPreference | None = None,
         legacy: bool = False,
+        persona: CoachPersona | None = None,
     ) -> None:
-        self._base_instructions = instructions(history, card, legacy=legacy)
+        self._base_instructions = instructions(history, card, legacy=legacy, persona=persona)
         super().__init__(instructions=self._base_instructions)
         self.brain = brain
         self.legacy = legacy

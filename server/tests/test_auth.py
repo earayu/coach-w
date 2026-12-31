@@ -577,6 +577,34 @@ def test_delete_me_removes_everything_of_the_account_only(client, database):
     assert runs_in_dashboard(client, invite_headers(NEIGHBOUR, BOB)) == 5
 
 
+def test_delete_me_also_erases_the_voice_coachs_files(database, clock, apple, tmp_path):
+    from coachw.agent.memory import AthleteMemory
+    from coachw.agent.transcript import Transcript
+
+    c = TestClient(
+        create_app(
+            ApiSettings.from_env(ENV | {"COACHW_TRANSCRIPT_DIR": str(tmp_path)}),
+            clock=clock,
+            has_coach=Coaches(),
+            database=database,
+            apple_keys=AppleKeys(apple),
+        )
+    )
+    session = sign_in(c, invite_code=ALICE, athlete_id=OWNER)
+    mine = Transcript(tmp_path, room="r-owner", athlete_id=OWNER)
+    mine.add("user", "帮我记住我想跑半马")
+    theirs = Transcript(tmp_path, room="r-neighbour", athlete_id=NEIGHBOUR)
+    theirs.add("user", "今天轻松跑")
+    AthleteMemory(tmp_path, OWNER).note_feedback("加个按钮")
+
+    assert c.delete("/v1/me", headers=bearer(session)).status_code == 204
+    assert not mine.path.exists()
+    assert theirs.path.exists()
+    assert OWNER not in "".join(
+        p.read_text(encoding="utf-8") for p in (tmp_path / "feedback").glob("*.jsonl")
+    )
+
+
 def test_without_jwt_secret_sign_in_is_503_and_invites_still_work(database):
     env = {k: v for k, v in ENV.items() if k != "JWT_SECRET"}
     c = TestClient(create_app(ApiSettings.from_env(env), database=database))

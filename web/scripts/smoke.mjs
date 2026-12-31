@@ -19,6 +19,8 @@ const dist = join(root, "dist");
 const out = join(root, "artifacts");
 const INVITE = "smoke-invite-code";
 const ATHLETE = "3f2b8c1e-9a4d-4e7f-b6a1-0c5d2e8f9a7b";
+// a JWT-shaped access token for the Bearer check (the page reads only `sub`, never verifies it)
+const TOKEN = `${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.from('{"sub":"smoke-user"}').toString("base64url")}.c2ln`;
 const runs = makeRuns(112);
 const leaks = [];
 
@@ -31,17 +33,18 @@ function json(res, status, body) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
-  if (url.search.includes(INVITE) || url.search.includes(ATHLETE)) leaks.push(req.url);
+  if (url.search.includes(INVITE) || url.search.includes(ATHLETE) || req.url.includes(TOKEN)) leaks.push(req.url);
   const year = url.searchParams.get("year") === "all" || !url.searchParams.get("year") ? "all" : Number(url.searchParams.get("year"));
   if (url.pathname === "/v1/u/demo/dashboard") return json(res, 200, dashboardOf(runs, year));
   if (url.pathname === "/v1/u/empty/dashboard") return json(res, 200, dashboardOf([], year, { handle: "empty", display_name: "" }));
   if (url.pathname.startsWith("/v1/u/")) return json(res, 404, { detail: "Not Found" });
   if (url.pathname === "/v1/me/dashboard") {
-    if (req.headers["x-invite-code"] !== INVITE || req.headers["x-athlete-id"] !== ATHLETE) return json(res, 401, { detail: "no" });
+    const bearer = req.headers.authorization === `Bearer ${TOKEN}`;
+    if (!bearer && (req.headers["x-invite-code"] !== INVITE || req.headers["x-athlete-id"] !== ATHLETE)) return json(res, 401, { detail: "no" });
     return json(res, 200, dashboardOf(runs, year, { handle: "demo", display_name: "" }));
   }
   let file = null;
-  if (/^\/(u|app)(\/|$)/.test(url.pathname)) file = join(dist, "index.html");
+  if (/^\/(u|app)(\/|$)/.test(url.pathname) || url.pathname === "/privacy") file = join(dist, "index.html");
   else if (url.pathname.startsWith("/web-assets/")) {
     file = normalize(join(dist, url.pathname.slice("/web-assets/".length)));
     if (!file.startsWith(dist)) file = null;
@@ -271,6 +274,40 @@ try {
       await p2.goto(`${base}/app/dashboard`);
       await p2.waitForSelector(".hero .num");
       await p2.close();
+    });
+
+    await step("app page with a Bearer access token", async () => {
+      const p8 = await context.newPage();
+      p8.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p8.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      const auths = [];
+      p8.on("request", (r) => r.url().includes("/v1/me/dashboard") && auths.push(r.headers().authorization ?? ""));
+      await p8.addInitScript((t) => (window.__COACHW_AUTH__ = { accessToken: t }), TOKEN);
+      await p8.goto(`${base}/app/dashboard`);
+      await p8.waitForSelector(".hero .num");
+      if (!auths.length || !auths.every((a) => a === `Bearer ${TOKEN}`)) fail(`${vp.name}: dashboard not asked with the Bearer token`);
+      const kept = await p8.evaluate(() => ({ local: JSON.stringify({ ...localStorage }), href: location.href, bridge: typeof window.__COACHW_SET_AUTH__ }));
+      if (kept.local.includes(TOKEN) || kept.href.includes(TOKEN)) fail(`${vp.name}: access token leaked to localStorage or the address`);
+      if (kept.bridge !== "function") fail(`${vp.name}: window.__COACHW_SET_AUTH__ missing`);
+      await p8.close();
+    });
+
+    await step("privacy policy", async () => {
+      const p9 = await context.newPage();
+      p9.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p9.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      const res = await p9.goto(`${base}/privacy?lang=zh`);
+      if (res?.status() !== 200) fail(`${vp.name}: /privacy answered ${res?.status()}`);
+      await p9.getByRole("heading", { name: "隐私政策" }).waitFor();
+      const ov = await overflow(p9);
+      if (ov > 0) fail(`${vp.name}: /privacy horizontal overflow ${ov}px`);
+      for (const p of await textProblems(p9, ".privacy")) fail(`${vp.name} privacy: ${p}`);
+      await p9.screenshot({ path: join(out, `${vp.name}-privacy-zh.png`), fullPage: true });
+      await p9.getByRole("button", { name: "English" }).click();
+      await p9.getByRole("heading", { name: "Privacy Policy" }).waitFor();
+      await p9.screenshot({ path: join(out, `${vp.name}-privacy-en.png`), fullPage: true });
+      results.push({ viewport: vp.name, privacy: res?.status() });
+      await p9.close();
     });
 
     await step("app share bridge gets the poster PNG", async () => {

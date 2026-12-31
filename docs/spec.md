@@ -115,7 +115,7 @@ erDiagram
 - 双模鉴权（`api/deps.py`，唯一判断"是谁"的地方）：`/v1/me/*`、`/v1/session`、`/v1/providers`、`POST /v1/running-page/workouts` 先认 `Authorization: Bearer`（有这个头就必须有效，否则 401，不回退到邀请码），运动者取 token 用户那一行的 `athlete_id`，请求里带的任何 `athlete_id` / 邀请码都忽略；没有 Bearer 时照旧认邀请码 + `athlete_id`。Apple-only 账号没有邀请码，用邀请码访问它的 `athlete_id` 一律 403。
 - 语音分钟：认领过的账号沿用原邀请码的每日分钟（和旧 App 共用同一份账本与房间）；没有邀请码的账号用 `COACHW_ACCOUNT_DAILY_MINUTES`（默认 30）。
 - running_page 上传仍受 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 约束（11.1），新账号上传 403；普通账号的跑步同步入库另开一单决定。
-- 注销（App Store 审核指南 5.1.1(v)）：`DELETE /v1/me`，只接受 Bearer（邀请码 401），一个事务内删掉该用户的 `coach_memories`、`refresh_tokens`、`workouts` 和 `users` 行，只按这个 `user_id` 删；公开主页立刻 404；重复调用 204。服务端对话记录（`COACHW_TRANSCRIPT_DIR`，在 Agent 主机上按 `athlete_id` 存）和已经发布到 running_page 公开仓库的数据不在这次删除里，待后续处理。
+- 注销（App Store 审核指南 5.1.1(v)）：`DELETE /v1/me`，只接受 Bearer（邀请码 401），一个事务内删掉该用户的 `coach_memories`、`refresh_tokens`、`workouts` 和 `users` 行，只按这个 `user_id` 删；公开主页立刻 404；重复调用 204。COCH-42 起，token API 能看到对话记录目录（`COACHW_TRANSCRIPT_DIR` 设给 api 服务并挂上同一个 `transcripts` 卷）时，同时删掉这个 `athlete_id` 的会话记录文件、`memory/<athlete_id>.json` 和 `feedback/*.jsonl` 里属于他的行（`api/erase.py`，出错只记数量、不影响 204）；目前生产 compose 只给 agent 挂了这个卷，给 api 也挂上之前这一步不生效（待部署跟进）。已经发布到 running_page 公开仓库的数据不在这次删除里，待后续处理。
 
 **以后：**
 
@@ -158,8 +158,7 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 - **Qwen 绕行只留在 `qwen` 路径**：空转写打断（`TurnGuard`）、暂存用户音频等搬到 `providers/qwen_turns.py`，由 `providers.attach_workarounds` 只对 `qwen` 装上；v2 用原生工具调用。
 - **Route A 流水线**（`providers/route_a.py`）：ASR `qwen3-asr-flash-realtime`（DashScope 实时 WebSocket，`server_vad` 静音 500 ms，`providers/dashscope_asr.py`）+ Silero VAD（打断检测）→ 大脑 → 分句（`providers/sentences.py`：第一段到逗号且不少于 10 字就送出，之后按整句，单段最长有上限）→ 双工 TTS `qwen-audio-4-tts`、音色 `longanhuan_v4`（`providers/dashscope_tts.py`：连接池复用一个 WebSocket，每次回复一个 task；被打断时直接丢弃这条连接，晚到的旧音频不会播出；服务端欠着 `task-started`、已发文字的音频或 `task-finished` 时超过流的超时不吭声就按超时失败、丢弃连接并预热新连接，等大脑写下一句不算欠）。ASR 建连超时和传输层错误映射为 LiveKit 可重试的 `APITimeoutError` / `APIConnectionError`，断了会重连。
 - **两个提供方**：`v2_pipeline_sol`「深度教练」：大脑是 Magpie 的 `codex/gpt-6.2-sol`（低推理强度），用 `llm.FallbackAdapter` 兜底到极速大脑：单次尝试超时（`COACH_SOL_TIMEOUT_S`）、5xx、429、网络错误时这一轮立刻由极速大脑回答，后台探测恢复后切回。`v2_pipeline_fast`「极速教练」：DashScope `qwen4-35b-a3b`，关思考。配置了 `MAGPIE_API_KEY` 时默认深度教练，否则极速教练；`COACHW_PROVIDER` 可覆盖。`qwen`（Qwen Realtime）保留作 A/B。
-- **客户端零 Key、产品名**：所有模型 / ASR / TTS 密钥只在服务端环境变量里。`/v1/providers` 的 `label` 是面向跑者的名字（「深度教练」「极速教练」），不出现模型名、厂商名或环境变量名，`missing_env` 恒为空；服务端没配好的提供方在 `/v1/session` 返回 400。
-- 用户的提问照常由模型直接回答，必须调用工具或使用注入的状态。
+- **客户端零 Key、产品名**：所有模型 / ASR / TTS 密钥只在服务端环境变量里。`/v1/providers` 的 `label` 是面向跑者的名字（COCH-42 起是 4 位教练，见 4.2.3），不出现模型名、厂商名或环境变量名，`missing_env` 恒为空；服务端没配好的提供方在 `/v1/session` 返回 400。
 
 #### 4.2.2 跑者记忆与画像卡（COCH-28）
 
@@ -168,6 +167,26 @@ MetricsFrame ─▶ MetricsState（多窗口趋势）
 - **RunnerProfileCard**（`runner/card.py`、`agent/runner_context.py`）：会话开始时一条只读 SQL 取跑步汇总，加上记忆，生成不超过 300 字的【跑者画像】（总次数、近 7 天、距上次多久、常见心率区间、配速变化、伤病 / 目标 / 偏好），附在系统提示词后面；新跑者给"新跑者"兜底。取卡超时 3 秒或数据库出错时不带卡。日志只记条数。
 - **`get_history`** 先直接查 PostgreSQL 的跑步记录（最近 N 次或最近 N 天），没有用户或库、查询出错或 3 秒没结果时退回手机 RPC。同一跑者的记忆写入先锁住他的 `users` 行，新跑者并发的第一次写入也不会存成两条。
 - **用户交代的事**（`coach/requests.py`）：教练调用 `remember_request(text, every_minutes, every_km, lasting)` 记下来，`forget_request(id)` 取消（0 取消全部）。支持**按时间**（`every_minutes`，最短 30 秒）和**按距离**（`every_km`，最短 0.1 公里；模型未传 `every_km` 时也会从 `text` 里解析"每公里 / 每 500 米 / 每两公里"等表达）两种周期，最多 10 条。到时间或到距离（只算运动进行中、手表数据新鲜、用户真正开始运动后）由 brain 放出一条节点优先级的 cue；与公里分段同时到达的距离要求会合并进分段播报。所有要求都写进【运动状态】的"用户交代过：#1「…」"，不带周期的（"别叫我加油"）靠这条让模型照做。要求和口述的产品意见仍存在 `COACHW_TRANSCRIPT_DIR/memory/<athlete_id>.json` 和 `feedback/<日期>.jsonl`（`agent/memory.py`、`agent/feedback.py`），只存用户的原话。
+
+#### 4.2.3 「选跑步教练」人格体系（2027-01-01，维护者要求，COCH-42）
+
+跑者在 App 里选的是一位教练，不是一条技术线路。客户端看不到任何模型名、厂商名或"内测""对比"字样。
+
+- **单一真源**：`providers/__init__.py` 的同一张表。`COACH_SPECS` 是 4 位教练，每位是"人格 + 引擎 id + 音色"；`ENGINE_SPECS` 是它们跑在上面的引擎和开发对比线路（`experimental=True`）。没有第二套配置。
+
+  | id | 名字 | 引擎 | 风格 |
+  |---|---|---|---|
+  | `warm`（默认） | 林教练 · 温和私教 | `v2_pipeline_sol` | 沉稳温和、懂鼓励，结合近期跑量和心率给具体不焦虑的建议 |
+  | `strict` | 雷教练 · 硬核备赛 | `v2_pipeline_sol` | 盯配速和心率区间，直给间歇 / 阈值建议，干脆利落 |
+  | `buddy` | 小满 · 轻松跑友 | `v2_live_duplex`（Route B 全双工 + 后台顾问） | 夜跑搭子，随时插话打断，聊着天跑完 |
+  | `pacer` | 阿风 · 极速配速员 | `v2_pipeline_fast` | 开口最快、一句话，专注每公里节奏与呼吸 |
+
+- **人格只换第一行**：`agent/coach.py` 把提示词拆成 `IDENTITY`（一行身份）+ `RULES`（数字只来自实时数据、禁止估计、不复读、不是医生等）。选了教练时，身份行换成教练自己的，再加一两行风格，`RULES` 一字不改；每位教练的完整提示词不超过 450 字（测试断言）。没选教练（旧版 App 发的引擎 id）时提示词与之前完全相同。
+- **音色**：每位教练可用 `COACH_VOICE_<ID>`（如 `COACH_VOICE_STRICT`）单独设音色，Route A 进 TTS 的 `voice`，`buddy` 进 4-live 的 `voice`；没设时用引擎默认音色（`longanhuan_v4` / `yunshu`）。代码里不写死未实测的音色名：4-live 遇到不认识的音色会直接 1011 断开（见 `qwen_live.py`），所以各教练的音色等在 DashScope 控制台试听确认后再在 `.env` 里设（待验证）。
+- **一次选择怎么到 Agent**：`POST /v1/session` 收到教练 id 时，`SessionMeta.voice_provider` 写它的引擎 id、新字段 `coach_id` 写教练 id（可缺省）；比教练更早的 Agent 只看 `voice_provider`，照样跑起来。Agent 的 `worker.resolve_coach` 取 `coach_id`，否则取 `voice_provider`，都没有就用服务端默认（`COACHW_PROVIDER`，默认 `warm`），再据此选引擎、人格（`persona_of`）和音色（`coach_voice`）；v2 内核、状态进 instructions、后台顾问、Qwen 绕行都按引擎判断。
+- **列表与兼容**：`POST /v1/providers` 默认只返回 4 位教练（`id`、`label`、`title`、`detail`、`tagline`、`kind`、`configured`、`is_default`，另有恒为空的 `missing_env`），`default_provider` 是 `warm`；服务端设 `COACHW_SHOW_EXPERIMENTAL_PROVIDERS=1`、或请求体 `experimental: true`、或 `?experimental=1` 时才附上引擎和开发对比项（`qwen`、`v2_live_omni`、`openrouter`、`openai`、`gemini`、`xai` 等）。`POST /v1/session` 同时接受教练 id 和 Build 16/17/18 发的旧 id（`v2_pipeline_sol`、`v2_pipeline_fast`、`v2_live_duplex`、`v2_live_omni`、`qwen`），旧 id 原样跑原来的引擎、不加人格。`COACHW_PROVIDERS` 只限制实验项；它点名了某位教练时，教练也只留点名的。
+- **门禁**：`server/tests/test_coach_personas.py`（秒级、无网络无模型）断言默认列表里 `title` / `label` / `detail` / `tagline` 不出现 `qwen`、`gpt`、`claude`、`opus`、`sol`、`magpie`、`dashscope`、`openai`、`gemini`、`grok`、`内测`、`实验`、`对比`，并覆盖 `configured` 随 Key、4 位教练的 `SessionMeta` 与 `resolve_coach`、人格提示词互不相同且共用 `RULES`、旧 id 兼容、音色到达 TTS / 4-live。
+- 用户的提问照常由模型直接回答，必须调用工具或使用注入的状态。
 
 ### 4.3 Director：一次运动的时间线
 
@@ -679,10 +698,12 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 
 - **两个页面**：公开主页 `/u/{handle}`（免登录，调 `GET /v1/u/{handle}/dashboard`；404、不合法的 handle 都显示同一句"该跑步主页未公开或不存在"，不合法的 handle 连请求都不发）；App 内嵌页 `/app/dashboard`（P1.3 的 iOS WebView 加载，调 `GET /v1/me/dashboard`）。两页共用同一套组件，年份用 `?year=YYYY`（只在公开页写回地址栏）。
 - **凭证不进 query string**（防日志、Referer）：App 在页面加载前注入 `window.__COACHW_AUTH__ = { inviteCode, athleteId }`（之后注入时再派发 `coachw:auth` 事件），或用 URL 片段 `#invite=…&athlete=…`（片段不发给服务器，读完立刻 `history.replaceState` 清掉）；读到后存进 `sessionStorage`，同一 WebView 刷新还能用。请求只用 `X-Invite-Code` / `X-Athlete-Id` 头，`credentials: omit`，页面 `<meta name="referrer" content="no-referrer">`。没有凭证时显示"请在 Coach W App 内打开"，不报错。
+- **Bearer 鉴权**（2027-01-01，COCH-42，与 iOS P2.1b 对齐）：`window.__COACHW_AUTH__` 也可以是 `{ accessToken, athleteId? }`（Sign in with Apple 的 access token），这时请求只带 `Authorization: Bearer <accessToken>`，不再带邀请码头；旧的 `{ inviteCode, athleteId }` 照旧。App 在后台静默刷新 token 后调用 `window.__COACHW_SET_AUTH__(next)`（页面加载前就装好；传 `null` 表示退出），之后的请求立刻用新 token，同一个人不重载、不重挂页面；传入无效值返回 `false` 并保留当前凭证。access token 只在内存和 `sessionStorage` 里：不从 URL 片段读取（片段里出现 `token` / `access_token` / `accessToken` 会被清掉并忽略），不进 `localStorage`，不打日志。本机缓存按"是谁"隔离（`auth.identityOf`）：登录账号用 token 里的 `sub`（不验签，只作缓存键）即 `u:<user_id>`，否则用 `athlete_id`（与旧缓存键相同）；换了人清掉之前那人的副本，退出清掉全部副本。
+- **隐私政策页 `/privacy`**（2027-01-01，COCH-42，App Store 审核需要）：静态中英双语页面（按浏览器语言默认，可切换，`?lang=en|zh` 指定），不调任何接口；说明 HealthKit 只读跑步数据同步、主页默认不公开、展示路线隐去起终点 200 米、语音实时识别不存录音、对话文字记录的用途、日志不含心率 / 坐标 / 对话、App 内一键永久注销（`DELETE /v1/me`）。Caddy 只接精确的 `/privacy`（`/privacy/x` 仍到 LiveKit）。注销会删对话记录这一句依赖 api 服务能看到 `COACHW_TRANSCRIPT_DIR`（见 3.1 注销），部署跟进前不完全成立。
 - **只做跑步、手机优先**：390×844 竖屏是第一目标（无横向滚动，按钮 ≥ 36 px），桌面 1280×800 自适应。不做 GitHub / 博客链接、配置文案、宽表格。模块：年份切换 + 总距离与 6 个指标卡（次数、活跃天数、平均配速 `M'SS"`、平均心率、最长单次、最热月份）；轨迹地图；打卡热力图（周一开头，手机上横向滑动、默认滚到最近一周，点格子看当天公里数和次数）；月度跑量柱状图；路线海报墙（每次室外跑一张发光路线卡，点开生成单次海报）；跑步卡片列表（全部 / 室外 / 室内筛选，点一下在地图上高亮并显示单次指标）。
 - **地图不用底图**：解码服务端已裁剪的 `summary_polyline`（Google polyline 精度 5），Web 墨卡托投影后画在自绘的暗色网格画布上（叠加发光，选中的路线橙色高亮并标起终点）。不依赖任何地图服务和 API Key，中国内地和海外打开一样快，不会有加载失败的灰色瓦片；没有底图也就没有 WGS-84 → GCJ-02 偏移问题。路线按地点分组（中心相距 40 公里内算一组），默认显示跑得最多的一组，出差的路线在"区域 2"里，不会把常跑的城市缩成一个点。单指横向拖动平移（竖向留给页面滚动），双指缩放，鼠标拖动和滚轮，另有放大 / 缩小 / 全部按钮。室内跑和裁剪后没有路线的跑步不画，地图上写明。
 - **分享海报**：浏览器里用 Canvas 画 360×640 的版面，按 3 倍输出 1080×1920 PNG（测试也覆盖 2 倍）。两种：年度 / 总计（主要区域的全部路线、总公里数、6 个指标、年度热力图或最近 24 个月柱状图、`Coach W` 落款，公开页带主页地址）和单次（发光路线、距离、配速、时长、心率、爬升；室内跑画一条脉搏线）。只用解码后的折线和数字，不加载任何图片或字体，画布不会被跨域污染，`toBlob` 一定可用；只画服务端已裁剪的折线，不含 `athlete_id`，文件名只有日期或年份。弹窗预览后"保存 / 分享图片"：支持 `navigator.share({ files })` 时调起系统分享，否则下载，并提示长按图片保存。公开页有"复制主页链接"。
-- **托管**：Vite 构建成静态文件（`base` 为 `/web-assets/`），`web/Dockerfile` 两阶段把它打进 `caddy:2.11.9` 镜像的 `/srv/web`，compose 的 caddy 服务改为构建这个镜像。服务器上不跑 Node，内存增量只是 Caddy 读几个小文件。Caddy 只新接三个前缀：`/u/*`、`/app/*` → `index.html`（`no-cache`），`/web-assets/*` → 静态文件（带哈希的 `assets/` 缓存一年 `immutable`）；`/v1/*` 仍到 token API，`/`、`/rtc`、`/twirp` 等其余路径仍到 LiveKit，iOS 现网语音不受影响。`deploy/check-caddy.sh` 在构建好的镜像里校验 Caddyfile 并逐条请求这些路由（CI 跑）。
+- **托管**：Vite 构建成静态文件（`base` 为 `/web-assets/`），`web/Dockerfile` 两阶段把它打进 `caddy:2.11.9` 镜像的 `/srv/web`，compose 的 caddy 服务改为构建这个镜像。服务器上不跑 Node，内存增量只是 Caddy 读几个小文件。Caddy 只新接三个前缀：`/u/*`、`/app/*`（COCH-42 起还有精确的 `/privacy`）→ `index.html`（`no-cache`），`/web-assets/*` → 静态文件（带哈希的 `assets/` 缓存一年 `immutable`）；`/v1/*` 仍到 token API，`/`、`/rtc`、`/twirp` 等其余路径仍到 LiveKit，iOS 现网语音不受影响。`deploy/check-caddy.sh` 在构建好的镜像里校验 Caddyfile 并逐条请求这些路由（CI 跑）。
 - **情绪价值与零点击海报**（2027-01-01，维护者要求，COCH-34）：无成本的事不让用户点。数据一到，页面在空闲时间（`requestIdleCallback`，一次只画一张 1080×1920，不挡首屏和地图）自动画好"我的跑步海报"画廊，可横向滑动：① 年度 / 总计高光，② 选中的那次（没选时是最近一次），③ 最远的一次（与 ② 相同时换成 3 公里以上配速最快的一次）。海报按内容缓存（`web/src/lib/autoPoster.ts`），切年份或点选跑步只重画变了的那张；点地图、列表或路线卡片都会把 ② 换成那次跑步。唯一的按钮是"一键分享 / 保存海报"（同上面的三级分享通道），选中跑步的详情里是"分享这次跑步的海报"，原来的生成按钮和弹窗删掉了。文案在 `web/src/lib/story.ts`，全部由真实数字算出、不编造：总里程换算成全马个数（< 42 km、42–200、200–1000、≥ 1000 km 四档，≥ 1000 km 只在年度里说"这一年"）、副标题（活跃天数）、最多 3 个高光胶囊（最长一次达到十公里 / 半马 / 全马、最热月份、晨跑 05–08 点或夜跑 20–23 点占 3 次以上跑步的 40% 以上、连续天数 ≥ 3、活跃天数）、每张海报底部一句不超过 20 字、不含英文的短句、单次海报右上角的里程碑徽章（海报上不画 emoji，CI 无 emoji 字体）；空状态是"你的第一条荧光轨迹正在路上"。
 - **App 内秒开与原生手感**（2027-01-01，维护者真机 Build 16 反馈，COCH-34）：App 内嵌页把每个年份的 `/v1/me/dashboard` 存进 `localStorage`（`coachw.dash.v1.<athlete_id>.<year>`，`web/src/lib/dashCache.ts`）。打开页面或切年份时先画本地副本，同时后台请求最新数据，内容有变才重绘（stale-while-revalidate）；第一次拿到最新数据后，在空闲时间把其他年份也取好，第一次切年份也能直接出。断网或服务器出错时不打扰，继续显示本地副本；401 / 403 / 404 删掉该年份的副本并照常提示。只存本人在本机的数据：别的运动者在同一 WebView 登录时清掉之前那人的副本，超过 30 天的副本丢弃，存储满了只留最新一份。App 可以用 `WKUserScript` 注入 `window.__COACHW_BOOT_DATA__`（和 `/v1/me/dashboard?year=all` 同结构），首屏直接用它画，不等第一个请求；它只属于页面打开时登录的那个人。公开页不缓存。viewport 加 `maximum-scale=1.0, user-scalable=no`；`/app/*` 给 `<html>` 加 `in-app`：`touch-action: pan-x pan-y`（禁双指和双击缩放，保留页面滚动、海报横滑和地图自己的手势）、`user-select: none`、`-webkit-touch-callout: none`，并取消 Safari 的 `gesturestart` / `gesturechange`；海报图片保留长按保存。
 - **测试**：`web/test/`（Vitest）：polyline 解码（Google 官方样例、截断、往返）、配速 / 时长格式、凭证从片段读取后清除与注入优先、API 错误映射（404 / 401 / 403 / 网络）、空数据 / 室内跑 / 404 / 无凭证页面、地点分组与点选、热力图日历、各种海报（含短句和徽章）导出有效的 1080×1920 PNG（`@napi-rs/canvas`）且文字不重叠；`story.test.ts` 覆盖文案档位与边界（0 跑、1 跑、十公里 / 半马 / 全马、112 跑样例），`autoPoster.test.ts` 覆盖画廊选卡、空闲排队、按内容缓存只重画变化的海报、失败重试。`npm run smoke`（Playwright Chromium）：按 Caddy 的路由起静态服务和假 API（`scripts/fixture.mjs` 合成 112 次跑步，路线是编的），在 390×844 和 1280×800 下走公开页、切年份、点列表和地图、不点任何按钮就等到画廊里三张有效的 1080×1920 海报（并检查页面上没有"生成"按钮、故事和高光胶囊、故事 / 海报 / 指标区域的文字互不重叠）、手机上滑动画廊、切年份后年度海报重画、点列表和路线卡片后 ② 换成那次跑步、总计海报、室内筛选、App 页（片段凭证被清掉、注入凭证、"一键分享 / 保存海报"把 PNG 交给 `coachwShare`）、无凭证、404、空数据，要求 0 console error、0 未捕获异常、0 横向溢出、没有凭证出现在 query string，海报是有效 PNG。

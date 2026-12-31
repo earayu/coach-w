@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from livekit.agents import AgentSession, llm
 from livekit.plugins import openai, silero
@@ -119,8 +119,11 @@ def with_fallback(primary: llm.LLM, backup: llm.LLM, *, timeout_s: float) -> llm
     return llm.FallbackAdapter([primary, backup], attempt_timeout=timeout_s, max_retry_per_llm=0)
 
 
-def create_route_a_session(env: Mapping[str, str], *, deep: bool) -> AgentSession:
+def create_route_a_session(env: Mapping[str, str], *, deep: bool, voice: str = "") -> AgentSession:
+    """`voice`: the coach's own TTS voice (COCH-42); "" keeps `COACH_TTS_VOICE` / the default."""
     s = RouteASettings.from_env(env)
+    if voice:
+        s = replace(s, tts=replace(s.tts, voice=voice))
     return AgentSession(
         vad=silero.VAD.load(min_silence_duration=s.vad_silence_ms / 1000),
         stt=dashscope_asr.STT(s.asr),

@@ -1,8 +1,9 @@
-// Which page an address is. Caddy only sends /u/* and /app/* here (deploy/Caddyfile).
+// Which page an address is. Caddy only sends /u/*, /app/* and /privacy here (deploy/Caddyfile).
 
 export type Page =
   | { kind: "public"; handle: string }
   | { kind: "app" }
+  | { kind: "privacy" }
   | { kind: "unknown" };
 
 const HANDLE = /^[a-z0-9][a-z0-9_-]{1,29}$/;
@@ -20,6 +21,7 @@ export function pageOf(pathname: string): Page {
     return { kind: "public", handle: HANDLE.test(handle) ? handle : "" };
   }
   if (parts[0] === "app") return { kind: "app" };
+  if (parts[0] === "privacy" && parts.length === 1) return { kind: "privacy" };
   return { kind: "unknown" };
 }
 

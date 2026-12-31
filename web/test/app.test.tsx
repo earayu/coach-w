@@ -2,6 +2,7 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { installAuthBridge } from "../src/lib/auth";
 import { createPosterCache, setPosterCache } from "../src/lib/autoPoster";
 import { pageOf, yearFromSearch } from "../src/route";
 
@@ -283,5 +284,93 @@ describe("instant open in the app", () => {
     const key = Object.keys(window.localStorage).find((k) => k.endsWith(".2026"))!;
     expect(JSON.parse(window.localStorage.getItem(key)!).data.summary.total_distance_km).toBe(50.5);
     expect(heroKm()).toBe("50.5");
+  });
+
+  it("uses a refreshed access token at once, without reloading or dropping the page", async () => {
+    const tok = (sub: string, n: number) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ sub, n })).replace(/=+$/, "")}.sig`;
+    installAuthBridge();
+    window.__COACHW_AUTH__ = { accessToken: tok("user-a", 1) };
+    const calls: { url: string; auth: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init: RequestInit) => {
+        calls.push({ url, auth: (init.headers as Record<string, string>).Authorization });
+        // only "all" answers: other years stay uncached, so picking one asks the server again
+        if (!url.includes("year=all")) return new Promise<Response>(() => {});
+        return Promise.resolve(new Response(JSON.stringify({ ...dash(42.0), years: [2026, 2025] }), { status: 200 }));
+      }),
+    );
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("42.0");
+    expect(calls[0].auth).toBe(`Bearer ${tok("user-a", 1)}`);
+
+    await act(async () => {
+      expect(window.__COACHW_SET_AUTH__!({ accessToken: tok("user-a", 2) })).toBe(true);
+    });
+    await settle();
+    expect(heroKm()).toBe("42.0"); // same person: the page stays as it is
+
+    const chip = [...root.querySelectorAll("button")].find((b) => b.textContent === "2025")!;
+    const before = calls.length;
+    await act(async () => chip.click());
+    await settle();
+    const picked = calls.slice(before).filter((c) => c.url.includes("year=2025"));
+    expect(picked.length).toBeGreaterThan(0);
+    expect(picked.every((c) => c.auth === `Bearer ${tok("user-a", 2)}`)).toBe(true);
+  });
+
+  it("never shows one account's runs to the next one on this phone", async () => {
+    const tok = (sub: string) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ sub })).replace(/=+$/, "")}.sig`;
+    installAuthBridge();
+    window.__COACHW_AUTH__ = { accessToken: tok("user-a") };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(dash(77.7)), { status: 200 })));
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("77.7");
+
+    // another account signs in: nothing of the first one is shown while its page loads
+    const req = pending();
+    vi.stubGlobal("fetch", vi.fn(() => req.p));
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: tok("user-b") });
+    });
+    await settle();
+    expect(heroKm()).not.toBe("77.7");
+    req.resolve(new Response(JSON.stringify(dash(11.1)), { status: 200 }));
+    await settle();
+    expect(heroKm()).toBe("11.1");
+
+    // sign-out: the page asks for credentials and the local copies are gone
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!(null);
+    });
+    await settle();
+    expect(heroKm()).toBeUndefined();
+    expect(Object.keys(window.localStorage).filter((k) => k.startsWith("coachw.dash."))).toEqual([]);
+  });
+});
+
+describe("privacy policy", () => {
+  it("is its own page, in the phone's language and switchable", async () => {
+    const { PRIVACY, initialLang } = await import("../src/components/PrivacyPage");
+    expect(initialLang("", ["zh-CN", "en"])).toBe("zh");
+    expect(initialLang("", ["en-AU"])).toBe("en");
+    expect(initialLang("", ["ja-JP"])).toBe("zh");
+    expect(initialLang("?lang=en", ["zh-CN"])).toBe("en");
+    vi.spyOn(navigator, "languages", "get").mockReturnValue(["zh-CN"]);
+    vi.stubGlobal("fetch", vi.fn());
+    expect(pageOf("/privacy")).toEqual({ kind: "privacy" });
+    expect(pageOf("/privacy/x")).toEqual({ kind: "unknown" });
+    await mount("/privacy");
+    expect(root.querySelector("h1")?.textContent).toBe("隐私政策");
+    for (const words of ["HealthKit", "200 米", "注销", "默认不公开", "不保存录音"]) expect(root.textContent).toContain(words);
+    expect(fetch).not.toHaveBeenCalled(); // a static page: nothing to ask the API
+    const english = [...root.querySelectorAll("button")].find((b) => b.textContent === "English")!;
+    await act(async () => english.click());
+    expect(root.querySelector("h1")?.textContent).toBe("Privacy Policy");
+    expect(root.textContent).toContain("200 m");
+    expect(PRIVACY.zh.sections.length).toBe(PRIVACY.en.sections.length);
+    render(null, root);
+    await mount("/privacy?lang=en");
+    expect(root.querySelector("h1")?.textContent).toBe("Privacy Policy");
   });
 });
