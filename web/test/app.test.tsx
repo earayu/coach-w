@@ -487,7 +487,7 @@ describe("App Store pages and the way in (COCH-49)", () => {
     vi.stubGlobal("fetch", vi.fn());
     await mount("/terms");
     expect(root.querySelector("h1")?.textContent).toBe("服务条款");
-    for (const words of ["永久免费", "自动续期", "24 小时", "Apple ID", "订阅", "reportaproblem.apple.com", "注销账号", "恢复购买"]) {
+    for (const words of ["永久免费", "自动续期", "24 小时", "Apple ID", "订阅", "reportaproblem.apple.com", "注销账号", "恢复购买", "请先登录原 Coach W 账号"]) {
       expect(root.textContent).toContain(words);
     }
     const privacy = [...root.querySelectorAll("a")].find((a) => a.textContent === "隐私政策" && a.closest(".privacy-card"));
@@ -509,7 +509,7 @@ describe("App Store pages and the way in (COCH-49)", () => {
     await mount("/support");
     expect(root.querySelector("h1")?.textContent).toBe("技术支持");
     expect(root.querySelectorAll(".faq").length).toBe(5);
-    for (const words of ["Apple 健康", "200 米", "公开我的跑步主页", "换教练", "恢复购买", "注销账号"]) expect(root.textContent).toContain(words);
+    for (const words of ["Apple 健康", "200 米", "公开我的跑步主页", "换教练", "恢复购买", "注销账号", "请先登录原 Coach W 账号"]) expect(root.textContent).toContain(words);
     expect(root.querySelector<HTMLAnchorElement>(".contact-btn")?.href).toContain(`mailto:${SUPPORT_EMAIL}`);
     expect(SUPPORT.en.faqs.map((f) => f.id)).toEqual(SUPPORT.zh.faqs.map((f) => f.id));
     render(null, root);
@@ -523,11 +523,53 @@ describe("App Store pages and the way in (COCH-49)", () => {
     await mount("/download");
     expect(root.querySelector("h1")?.textContent).toBe("跑过的每一步，都值得被好好看见");
     expect(root.querySelectorAll(".dl-feature").length).toBe(3);
-    expect(root.textContent).toContain("即将登陆 App Store");
+    // whatever lib/site.ts holds: a live link once APP_STORE_URL is set, "coming soon" before
+    const { APP_STORE_URL } = await import("../src/lib/site");
+    const store = root.querySelector("[data-testid=app-store]")!;
+    expect(store.getAttribute("data-state")).toBe(APP_STORE_URL ? "live" : "soon");
+    expect(store.textContent).toBe(APP_STORE_URL ? "前往 App Store 下载" : "即将登陆 App Store");
     expect(root.querySelector("[data-testid=testflight]")?.getAttribute("href")).toMatch(/^(https:\/\/testflight\.apple\.com\/|mailto:)/);
     const nav = [...root.querySelectorAll(".doc-nav a")].map((a) => a.getAttribute("href"));
     expect(nav).toEqual(["/download?lang=zh", "/privacy?lang=zh", "/terms?lang=zh", "/support?lang=zh"]);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows a coming-soon badge or a live App Store link, and a TestFlight link or an invite mail", async () => {
+    const { DOWNLOAD, StoreCtas } = await import("../src/components/DownloadPage");
+    const { SUPPORT_EMAIL } = await import("../src/lib/site");
+    const show = async (appStoreUrl: string, testflightUrl: string) => {
+      render(null, root);
+      await act(async () => render(<StoreCtas copy={DOWNLOAD.zh} appStoreUrl={appStoreUrl} testflightUrl={testflightUrl} />, root));
+      return { store: root.querySelector("[data-testid=app-store]")!, tf: root.querySelector("[data-testid=testflight]")! };
+    };
+    let { store, tf } = await show("", "");
+    expect(store.tagName).toBe("SPAN");
+    expect(store.textContent).toBe("即将登陆 App Store");
+    expect(tf.getAttribute("href")).toContain(`mailto:${SUPPORT_EMAIL}`);
+    expect(tf.classList.contains("primary")).toBe(true);
+    ({ store, tf } = await show("https://apps.apple.com/app/id1", "https://testflight.apple.com/join/abc"));
+    expect(store.tagName).toBe("A");
+    expect(store.getAttribute("href")).toBe("https://apps.apple.com/app/id1");
+    expect(store.textContent).toBe("前往 App Store 下载");
+    expect(tf.getAttribute("href")).toBe("https://testflight.apple.com/join/abc");
+    expect(tf.classList.contains("primary")).toBe(false);
+  });
+
+  it("keeps a language picked by hand in the address, with other params and the hash", async () => {
+    const { urlWithLang } = await import("../src/components/DocShell");
+    expect(urlWithLang("https://x/terms?lang=zh&a=1#refund", "en")).toBe("/terms?lang=en&a=1#refund");
+    expect(urlWithLang("https://x/support", "zh")).toBe("/support?lang=zh");
+    vi.spyOn(navigator, "languages", "get").mockReturnValue(["zh-CN"]);
+    vi.stubGlobal("fetch", vi.fn());
+    await mount("/terms?lang=zh&from=app#refund");
+    await click("English");
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe("/terms?lang=en&from=app#refund");
+    // a refresh reads the address again and stays in English
+    render(null, root);
+    await mount(window.location.pathname + window.location.search + window.location.hash);
+    expect(root.querySelector("h1")?.textContent).toBe("Terms of Service");
+    await click("中文");
+    expect(window.location.search).toBe("?lang=zh&from=app");
   });
 
   it("puts the growth card at the very bottom of a public page, never on the in-app page", async () => {

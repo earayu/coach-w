@@ -23,11 +23,14 @@ for _ in $(seq 1 50); do
 done
 
 fail=0
-check() { # path, expected status, [text the body or headers must contain]
+# Responses are read from here-strings, never piped: a pipe into `head` or `grep -q` stops reading
+# early, and under pipefail the writer's SIGPIPE on a body over 64 KB (the JS bundle) fails the check.
+# `check_head` asks for headers only (HEAD), for large files whose body does not matter.
+check() { # path, expected status, [text the body or headers must contain], [curl flag]
   local out status
-  out="$(curl -s -i "$base$1")"
-  status="$(printf '%s' "$out" | head -1 | awk '{print $2}')"
-  if [ "$status" != "$2" ] || { [ -n "${3:-}" ] && ! printf '%s' "$out" | grep -qi -- "$3"; }; then
+  out="$(curl -s "${4:--i}" "$base$1")"
+  read -r _ status _ <<< "$out"
+  if [ "$status" != "$2" ] || { [ -n "${3:-}" ] && ! grep -Fiq -- "$3" <<< "$out"; }; then
     echo "FAIL $1: status $status, want $2${3:+ with \"$3\"}"
     fail=1
   else
@@ -43,8 +46,9 @@ check /terms 200 '<div id="app">'     # App Store terms of service (COCH-49)
 check /support 200 '<div id="app">'   # App Store support URL (COCH-49)
 check /download 200 'og:title'        # landing page with its share meta (COCH-49)
 check /terms?lang=en 200 'cache-control: no-cache'
-asset="$(curl -s "$base/u/demo" | grep -o '/web-assets/assets/[^"]*\.js' | head -1)"
-check "$asset" 200 'immutable'
+page="$(curl -s "$base/u/demo")"
+asset="$(grep -o '/web-assets/assets/[^"]*\.js' <<< "$page" | sed -n '1p')"
+check "$asset" 200 'immutable' -I   # headers only: the bundle is over 64 KB
 check /web-assets/assets/missing.js 404
 check /v1/me/dashboard 502   # → token API (127.0.0.1:8000)
 check / 502                  # → LiveKit (127.0.0.1:7880)
@@ -56,4 +60,7 @@ check /terms/foo 502         # likewise /terms, /support and /download
 check /support/x 502
 check /download/ios 502
 check /downloads 502
+check /TERMS 502               # matching is case-sensitive: index.html would say "page not found"
+check /Privacy 502
+check /U/demo 502
 exit "$fail"

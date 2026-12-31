@@ -57,7 +57,7 @@ export const SUPPORT: Record<Lang, Copy> = {
         q: "如何切换跑步教练？如何恢复购买？",
         a: [
           "换教练：在「AI 教练」页点左上角的「换教练」，在林教练、雷教练、小满、阿风中挑一位，下次接通时生效。",
-          "恢复购买：换手机或重装 App 后，进入「设置」→「会员与语音额度」，点「恢复购买」，用购买时的同一个 Apple ID 即可找回 Pro。",
+          "恢复购买：Pro 跟着购买时的 Coach W 账号走。换手机或重装 App 后，请先登录原 Coach W 账号，再进入「设置」→「会员与语音额度」，用原购买时的 Apple ID 点「恢复购买」。",
           "取消订阅：在 iPhone「设置」→ 你的 Apple ID →「订阅」里关闭 Coach W Pro 的自动续订，至少在到期前 24 小时操作。",
         ],
       },
@@ -110,7 +110,7 @@ export const SUPPORT: Record<Lang, Copy> = {
         q: "How do I switch coaches, or restore my purchase?",
         a: [
           "Switch coach: on the AI Coach tab (「AI 教练」), tap Switch coach (「换教练」) at the top left and pick one of the four coaches. The new coach joins your next session.",
-          "Restore purchase: on a new phone or after reinstalling, go to Settings → Membership & voice minutes (「会员与语音额度」) and tap Restore Purchases (「恢复购买」) with the Apple ID you bought Pro with.",
+          "Restore purchase: Pro belongs to the Coach W account it was bought with. On a new phone or after reinstalling, sign in with that original Coach W account first, then go to Settings → Membership & voice minutes (「会员与语音额度」) and tap Restore Purchases (「恢复购买」) with the Apple ID used for the purchase.",
           "Cancel: in iPhone Settings → your Apple ID → Subscriptions, turn off auto-renew for Coach W Pro at least 24 hours before it renews.",
         ],
       },

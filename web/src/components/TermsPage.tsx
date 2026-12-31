@@ -43,7 +43,7 @@ export const TERMS: Record<Lang, Copy> = {
           "确认购买时，费用从你的 Apple ID 账户扣除。",
           "订阅会自动续期：除非你在当前订阅期结束前至少 24 小时关闭自动续订，否则 Apple 会在当前期结束前 24 小时内按同样的周期和价格扣费续订。",
           "管理或取消：打开 iPhone「设置」→ 点你的 Apple ID 名字 →「订阅」→ Coach W Pro，关闭自动续订。取消后，当前已付费的订阅期内 Pro 仍然有效，到期后不再扣费。",
-          "换了手机或重装 App：在「设置」→「会员与语音额度」里点「恢复购买」，用同一个 Apple ID 即可找回会员。",
+          "换了手机或重装 App：Pro 跟着购买时的 Coach W 账号走。请先登录原 Coach W 账号，再在「设置」→「会员与语音额度」里用原购买时的 Apple ID 点「恢复购买」。",
         ],
       },
       {
@@ -108,7 +108,7 @@ export const TERMS: Record<Lang, Copy> = {
           "Payment is charged to your Apple ID account at confirmation of purchase.",
           "The subscription renews automatically unless auto-renew is turned off at least 24 hours before the end of the current period. Your account is charged for renewal, at the same length and price, within 24 hours before the end of the current period.",
           "To manage or cancel: open iPhone Settings → tap your Apple ID name → Subscriptions → Coach W Pro, and turn off auto-renew. After cancelling, Pro stays active until the end of the period you paid for and is not charged again.",
-          "New phone or reinstalled app: tap Restore Purchases (「恢复购买」) in Settings → Membership & voice minutes (「会员与语音额度」) with the same Apple ID.",
+          "New phone or reinstalled app: Pro belongs to the Coach W account it was bought with. Sign in with that original Coach W account first, then tap Restore Purchases (「恢复购买」) in Settings → Membership & voice minutes (「会员与语音额度」) with the Apple ID used for the purchase.",
         ],
       },
       {

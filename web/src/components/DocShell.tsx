@@ -2,11 +2,23 @@
 // switch and the links between them. No request, no credentials: anyone, App Review included, can read them.
 
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useState } from "preact/hooks";
 import { initialLang, type Lang } from "../lib/site";
 
+/** The address with `?lang=` set to `lang`, other query params and the hash kept. */
+export function urlWithLang(href: string, lang: Lang): string {
+  const url = new URL(href);
+  url.searchParams.set("lang", lang);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 export function useLang(titles: Record<Lang, string>): [Lang, (l: Lang) => void] {
-  const [lang, setLang] = useState<Lang>(() => initialLang(window.location.search, navigator.languages ?? [navigator.language]));
+  const [lang, setLangState] = useState<Lang>(() => initialLang(window.location.search, navigator.languages ?? [navigator.language]));
+  // a language picked by hand goes into the address, so a refresh or a shared link keeps it
+  const setLang = useCallback((l: Lang) => {
+    setLangState(l);
+    window.history.replaceState(window.history.state, "", urlWithLang(window.location.href, l));
+  }, []);
   useEffect(() => {
     document.title = titles[lang];
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";

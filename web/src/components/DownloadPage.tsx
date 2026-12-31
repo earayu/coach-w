@@ -90,10 +90,38 @@ function HeroRoute() {
   );
 }
 
+interface CtaProps {
+  copy: Copy;
+  /** "" before launch: a quiet "coming soon" badge instead of a link. */
+  appStoreUrl: string;
+  /** "" before the public beta link exists: the button mails us for an invite. */
+  testflightUrl: string;
+}
+
+/** The way in: App Store (live link or "coming soon") and TestFlight. Links come in as props so
+ * both states can be tested whatever lib/site.ts holds today. */
+export function StoreCtas({ copy, appStoreUrl, testflightUrl }: CtaProps) {
+  return (
+    <div class="dl-ctas">
+      {appStoreUrl ? (
+        <a class="btn primary dl-cta" href={appStoreUrl} data-testid="app-store" data-state="live">
+          {copy.storeLive}
+        </a>
+      ) : (
+        <span class="btn dl-cta dl-soon" aria-disabled="true" data-testid="app-store" data-state="soon">
+          {copy.storeSoon}
+        </span>
+      )}
+      <a class={`btn ${appStoreUrl ? "" : "primary"} dl-cta`} href={testflightUrl || supportMail(copy.testflightSubject)} data-testid="testflight">
+        {copy.testflight}
+      </a>
+    </div>
+  );
+}
+
 export function DownloadPage() {
   const [lang, setLang] = useLang(TITLES);
   const c = DOWNLOAD[lang];
-  const testflight = TESTFLIGHT_URL || supportMail(c.testflightSubject);
   return (
     <DocShell lang={lang} onLang={setLang} kind="download">
       <section class="dl-hero">
@@ -101,20 +129,7 @@ export function DownloadPage() {
         <h1 class="dl-headline">{c.headline}</h1>
         <p class="dl-sub">{c.sub}</p>
         <HeroRoute />
-        <div class="dl-ctas">
-          {APP_STORE_URL ? (
-            <a class="btn primary dl-cta" href={APP_STORE_URL}>
-              {c.storeLive}
-            </a>
-          ) : (
-            <span class="btn dl-cta dl-soon" aria-disabled="true">
-              {c.storeSoon}
-            </span>
-          )}
-          <a class={`btn ${APP_STORE_URL ? "" : "primary"} dl-cta`} href={testflight} data-testid="testflight">
-            {c.testflight}
-          </a>
-        </div>
+        <StoreCtas copy={c} appStoreUrl={APP_STORE_URL} testflightUrl={TESTFLIGHT_URL} />
       </section>
       <section class="dl-features" aria-label={lang === "zh" ? "核心功能" : "Features"}>
         {c.features.map((f) => (

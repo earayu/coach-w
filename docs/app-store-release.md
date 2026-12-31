@@ -6,7 +6,7 @@
 - 隐私政策 / 服务条款 / 技术支持 / 落地页：`web/src/components/{PrivacyPage,TermsPage,SupportPage,DownloadPage}.tsx`
 - 公共常量（站点、客服邮箱、TestFlight 链接）：`web/src/lib/site.ts`
 
-> 字段长度限制按 App Store Connect 当前要求：名称 / 副标题各 ≤ 30 字符，宣传文本 ≤ 170，关键词 ≤ 100 字符（逗号分隔，逗号后不加空格），描述 ≤ 4000。下面的文案都已在限制内；改动时再数一遍。
+> 字段长度限制按 App Store Connect 当前要求：名称 / 副标题各 ≤ 30 字符，宣传文本 ≤ 170，关键词 ≤ 100 字节（按 UTF-8 计，一个汉字 3 字节；逗号分隔，逗号后不加空格），订阅描述 ≤ 45 字符，描述 ≤ 4000。下面的文案都已按这些限制数过（中文关键词 88 字节、英文关键词 98 字节、英文订阅描述 41 / 40 字符）；改动时再数一遍，例如 `python3 -c 'print(len("…".encode()))'`。
 
 ## 1. 提审前必须完成
 
@@ -14,7 +14,9 @@
 - [ ] `https://coach.apemind.ai/privacy`、`/terms`、`/support` 三个页面在公网打开正常（部署后跑 `./deploy/check-caddy.sh`）。
 - [ ] App 内付费墙和设置页的「使用条款」链接：现在指向 Apple 标准 EULA（`apple/CoachKit/Sources/CoachKit/Entitlement.swift` 的 `LegalLinks.termsOfUse`）。这样可以过审；如果希望指向自己的 `/terms`，另开 iOS 任务修改（本任务不碰 `apple/`）。App Store Connect 的「许可协议」保持 Apple 标准 EULA 即可，`/terms` 已写明同时适用。
 - [ ] 两个订阅商品在 App Store Connect 建好、填好本地化名称和审核截图，并和 App 版本**一起**提交审核（第一次提交订阅必须随版本一起审）。
-- [ ] 准备审核用的演示数据（见第 6 节）。
+- [ ] 准备审核测试账号与合成数据，凭据只填 App Store Connect 专用栏（见第 6 节）。
+- [ ] 第三方 AI 处理的披露与用户明确同意已就绪（见第 4 节）。
+- [ ] 如实填写年龄分级问卷（含健康 / 健身相关题目），由 App Store Connect 计算分级。
 - [ ] TestFlight 外部测试通过 Beta 审核后，把公开链接写进 `web/src/lib/site.ts` 的 `TESTFLIGHT_URL`；上架后把 App Store 链接写进 `APP_STORE_URL`，`/download` 的按钮会自动切换。
 
 ## 2. App 信息
@@ -25,7 +27,7 @@
 | 副标题 | 跑步轨迹海报 · 实时语音陪跑 | Run maps, posters, voice coach |
 | 主要类别 | 健康健美 | Health & Fitness |
 | 次要类别 | 体育 | Sports |
-| 年龄分级 | 4+（问卷全部选「无」） | 4+ |
+| 年龄分级 | 如实填写 Apple 的年龄分级问卷，由 App Store Connect 计算结果（不要预设 4+） | Answer Apple's age rating questionnaire honestly and let App Store Connect compute the rating |
 | 版权 | © 2027 Coach W | © 2027 Coach W |
 
 ### 宣传文本（可随时改，不用重新提审）
@@ -47,7 +49,7 @@ Every step you run deserves to be seen. Connect Apple Health for glowing route m
 中文：
 
 ```text
-跑步,跑步教练,语音教练,AI教练,配速,马拉松,轨迹,热力图,跑步海报,Apple Watch,健康,陪跑,训练,心率
+跑步,语音教练,AI教练,配速,马拉松,轨迹,热力图,海报,Apple Watch,陪跑
 ```
 
 English:
@@ -149,16 +151,19 @@ The AI coach's advice is for everyday training only and is not medical advice.
 
 ## 4. App 隐私（营养标签）逐项建议
 
-总原则：**所有数据都不用于追踪（Tracking：否），不用于第三方广告或开发者广告**；App 没有广告 SDK、没有第三方统计 SDK。下表的「关联到用户」按 Apple 定义：能和账号对应上的都算关联。
+总原则：**所有数据都不出售、不用于追踪（Tracking：否），不用于第三方广告或开发者广告**；App 没有广告 SDK、没有第三方统计 SDK。下表的「关联到用户」按 Apple 定义：能和账号对应上的都算关联。
+
+**第三方 AI 处理（Guideline 5.1.2(i)，不能写成「从不与第三方共享」）：** 跑者使用 AI 语音陪跑时，说话的语音、对话文字，以及教练需要的训练摘要（心率、配速、距离等）会发送给我们的云端语音识别 / 大模型服务商，仅用于实时生成教练回答，不用于广告、追踪或出售。提审前请确认：① 隐私政策明确写出这一点并点名服务商类别；② App 在首次使用语音教练前让用户明确同意把这些数据发给第三方 AI 服务（5.1.2(i) 要求共享个人数据给第三方 AI 前披露并取得明确许可）；③ 服务商合同不允许把数据用于训练或其他用途。没有做到的，另开 iOS / 隐私政策任务补齐后再提审。
 
 | 数据类型（Apple 分类） | 收集？ | 用途 | 关联到用户 | 追踪 | 说明 |
 |---|---|---|---|---|---|
-| 健康与健身 → 健康（Health） | 是 | App 功能 | 是 | 否 | HealthKit 心率等，仅用于跑步主页统计和教练了解训练；HealthKit 数据不用于广告、不卖、不给第三方（Guideline 5.1.3） |
+| 健康与健身 → 健康（Health） | 是 | App 功能 | 是 | 否 | HealthKit 心率等，用于跑步主页统计和教练了解训练。不出售、不用于广告和追踪（Guideline 5.1.3）。使用语音陪跑时，训练摘要（含心率、配速）会发给我们的云端语音 / AI 服务商，仅用于实时生成教练回答，见下方「第三方 AI 处理」 |
 | 健康与健身 → 健身（Fitness） | 是 | App 功能 | 是 | 否 | 跑步距离、时长、配速 |
 | 位置 → 精确位置 | 是 | App 功能 | 是 | 否 | 跑步路线；展示时起终点裁剪 200 米，原始路线不对外 |
 | 用户内容 → 音频数据（Audio Data） | 是（保守申报） | App 功能 | 否 | 否 | 麦克风只用于实时语音教练，实时转写后不保存录音；断网录音只在手机本地，转写后删除。按 Apple 定义「只实时处理、不保存」可以不申报，保守起见申报为仅 App 功能 |
 | 用户内容 → 其他用户内容 | 是 | App 功能、产品个性化 | 是 | 否 | 教练对话的文字记录和教练记忆（让教练接上话题、记住偏好）。隐私政策写了「帮助我们改进教练」，如审核方认为属于分析，可再勾「分析」 |
-| 联系信息 → 电子邮件地址 | 是 | App 功能 | 是 | 否 | 通过 Apple 登录时 Apple 提供的邮箱（常为隐私中继地址），只用于账号 |
+| 联系信息 → 姓名（Name） | 是 | App 功能 | 是 | 否 | 「通过 Apple 登录」请求了 `.fullName`，首次登录时 Apple 返回的姓名存为账号的显示名（`display_name`） |
+| 联系信息 → 电子邮件地址 | 待核实 | App 功能 | 是 | 否 | 登录按钮目前只请求 `.fullName`，没有请求 `.email`。只有当 Apple 在 identity token 里返回邮箱且服务端保存（`users.email`）时才需申报；提审前对照登录 scope 和生产库实际数据确认，返回并保存了就申报为「是」 |
 | 标识符 → 用户 ID | 是 | App 功能 | 是 | 否 | 账号 ID / 运动者 ID |
 | 购买项目 → 购买历史 | 是 | App 功能 | 是 | 否 | 服务端校验 StoreKit 交易以确认 Pro 权益 |
 | 诊断 | 否 | — | — | — | 诊断日志只在手机本地，用户主动分享才会发出，不自动收集 |
@@ -179,15 +184,17 @@ The AI coach's advice is for everyday training only and is not medical advice.
 | 显示名称（中文） | Coach W Pro 包月 | Coach W Pro 包年 |
 | 描述（中文，≤ 45 字） | 每天更长的 AI 语音陪跑，按月自动续期 | 每天更长的 AI 语音陪跑，按年自动续期 |
 | 显示名称（English） | Coach W Pro Monthly | Coach W Pro Yearly |
-| 描述（English） | Longer AI voice coaching every day, renews monthly | Longer AI voice coaching every day, renews yearly |
+| 描述（English，≤ 45 字符） | More daily voice coaching, billed monthly | More daily voice coaching, billed yearly |
 | 家庭共享 | 关 | 关 |
 
 - 审核截图：用付费墙页面（「设置」→「会员与语音额度」），截图里要能看到价格、周期、自动续订说明、「恢复购买」、隐私政策和使用条款链接。
-- 服务端需配置同样的两个产品 ID（COCH-45 的 billing 设置），并确认 App Store Server Notifications 指向生产 API。
+- 服务端需配置同样的两个产品 ID（COCH-45 的 billing 设置）。目前权益靠客户端提交交易确认：App 把 StoreKit 2 已验证交易的 JWS 发到 `POST /v1/me/subscription/apple`，服务端校验后写入权益，App 再用 `GET /v1/me/entitlement` 刷新；交易绑定当前 Coach W 账号，账号不符返回 403 / 409。提审前用沙盒账号走一遍：购买 → 权益生效 → 删除重装后先登录原账号再「恢复购买」→ 权益恢复。服务端还没有 App Store Server Notifications 回调，续费 / 退款靠 App 启动和登录时的 `Transaction.updates` / `currentEntitlements` 同步，无需在 App Store Connect 配置通知地址。
 
 ## 6. 给审核员的 Review Notes 模板
 
-App Store Connect →「App 审核信息」→「备注」。登录方式选「不需要登录信息」以外的选项时，Apple 会要求演示账号；本 App 只有「通过 Apple 登录」，审核员可以用自己的 Apple ID 登录，在备注里说明即可。
+App Store Connect →「App 审核信息」→「备注」。
+
+**审核账号（Guideline 2.1(a)）：** 不要只让审核员用自己的 Apple ID 或看公开主页——那样测不到登录后的教练陪跑和订阅。提审前准备一个已验证可用的审核测试账号（带合成跑步数据、能接通语音教练、能走沙盒订阅），或与 Apple 确认可接受的完整审核流程。账号凭据只填在 App Store Connect「App 审核信息」的专用登录信息栏里，**绝不写进 git、本文件或任何 issue / 评论**。
 
 > 下面带【待确认】的地方，提审前请在真机上走一遍再填；能录一段 1–2 分钟的真机演示视频（含 Apple Watch 开跑和教练说话）并在备注里给出链接最好。
 
@@ -198,15 +205,15 @@ WHAT THE APP DOES
 Coach W syncs runs from Apple Health into a running page (route maps, a yearly heatmap and share posters) and offers a live AI voice coach during runs.
 
 SIGN IN
-The app uses Sign in with Apple only. Please sign in with any Apple ID; no demo account is needed.
+The app uses Sign in with Apple. We have prepared a review test account with synthetic runs, live voice coaching and sandbox subscriptions; its sign-in details are in the App Review Information sign-in fields. 【待确认：账号登录方式，按实际准备的审核账号写清步骤】
 
 IF THE REVIEW DEVICE HAS NO RUNNING DATA
-1. Running page: a public demo page with synthetic data is available at https://coach.apemind.ai/u/【待确认：演示短名】 . It shows the same route map, heatmap and posters the app's Data tab shows once runs are synced.
+1. Running page: the review test account already has synthetic runs, so the Data tab shows the route map, heatmap and posters right after sign-in.
 2. Sync: Data tab → gear icon (Settings) → turn on 「自动同步跑步」 (Auto-sync runs) and allow Health access. Any running workout in the Health app (for example one added manually in Health → Browse → Activity → Workouts → Add Data) appears in the Data tab within minutes.
 3. Voice coach: 【待确认：在没有 Apple Watch 的审核设备上如何体验教练，例如「AI 教练」页直接对话，或附演示视频链接】. The coach needs microphone access and an internet connection.
 
 HEALTHKIT
-HealthKit data (running workouts, distance, heart rate and routes) is used only to show the user's own running page and to let the coach talk about the user's training. It is never used for advertising, never sold and never shared with third parties. The start and finish of every route are trimmed by 200 m before display; the running page is private by default.
+HealthKit data (running workouts, distance, heart rate and routes) is used to show the user's own running page and to let the coach talk about the user's training. It is never sold and never used for advertising or tracking. When the user uses live voice coaching, a training summary (such as heart rate and pace) and the conversation are sent to our cloud speech and AI service providers solely to produce the coach's live replies; the user is told this and agrees before first use 【待确认：同意流程已上线】. The start and finish of every route are trimmed by 200 m before display; the running page is private by default.
 
 MICROPHONE
 The microphone is used only for the live voice coach. Speech is processed in real time and recordings are not stored on our server.
@@ -224,7 +231,7 @@ Support: https://coach.apemind.ai/support
 Contact: support@apemind.ai
 ```
 
-中文对照（自查用，不必粘贴）：说明 App 用途；只有「通过 Apple 登录」，审核员用自己的 Apple ID 即可；没有跑步数据时给演示主页、手动在「健康」里添加一条跑步来验证同步、说明教练体验方式；HealthKit 只用于本人主页和教练、不广告不出售不共享，路线起终点裁剪 200 米、主页默认不公开；麦克风只用于实时教练、不存录音；订阅说明与付费墙位置；账号注销入口；三个网址和联系邮箱。
+中文对照（自查用，不必粘贴）：说明 App 用途；「通过 Apple 登录」，审核测试账号的凭据在 App Store Connect 专用栏；测试账号自带合成跑步数据，另可手动在「健康」里添加一条跑步来验证同步、说明教练体验方式；HealthKit 用于本人主页和教练，不出售、不广告不追踪，使用语音陪跑时训练摘要和对话发给云端语音 / AI 服务商仅用于实时回答，并已取得用户同意；路线起终点裁剪 200 米、主页默认不公开；麦克风只用于实时教练、不存录音；订阅说明与付费墙位置；账号注销入口；三个网址和联系邮箱。
 
 ## 7. 截图与预览
 

@@ -361,7 +361,12 @@ try {
       staticPage("/download", "跑过的每一步，都值得被好好看见", "Every step you run deserves to be seen", async (p) => {
         await p.getByRole("button", { name: "中文" }).click();
         if ((await p.locator(".dl-feature").count()) !== 3) fail(`${vp.name}: /download does not show three features`);
-        await p.getByText("即将登陆 App Store").waitFor();
+        // live link or "coming soon", whichever lib/site.ts's APP_STORE_URL makes it
+        const store = await p.locator("[data-testid=app-store]").evaluate((el) => ({ state: el.dataset.state, tag: el.tagName, href: el.getAttribute("href"), text: el.textContent }));
+        const live = store.state === "live";
+        if (live ? store.tag !== "A" || !/^https:\/\/apps\.apple\.com\//.test(store.href ?? "") || store.text !== "前往 App Store 下载" : store.tag !== "SPAN" || store.text !== "即将登陆 App Store") {
+          fail(`${vp.name}: /download App Store button is inconsistent ${JSON.stringify(store)}`);
+        }
         await p.locator("[data-testid=testflight]").waitFor();
         const og = await p.evaluate(() => Object.fromEntries([...document.querySelectorAll("meta[property^='og:'], meta[name^='twitter:']")].map((m) => [m.getAttribute("property") ?? m.getAttribute("name"), m.content])));
         for (const k of ["og:title", "og:description", "og:type", "twitter:card"]) if (!og[k]) fail(`${vp.name}: index.html lacks ${k}`);
