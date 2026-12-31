@@ -100,8 +100,12 @@ services:
       APPLE_BUNDLE_ID: ${APPLE_BUNDLE_ID:-com.earayu.coachw}
       # the COCH-23 JSON files, read once by `python -m coachw.api.migrate_running_page`
       RUNNING_PAGE_DATA_DIR: ${RUNNING_PAGE_DATA_DIR-/data/running_page}
+      # the agent's transcripts, kept requests and feedback: DELETE /v1/me erases the
+      # athlete's share of them (COCH-42, the /privacy promise)
+      COACHW_TRANSCRIPT_DIR: ${COACHW_TRANSCRIPT_DIR-/data/transcripts}
     volumes:
       - running_page:/data/running_page
+      - transcripts:/data/transcripts
 
   agent:
     <<: *server

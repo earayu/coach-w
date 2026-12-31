@@ -144,13 +144,31 @@ export function forget(win: Window = window): void {
   }
 }
 
+// What __COACHW_SET_AUTH__ last set, per window. It wins over window.__COACHW_AUTH__, which an
+// installed build may inject read-only (writable: false, configurable: false), so assigning to it
+// can throw and could never replace it. `creds: null` is an explicit sign-out: the frozen
+// injected value is not read again. `seen` is what window.__COACHW_AUTH__ held right after: if
+// the app later assigns a new value there itself (the older way to update), that value wins.
+const overrides = new WeakMap<Window, { creds: Credentials | null; seen: unknown }>();
+
 /** Resolve credentials (always clears the fragment if it carried them). */
 export function readCredentials(win: Window = window): Credentials | null {
   const fromHash = takeHashCredentials(win);
+  const override = overrides.get(win);
+  if (override && override.seen === win.__COACHW_AUTH__) return override.creds;
+  overrides.delete(win);
   const injected = validCredentials(win.__COACHW_AUTH__);
   const creds = injected ?? fromHash ?? stored(win);
   if (creds) remember(creds, win);
   return creds;
+}
+
+function mirror(win: Window, value: Window["__COACHW_AUTH__"]): void {
+  try {
+    win.__COACHW_AUTH__ = value;
+  } catch {
+    // injected read-only by the app: the override above is what counts
+  }
 }
 
 /** Replace the credentials at once, without a reload: a refreshed access token, another
@@ -158,14 +176,16 @@ export function readCredentials(win: Window = window): Credentials | null {
  * use, which leave the current ones in place. */
 export function setCredentials(next: unknown, win: Window = window): boolean {
   if (next === null || next === undefined) {
-    win.__COACHW_AUTH__ = null;
+    mirror(win, null);
+    overrides.set(win, { creds: null, seen: win.__COACHW_AUTH__ });
     forget(win);
     win.dispatchEvent(new Event(AUTH_EVENT));
     return true;
   }
   const creds = validCredentials(next);
   if (!creds) return false;
-  win.__COACHW_AUTH__ = { ...creds };
+  mirror(win, { ...creds });
+  overrides.set(win, { creds, seen: win.__COACHW_AUTH__ });
   remember(creds, win);
   win.dispatchEvent(new Event(AUTH_EVENT));
   return true;

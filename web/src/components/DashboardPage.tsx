@@ -25,9 +25,12 @@ interface Props {
   cache?: DashCache;
   /** A dashboard the app injected for `initialYear` ("all"), shown before any request returns. */
   boot?: Dashboard | null;
+  /** Bumped by the app page whenever the credentials change (e.g. a refreshed access token).
+   * A page stuck on "unauthorized" retries once; a healthy page ignores it. */
+  authTick?: number;
 }
 
-export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }: Props) {
+export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, authTick = 0 }: Props) {
   const [year, setYear] = useState<Year>(initialYear);
   // first paint: the app's injected data, else the local copy, else the skeleton
   const [first] = useState(() => {
@@ -118,6 +121,16 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
     return () => ctrl.abort();
     // `load` is a fresh closure on every render of the parent; the page is keyed by who it loads
   }, [year, attempt]);
+
+  // an expired token answered 401, then the app swapped in a fresh one: try again with it
+  const errorNow = useRef(error);
+  errorNow.current = error;
+  const seenTick = useRef(authTick);
+  useEffect(() => {
+    if (authTick === seenTick.current) return;
+    seenTick.current = authTick;
+    if (errorNow.current === "unauthorized") setAttempt((n) => n + 1);
+  }, [authTick]);
 
   // after the first fresh answer, fill the other years in idle time so the first switch is instant too
   // (a year the foreground took over is skipped, and its in-flight answer is dropped, not written)

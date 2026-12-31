@@ -67,13 +67,15 @@ class Transcript:
         started = clock()
         self.path = directory / started.strftime("%Y-%m-%d") / f"{room}.jsonl"
         self.lines = 0
+        self.erased = False
         self._write(
             {
                 "type": "session",
                 "ts": started.isoformat(),
                 "room": room,
                 "athlete_id": athlete_id,
-            }
+            },
+            create=True,
         )
 
     def add(self, kind: str, text: str, **extra: Any) -> None:
@@ -94,14 +96,32 @@ class Transcript:
     def attach(self, session: Any) -> None:
         session.on("conversation_item_added", self.on_item_added)
 
-    def _write(self, record: dict[str, Any]) -> None:
+    def _write(self, record: dict[str, Any], *, create: bool = False) -> None:
+        # Only the header creates the file. If it is gone later, the athlete deleted their
+        # account (api/erase.py) mid-session: recreating it would leave a file without the
+        # header that names them, which no later deletion could find (COCH-42).
+        data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT if create else 0)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if create:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, flags, 0o644)
+        except FileNotFoundError:
+            # gone after the header: erased with the account; without a header: never written
+            self.erased = not create and self.lines > 0
+            if create:
+                logger.warning("transcript write failed: FileNotFoundError")
+            return
+        except OSError as e:
+            logger.warning("transcript write failed: %s", type(e).__name__)
+            return
+        try:
+            os.write(fd, data)
             self.lines += 1
         except OSError as e:
             logger.warning("transcript write failed: %s", type(e).__name__)
+        finally:
+            os.close(fd)
 
 
 def recent_conversation(

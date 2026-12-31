@@ -172,3 +172,49 @@ describe("window.__COACHW_SET_AUTH__", () => {
     expect(readCredentials()).toEqual({ accessToken: TOKEN_A, athleteId: ATHLETE });
   });
 });
+
+describe("credentials injected read-only by an installed build", () => {
+  // DashboardBridge.swift (PR #13) defines window.__COACHW_AUTH__ writable: false,
+  // configurable: false. A separate window keeps that frozen property out of the other tests.
+  const frozenWindow = () => {
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const win = frame.contentWindow!;
+    Object.defineProperty(win, "__COACHW_AUTH__", {
+      value: Object.freeze({ inviteCode: "old-invite", athleteId: ATHLETE }),
+      writable: false,
+      configurable: false,
+    });
+    return { win, done: () => frame.remove() };
+  };
+  const TOKEN = `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ sub: "u1" })).replace(/=+$/, "")}.sig`;
+
+  it("swaps in new credentials without throwing and tells the page", () => {
+    const { win, done } = frozenWindow();
+    expect(() => (win as unknown as { eval(code: string): unknown }).eval('"use strict"; window.__COACHW_AUTH__ = null')).toThrow(); // really frozen
+    expect(readCredentials(win)).toEqual({ inviteCode: "old-invite", athleteId: ATHLETE });
+    installAuthBridge(win);
+    const told = vi.fn();
+    win.addEventListener(AUTH_EVENT, told);
+    expect(win.__COACHW_SET_AUTH__!({ accessToken: TOKEN })).toBe(true);
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(readCredentials(win)).toEqual({ accessToken: TOKEN });
+    done();
+  });
+
+  it("stays signed out after null instead of falling back to the frozen value", () => {
+    const { win, done } = frozenWindow();
+    installAuthBridge(win);
+    expect(win.__COACHW_SET_AUTH__!(null)).toBe(true);
+    expect(readCredentials(win)).toBeNull();
+    expect(readCredentials(win)).toBeNull();
+    done();
+  });
+
+  it("still lets a writable injection replace a value set through the bridge", () => {
+    installAuthBridge();
+    window.__COACHW_SET_AUTH__!({ accessToken: TOKEN });
+    window.__COACHW_AUTH__ = { inviteCode: "newer", athleteId: ATHLETE };
+    expect(readCredentials()).toEqual({ inviteCode: "newer", athleteId: ATHLETE });
+  });
+});

@@ -30,12 +30,16 @@ export function App() {
 
 function AppDashboard() {
   const [creds, setCreds] = useState<Credentials | null>(() => readCredentials());
+  // bumped on every credential change: lets a page stuck on 401 retry with a refreshed token,
+  // and gives credentials that name nobody a page of their own each time
+  const [authTick, setAuthTick] = useState(0);
   // requests read the newest credentials: a refreshed access token takes effect at once, without
   // remounting the page or refetching what is on screen
   const latest = useRef(creds);
   latest.current = creds;
   const who = creds ? identityOf(creds) : null;
-  // the app's injected first-screen data belongs to whoever was signed in when the page opened
+  // the app's injected first-screen data belongs to whoever was signed in when the page opened;
+  // credentials that name nobody (who === null) can never be matched to it
   const boot = useRef<{ who: string | null; data: ReturnType<typeof bootData> } | null>(null);
   if (!boot.current && creds) boot.current = { who, data: bootData() };
   const cache = useMemo(() => (who ? dashCache(who) : undefined), [who]);
@@ -46,6 +50,7 @@ function AppDashboard() {
       const next = readCredentials();
       if (!next) clearDashCache();
       setCreds(next);
+      setAuthTick((n) => n + 1);
     };
     window.addEventListener(AUTH_EVENT, onAuth);
     return () => window.removeEventListener(AUTH_EVENT, onAuth);
@@ -54,12 +59,15 @@ function AppDashboard() {
   if (!creds) return <Notice kind="no_credentials" />;
   return (
     <DashboardPage
-      key={who ?? "anonymous"}
+      // the same person keeps the page (a refreshed token does not refetch what is on screen);
+      // unknown identities never share one
+      key={who ?? `anonymous-${authTick}`}
       mode="app"
       initialYear="all"
       load={(year, signal) => myDashboard(latest.current ?? creds, year, signal)}
       cache={cache}
-      boot={boot.current && boot.current.who === who ? boot.current.data : null}
+      boot={who !== null && boot.current?.who === who ? boot.current.data : null}
+      authTick={authTick}
     />
   );
 }

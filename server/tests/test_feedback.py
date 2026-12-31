@@ -50,7 +50,7 @@ def test_memory_deduplicates_similar_feedback_within_window(tmp_path):
     # A genuinely different feedback note right after is still kept.
     now[0] += timedelta(seconds=10)
     assert memory.note_feedback("希望增加查看历史运动记录的功能")
-    [day] = (tmp_path / "feedback").iterdir()
+    [day] = (tmp_path / "feedback").glob("*.jsonl")  # not the .lock
     rows = [json.loads(line) for line in day.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 2
     assert "重复播报公里数" in rows[0]["text"]

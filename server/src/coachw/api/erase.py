@@ -7,25 +7,30 @@ Layout under `COACHW_TRANSCRIPT_DIR` (`agent/transcript.py`, `agent/memory.py`):
 - `feedback/<YYYY-MM-DD>.jsonl`: one line per voice note, each naming its athlete. Only that
   athlete's lines are removed.
 
-Only runs where the API can see that directory (the same volume as the agent). Errors are logged
-with counts only, never raised: the account rows are already gone by then.
+Only runs where the API can see that directory (the same volume as the agent). Errors (unreadable,
+truncated or non-UTF-8 files included) are logged by type and skipped, never raised: the
+account rows are already gone by then, and `DELETE /v1/me` must still answer 204.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
+from coachw.filelock import locked
 from coachw.session import parse_athlete_id
 
 logger = logging.getLogger("coachw.api.auth")
 
 
 def _header_athlete(path: Path) -> str | None:
-    with path.open(encoding="utf-8") as f:
-        first = f.readline()
+    # bytes, then a lenient decode: a truncated or corrupt file must not stop the erase
+    with path.open("rb") as f:
+        first = f.readline().decode("utf-8", errors="replace")
     try:
         record = json.loads(first)
     except json.JSONDecodeError:
@@ -34,24 +39,35 @@ def _header_athlete(path: Path) -> str | None:
 
 
 def _drop_lines(path: Path, athlete_id: str) -> int:
-    kept: list[str] = []
-    dropped = 0
-    with path.open(encoding="utf-8") as f:
-        for line in f:
+    """Rewrite a feedback file without this athlete's lines. Holds the file's lock for the whole
+    read-filter-replace, so a line the agent appends meanwhile (`memory.py`) is never lost; lines
+    that are not valid UTF-8 or JSON are kept byte for byte."""
+    with locked(path):
+        kept: list[bytes] = []
+        dropped = 0
+        with path.open("rb") as f:
+            for line in f:
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    kept.append(line)
+                    continue
+                if isinstance(record, dict) and record.get("athlete_id") == athlete_id:
+                    dropped += 1
+                else:
+                    kept.append(line)
+        if dropped:
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
             try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                kept.append(line)
-                continue
-            if isinstance(record, dict) and record.get("athlete_id") == athlete_id:
-                dropped += 1
-            else:
-                kept.append(line)
-    if dropped:
-        tmp = path.with_suffix(".jsonl.tmp")
-        tmp.write_text("".join(kept), encoding="utf-8")
-        os.replace(tmp, path)
-    return dropped
+                with os.fdopen(fd, "wb") as out:
+                    out.writelines(kept)
+                os.chmod(tmp, path.stat().st_mode & 0o777)
+                os.replace(tmp, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        return dropped
 
 
 def erase_voice_files(directory: Path, athlete_id: str) -> int:
@@ -78,6 +94,6 @@ def erase_voice_files(directory: Path, athlete_id: str) -> int:
             elif path.parent.name != "memory" and _header_athlete(path) == athlete_id:
                 path.unlink()
                 removed += 1
-        except OSError as e:
+        except (OSError, UnicodeDecodeError, ValueError) as e:
             logger.warning("could not erase a voice file: %s", type(e).__name__)
     return removed

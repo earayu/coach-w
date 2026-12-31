@@ -347,6 +347,62 @@ describe("instant open in the app", () => {
     expect(heroKm()).toBeUndefined();
     expect(Object.keys(window.localStorage).filter((k) => k.startsWith("coachw.dash."))).toEqual([]);
   });
+
+  it("recovers by itself when an expired token's 401 is followed by a refreshed token", async () => {
+    const tok = (sub: string, n: number) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ sub, n })).replace(/=+$/, "")}.sig`;
+    installAuthBridge();
+    window.__COACHW_AUTH__ = { accessToken: tok("user-a", 1) };
+    const fresh = `Bearer ${tok("user-a", 2)}`;
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>).Authorization;
+      return auth === fresh
+        ? new Response(JSON.stringify(dash(33.3)), { status: 200 })
+        : new Response(JSON.stringify({ detail: "expired" }), { status: 401 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await mount("/app/dashboard");
+    expect(root.textContent).toContain("登录信息无效");
+
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: tok("user-a", 2) });
+    });
+    await settle();
+    expect(heroKm()).toBe("33.3");
+    expect(root.textContent).not.toContain("登录信息无效");
+
+    // a healthy page: a further refresh neither remounts nor refetches
+    const before = fetcher.mock.calls.length;
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: tok("user-a", 3) });
+    });
+    await settle();
+    expect(fetcher.mock.calls.length).toBe(before);
+    expect(heroKm()).toBe("33.3");
+  });
+
+  it("gives credentials that name nobody a fresh page and never the injected boot data", async () => {
+    // a token without `sub` and no athlete id: identity unknown
+    const nobody = (n: number) => `${btoa(JSON.stringify({ alg: "HS256" }))}.${btoa(JSON.stringify({ n })).replace(/=+$/, "")}.sig`;
+    installAuthBridge();
+    window.__COACHW_AUTH__ = { accessToken: nobody(1) };
+    window.__COACHW_BOOT_DATA__ = dash(99.9);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(dash(1.1)), { status: 200 })));
+    await mount("/app/dashboard");
+    expect(heroKm()).toBe("1.1");
+
+    const req = pending();
+    vi.stubGlobal("fetch", vi.fn(() => req.p));
+    await act(async () => {
+      window.__COACHW_SET_AUTH__!({ accessToken: nobody(2) });
+    });
+    await settle();
+    // a new page for the new credentials: not the last one's runs, not the boot data
+    expect(heroKm()).not.toBe("1.1");
+    expect(heroKm()).not.toBe("99.9");
+    req.resolve(new Response(JSON.stringify(dash(2.2)), { status: 200 }));
+    await settle();
+    expect(heroKm()).toBe("2.2");
+  });
 });
 
 describe("privacy policy", () => {

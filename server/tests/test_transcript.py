@@ -61,6 +61,17 @@ def test_write_failure_does_not_raise(tmp_path):
     assert t.lines == 0
 
 
+def test_a_session_erased_with_the_account_is_not_recreated(tmp_path):
+    t = Transcript(tmp_path, room="r", athlete_id="a")
+    t.add("user", "第一句")
+    t.path.unlink()  # DELETE /v1/me erased it mid-session (api/erase.py)
+    t.add("coach", "还在吗")
+    t.add("user", "在")
+    assert not t.path.exists()  # no headerless orphan a later deletion could never find
+    assert t.erased is True
+    assert t.lines == 2
+
+
 def test_recent_conversation_is_this_athletes_last_words(tmp_path):
     now = datetime(2026, 11, 22, 7, 40, tzinfo=UTC)
     at = {"t": now - timedelta(minutes=45)}

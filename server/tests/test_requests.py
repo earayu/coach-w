@@ -100,7 +100,7 @@ def test_the_coach_tools_remember_forget_and_note_feedback(tmp_path):
     assert json.loads(asyncio.run(agent.forget_request(None, 0)))["ok"] is True
     assert AthleteMemory(tmp_path, "athlete-1").load() == []
     assert json.loads(asyncio.run(agent.note_feedback(None, "教练应该能帮我暂停")))["ok"]
-    [day] = (tmp_path / "feedback").iterdir()
+    [day] = (tmp_path / "feedback").glob("*.jsonl")  # not the .lock
     record = json.loads(day.read_text(encoding="utf-8"))
     assert record["text"] == "教练应该能帮我暂停" and record["athlete_id"] == "athlete-1"
     no_memory = CoachAgent(s.brain)
