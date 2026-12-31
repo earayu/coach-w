@@ -37,7 +37,7 @@ from pydantic import (
 
 from coachw.api.deps import Authenticator
 from coachw.session import parse_athlete_id
-from coachw.workouts.store import WorkoutStore, WrongInvite
+from coachw.workouts.store import AccountGone, WorkoutStore, WrongInvite
 
 logger = logging.getLogger("coachw.api.running_page")
 
@@ -282,7 +282,13 @@ def running_page_router(
 
         workouts = [w.model_dump(mode="json", exclude_none=True) for w in req.workouts]
         try:
-            counts = await asyncio.to_thread(store.merge, athlete_id, who.invite_name, workouts)
+            # a signed-in account is written by its user id: a deleted one gets 401, never a new row
+            counts = await asyncio.to_thread(
+                store.merge, athlete_id, who.invite_name, workouts, user_id=who.user_id
+            )
+        except AccountGone:
+            logger.info("running_page rejected: account deleted athlete_id=%s", athlete_id)
+            raise HTTPException(401, "account not found", {"WWW-Authenticate": "Bearer"}) from None
         except WrongInvite:
             logger.info(
                 "running_page rejected: athlete bound to another invite athlete_id=%s", athlete_id

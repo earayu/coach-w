@@ -14,10 +14,10 @@ An athlete id is bound to the invite that first wrote it (`users.invite_name`): 
 or write must come with the same invite, so someone else's invite code cannot reach a known
 athlete id (`WrongInvite`). Reads never create a row.
 
-A signed-in account (COCH-39) reaches its row the same way: the API looks the user up by the id in
-its access token and passes that row's own athlete id and invite name (None for an account made by
-Sign in with Apple). With no invite name nothing is ever created here, so a request racing an
-account deletion cannot bring the row back.
+A signed-in account (COCH-39) reaches its row by the user id in its access token (`user_id=`):
+the row is locked by id, and when it is gone (the account was deleted, perhaps while this request
+was in flight) the call raises `AccountGone` and creates nothing. Only invite requests may create
+a row on first write, so a write racing `DELETE /v1/me` can never bring the account back.
 """
 
 from __future__ import annotations
@@ -124,6 +124,10 @@ class HandleTaken(Exception):
     pass
 
 
+class AccountGone(Exception):
+    """The signed-in account no longer exists (deleted): nothing may be written for it (401)."""
+
+
 class WrongInvite(Exception):
     """The athlete id belongs to another invite (or to none, for rows not yet bound)."""
 
@@ -160,9 +164,32 @@ class WorkoutStore:
         ).fetchone()
         return cls._owned(row, invite_name)
 
+    @staticmethod
+    def _account_row(
+        conn: Connection, user_id: str, athlete_id: str, *, lock: bool
+    ) -> Mapping[str, Any]:
+        """A signed-in account's row by its user id (locked for a write); never creates one."""
+        row = conn.execute(
+            f"SELECT {USER_COLUMNS}, athlete_id FROM users WHERE id = %s"
+            + (" FOR UPDATE" if lock else ""),
+            (user_id,),
+        ).fetchone()
+        if row is None or row["athlete_id"] != athlete_id:
+            raise AccountGone
+        return row
+
     @classmethod
-    def _user(cls, conn: Connection, athlete_id: str, invite_name: str | None) -> Mapping[str, Any]:
-        """The athlete's row for a write, created (and bound to the invite) on first write."""
+    def _user(
+        cls,
+        conn: Connection,
+        athlete_id: str,
+        invite_name: str | None,
+        user_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """The athlete's row for a write. A signed-in account (`user_id`) must still exist;
+        an invite request creates the row (bound to the invite) on first write."""
+        if user_id is not None:
+            return cls._account_row(conn, user_id, athlete_id, lock=True)
         if invite_name is None:  # a signed-in account: its row exists or it was deleted
             row = cls._find(conn, athlete_id, None)
             if row is None:
@@ -206,20 +233,30 @@ class WorkoutStore:
     def _profile(row: Mapping[str, Any]) -> Profile:
         return Profile(row["handle"], row["display_name"], row["is_public"], row["privacy_trim_m"])
 
-    def profile(self, athlete_id: str, invite_name: str | None) -> Profile:
+    def profile(
+        self, athlete_id: str, invite_name: str | None, user_id: str | None = None
+    ) -> Profile:
         with self.db.connection() as conn:
-            row = self._find(conn, athlete_id, invite_name)
+            row = (
+                self._account_row(conn, user_id, athlete_id, lock=False)
+                if user_id is not None
+                else self._find(conn, athlete_id, invite_name)
+            )
         return self._profile(row) if row else NEW_PROFILE
 
     def update_profile(
-        self, athlete_id: str, invite_name: str | None, changes: Mapping[str, Any]
+        self,
+        athlete_id: str,
+        invite_name: str | None,
+        changes: Mapping[str, Any],
+        user_id: str | None = None,
     ) -> Profile:
         """Apply validated changes. A new privacy_trim_m redoes every summary_polyline of the
         athlete in the same transaction, so no display ever reads a line cut the old way."""
         allowed = {"handle", "display_name", "is_public", "privacy_trim_m"}
         assert set(changes) <= allowed, set(changes) - allowed
         with self.db.connection() as conn, conn.transaction():
-            user = self._user(conn, athlete_id, invite_name)
+            user = self._user(conn, athlete_id, invite_name, user_id)
             if changes:
                 sets = ", ".join(f"{name} = %({name})s" for name in changes)
                 try:
@@ -258,22 +295,32 @@ class WorkoutStore:
             ).fetchone()
         return (row["id"], self._profile(row)) if row else None
 
-    def own_user(self, athlete_id: str, invite_name: str | None) -> tuple[Any, Profile]:
+    def own_user(
+        self, athlete_id: str, invite_name: str | None, user_id: str | None = None
+    ) -> tuple[Any, Profile]:
         """(user id, profile); (None, NEW_PROFILE) for an athlete with nothing stored yet."""
         with self.db.connection() as conn:
-            row = self._find(conn, athlete_id, invite_name)
+            row = (
+                self._account_row(conn, user_id, athlete_id, lock=False)
+                if user_id is not None
+                else self._find(conn, athlete_id, invite_name)
+            )
         return (row["id"], self._profile(row)) if row else (None, NEW_PROFILE)
 
     # --- runs ---
 
     def merge(
-        self, athlete_id: str, invite_name: str | None, workouts: Iterable[Mapping[str, Any]]
+        self,
+        athlete_id: str,
+        invite_name: str | None,
+        workouts: Iterable[Mapping[str, Any]],
+        user_id: str | None = None,
     ) -> dict[str, int]:
         """Upsert HAE workouts by (athlete, id), in one transaction. Optional fields missing
         from a later upload keep their stored value (the rule running_page applies)."""
         counts = {"created": 0, "updated": 0, "unchanged": 0}
         with self.db.connection() as conn, conn.transaction():
-            user = self._user(conn, athlete_id, invite_name)
+            user = self._user(conn, athlete_id, invite_name, user_id)
             for workout in workouts:
                 counts[self._merge_one(conn, user, workout)] += 1
         return counts

@@ -65,6 +65,15 @@ class Account:
 
 
 @dataclass(frozen=True, slots=True)
+class NewRefresh:
+    """A refresh token to store with a sign-in, in the same transaction."""
+
+    token_hash: str
+    expires_at: datetime
+    now: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class SignIn:
     account: Account
     created: bool
@@ -117,15 +126,21 @@ class AccountStore:
         email: str | None = None,
         display_name: str = "",
         claim: tuple[str, str] | None = None,
+        refresh: NewRefresh | None = None,
     ) -> SignIn:
         """Find or create the account of an Apple ID. `claim`: (athlete id, invite name) of a
-        seed athlete to bind on first sign-in, already checked against the invite list."""
+        seed athlete to bind on first sign-in, already checked against the invite list.
+        `refresh`: the session's refresh token, stored in the same transaction, so an account
+        deleted at the same moment never meets a token insert for a row that is gone."""
         # Two first sign-ins of the same Apple ID (or claims of the same athlete) can race: the
         # loser's insert hits a unique constraint, and a second pass finds the winner's row.
         for attempt in range(2):
             try:
                 with self.db.connection() as conn, conn.transaction():
-                    return self._sign_in(conn, apple_sub, email, display_name, claim)
+                    result = self._sign_in(conn, apple_sub, email, display_name, claim)
+                    if refresh is not None:
+                        self._add_refresh(conn, result.account.user_id, refresh)
+                    return result
             except errors.UniqueViolation as e:
                 if attempt or _constraint(e) not in ("users_apple_sub_key", "users_athlete_id_key"):
                     raise
@@ -166,6 +181,10 @@ class AccountStore:
             return SignIn(account, True, True)
         if row["invite_name"] is None or row["invite_name"] != invite_name:
             raise ClaimRefused
+        if row["apple_sub"] == apple_sub:
+            # the same Apple ID claimed it a moment ago (a parallel first sign-in): this is the
+            # repeated sign-in it would have been one request later
+            return SignIn(self._touch(conn, row, email, display_name), False, False)
         if row["apple_sub"] is not None:
             raise ClaimRefused
         claimed = conn.execute(
@@ -238,18 +257,21 @@ class AccountStore:
 
     # --- refresh tokens ---
 
-    def add_refresh(self, user_id: str, token_hash: str, expires_at: datetime) -> None:
-        with self.db.connection() as conn, conn.transaction():
-            # forget this user's long-dead tokens while we are here
-            conn.execute(
-                "DELETE FROM refresh_tokens WHERE user_id = %s"
-                " AND (expires_at < %s OR revoked_at < %s - interval '30 days')",
-                (user_id, expires_at, expires_at),
-            )
-            conn.execute(
-                "INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES (%s, %s, %s)",
-                (user_id, token_hash, expires_at),
-            )
+    @staticmethod
+    def _add_refresh(conn: Connection, user_id: str, refresh: NewRefresh) -> None:
+        # Forget this user's long-dead tokens while we are here: expired ones, and revoked ones
+        # after 30 days. Compared with now, never with the new token's expiry, so the user's
+        # other devices keep their sessions and a just-revoked token is still recognised when
+        # it is replayed.
+        conn.execute(
+            "DELETE FROM refresh_tokens WHERE user_id = %s"
+            " AND (expires_at < %s OR revoked_at < %s - interval '30 days')",
+            (user_id, refresh.now, refresh.now),
+        )
+        conn.execute(
+            "INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES (%s, %s, %s)",
+            (user_id, refresh.token_hash, refresh.expires_at),
+        )
 
     def rotate_refresh(
         self, token_hash: str, new_hash: str, new_expires_at: datetime, now: datetime

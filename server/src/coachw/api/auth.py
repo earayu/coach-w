@@ -27,7 +27,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from coachw.api.deps import Authenticator, bearer_token
-from coachw.auth.accounts import Account, AccountStore, AppleIdTaken, ClaimRefused
+from coachw.auth.accounts import (
+    Account,
+    AccountStore,
+    AppleIdTaken,
+    ClaimRefused,
+    NewRefresh,
+)
 from coachw.auth.apple import AppleKeysUnavailable, AppleTokenInvalid, AppleVerifier
 from coachw.auth.session_tokens import SessionTokens, hash_refresh, new_refresh
 from coachw.session import parse_athlete_id
@@ -88,11 +94,8 @@ def auth_router(
             errors = e.errors(include_url=False, include_input=False, include_context=False)
             raise HTTPException(422, errors) from None
 
-    async def session(account: Account, store: AccountStore, issuer: SessionTokens) -> dict:
+    def pair(account: Account, issuer: SessionTokens, refresh: str) -> dict:
         access = issuer.access(account.user_id)
-        refresh, refresh_hash = new_refresh()
-        expires = datetime.fromtimestamp(issuer.now() + issuer.refresh_ttl_s, UTC)
-        await asyncio.to_thread(store.add_refresh, account.user_id, refresh_hash, expires)
         return {
             "token_type": "Bearer",
             "access_token": access.token,
@@ -136,13 +139,20 @@ def auth_router(
                 raise HTTPException(403, "this invite code cannot claim this athlete")
             claim = (athlete, invite.name)
 
+        refresh, refresh_hash = new_refresh()
+        now = _now(issuer)
+        new_refresh_row = NewRefresh(
+            refresh_hash, datetime.fromtimestamp(issuer.now() + issuer.refresh_ttl_s, UTC), now
+        )
         try:
+            # the account and its first refresh token are written in one transaction
             result = await asyncio.to_thread(
                 store.sign_in_with_apple,
                 identity.sub,
                 email=identity.email,
                 display_name=req.display_name,
                 claim=claim,
+                refresh=new_refresh_row,
             )
         except ClaimRefused:
             logger.info("apple claim refused athlete_id=%s", claim[0] if claim else "")
@@ -156,7 +166,7 @@ def auth_router(
             result.claimed,
         )
         return {
-            **(await session(result.account, store, issuer)),
+            **pair(result.account, issuer, refresh),
             "created": result.created,
             "claimed": result.claimed,
         }
@@ -173,15 +183,7 @@ def auth_router(
         )
         if account is None:
             raise HTTPException(401, "invalid or expired refresh token")
-        access = issuer.access(account.user_id)
-        return {
-            "token_type": "Bearer",
-            "access_token": access.token,
-            "expires_in": access.expires_in,
-            "refresh_token": new,
-            "refresh_expires_in": issuer.refresh_ttl_s,
-            "user": account.private(),
-        }
+        return pair(account, issuer, new)
 
     @router.post("/v1/auth/logout", status_code=204)
     async def logout(request: Request) -> Response:

@@ -8,8 +8,10 @@ import base64
 import hashlib
 import hmac
 import json
+import threading
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
@@ -19,6 +21,7 @@ from livekit import api
 
 from coachw.api.app import create_app
 from coachw.api.config import ApiSettings, AuthSettings
+from coachw.auth.accounts import AccountStore, NewRefresh
 from coachw.auth.apple import (
     APPLE_ISSUER,
     AppleKeys,
@@ -28,6 +31,7 @@ from coachw.auth.apple import (
 )
 from coachw.auth.session_tokens import AccessTokenInvalid, SessionTokens
 from coachw.session import SessionMeta
+from coachw.workouts.store import AccountGone, WorkoutStore
 
 BUNDLE = "com.earayu.coachw"
 KID = "test-kid-1"
@@ -582,3 +586,176 @@ def test_without_jwt_secret_sign_in_is_503_and_invites_still_work(database):
     assert c.delete("/v1/me", headers={"Authorization": "Bearer x"}).status_code == 503
     seed(c, runs=2)
     assert runs_in_dashboard(c, invite_headers()) == 2
+
+
+# --- review fixes (COCH-40): races with deletion and parallel sign-ins ---
+
+ALICE_NAME = "invite-name-alice"
+
+
+def wait_for_lock_waiter(database, timeout_s: float = 5.0) -> None:
+    """Block until some other session of this database is waiting on a row lock."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        with database.connection() as conn:
+            n = conn.execute(
+                "SELECT count(*) AS n FROM pg_stat_activity"
+                " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ).fetchone()["n"]
+        if n:
+            return
+        time.sleep(0.02)
+    raise AssertionError("nobody started waiting on the lock")
+
+
+def in_thread(fn, *args, **kwargs):
+    """Run fn in a thread; returns (thread, box) where box gets 'result' or 'error'."""
+    box: dict = {}
+
+    def target():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except Exception as e:  # handed back to the test
+            box["error"] = e
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    return thread, box
+
+
+def test_a_bearer_write_racing_delete_never_brings_the_account_back(client, database, monkeypatch):
+    seed(client, runs=3)
+    session = sign_in(client, invite_code=ALICE, athlete_id=OWNER)
+    r = client.patch(
+        "/v1/me/profile", headers=bearer(session), json={"handle": "owner", "is_public": True}
+    )
+    assert r.status_code == 200
+
+    # The request was authenticated just before the account was deleted: freeze the lookup
+    # so the write itself runs after DELETE /v1/me returned 204.
+    stale = AccountStore(database).by_id(_user_id(database))
+    assert stale is not None
+    assert client.delete("/v1/me", headers=bearer(session)).status_code == 204
+    monkeypatch.setattr(AccountStore, "by_id", lambda self, user_id: stale)
+
+    r = client.patch("/v1/me/profile", headers=bearer(session), json={"display_name": "Back"})
+    assert r.status_code == 401
+    r = client.post(
+        "/v1/running-page/workouts", headers=bearer(session), json={"workouts": [run(1)]}
+    )
+    assert r.status_code == 401
+    assert client.get("/v1/me/dashboard", headers=bearer(session)).status_code == 401
+    assert count(database, "users") == 0 and count(database, "workouts") == 0
+    assert client.get("/v1/u/owner/dashboard").status_code == 404
+
+
+def _user_id(database, athlete=OWNER) -> str:
+    with database.connection() as conn:
+        row = conn.execute("SELECT id FROM users WHERE athlete_id = %s", (athlete,)).fetchone()
+    return str(row["id"])
+
+
+def test_store_writes_by_user_id_never_create_a_row(database):
+    store, accounts = WorkoutStore(database), AccountStore(database)
+    signed = accounts.sign_in_with_apple("000123.x", claim=(OWNER, ALICE_NAME))
+    user_id = signed.account.user_id
+    assert accounts.delete(user_id)
+    with pytest.raises(AccountGone):
+        store.update_profile(OWNER, ALICE_NAME, {"is_public": True}, user_id=user_id)
+    with pytest.raises(AccountGone):
+        store.merge(OWNER, ALICE_NAME, [run(1)], user_id=user_id)
+    with pytest.raises(AccountGone):
+        store.profile(OWNER, ALICE_NAME, user_id=user_id)
+    assert count(database, "users") == 0
+    # the installed app's invite path may still create its row on first write, as before
+    store.merge(OWNER, ALICE_NAME, [run(1)])
+    assert count(database, "users") == 1
+
+
+def test_signing_in_on_a_second_device_keeps_the_first_and_replay_detection(client):
+    phone = sign_in(client)
+    ipad = sign_in(client)  # a second sign-in of the same Apple ID
+    r = client.post("/v1/auth/refresh", json={"refresh_token": phone["refresh_token"]})
+    assert r.status_code == 200, r.text  # the first device was not signed out
+    phone = r.json()
+
+    # rotate the iPad, then sign in once more: the revoked iPad token must still be known
+    r = client.post("/v1/auth/refresh", json={"refresh_token": ipad["refresh_token"]})
+    assert r.status_code == 200
+    ipad_new = r.json()
+    third = sign_in(client)
+    replay = client.post("/v1/auth/refresh", json={"refresh_token": ipad["refresh_token"]})
+    assert replay.status_code == 401
+    # the replay revoked the whole family, including the sessions issued after it
+    for token in (ipad_new, phone, third):
+        r = client.post("/v1/auth/refresh", json={"refresh_token": token["refresh_token"]})
+        assert r.status_code == 401
+
+
+def test_refresh_cleanup_uses_now_not_the_new_expiry(database):
+    accounts = AccountStore(database)
+    now = datetime.now(UTC)
+    first = NewRefresh("hash-1", now + timedelta(days=60), now)
+    user = accounts.sign_in_with_apple("000123.x", refresh=first).account.user_id
+    accounts.revoke_refresh("hash-1", now)
+    accounts.sign_in_with_apple(
+        "000123.x", refresh=NewRefresh("hash-2", now + timedelta(days=60), now)
+    )
+    assert count(database, "refresh_tokens", "user_id = %s", (user,)) == 2
+    # long-dead tokens do go: expired, or revoked more than 30 days ago
+    later = now + timedelta(days=61)
+    accounts.sign_in_with_apple(
+        "000123.x", refresh=NewRefresh("hash-3", later + timedelta(days=60), later)
+    )
+    assert count(database, "refresh_tokens", "user_id = %s", (user,)) == 1
+
+
+def test_parallel_first_sign_ins_of_one_apple_id_claiming_one_athlete(client, database):
+    seed(client, runs=2)
+    accounts = AccountStore(database)
+    sub = "000123.apple-user-a"
+    with database.connection() as blocker:
+        # hold the athlete's row like the winning request does while it binds the Apple ID
+        blocker.execute("SELECT id FROM users WHERE athlete_id = %s FOR UPDATE", (OWNER,))
+        thread, box = in_thread(accounts.sign_in_with_apple, sub, claim=(OWNER, ALICE_NAME))
+        wait_for_lock_waiter(database)
+        blocker.execute("UPDATE users SET apple_sub = %s WHERE athlete_id = %s", (sub, OWNER))
+    thread.join(10)
+    assert "error" not in box, box.get("error")
+    result = box["result"]
+    assert result.account.athlete_id == OWNER and not result.created
+    assert count(database, "users") == 1
+
+
+def test_sign_in_racing_delete_stores_its_session_atomically(client, database):
+    accounts = AccountStore(database)
+    sub = "000123.apple-user-a"
+    first = accounts.sign_in_with_apple(sub)
+    old_user = first.account.user_id
+    now = datetime.now(UTC)
+    with database.connection() as deleter:
+        deleter.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (old_user,))
+        thread, box = in_thread(
+            accounts.sign_in_with_apple,
+            sub,
+            refresh=NewRefresh("hash-race", now + timedelta(days=60), now),
+        )
+        wait_for_lock_waiter(database)
+        deleter.execute("DELETE FROM users WHERE id = %s", (old_user,))
+    thread.join(10)
+    assert "error" not in box, box.get("error")  # no ForeignKeyViolation / 500
+    result = box["result"]
+    assert result.account.user_id != old_user and result.created
+    assert (
+        count(
+            database,
+            "refresh_tokens",
+            "token_hash = %s AND user_id = %s",
+            ("hash-race", result.account.user_id),
+        )
+        == 1
+    )
+    # over the API, a sign-in returns a refresh token that works
+    session = sign_in(client)
+    r = client.post("/v1/auth/refresh", json={"refresh_token": session["refresh_token"]})
+    assert r.status_code == 200
