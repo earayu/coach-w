@@ -20,6 +20,7 @@ import psycopg
 from livekit import rtc
 from livekit.agents import AgentServer, AgentSession, JobContext, cli
 
+from coachw.agent.advisor import AsyncCoachAdvisor
 from coachw.agent.coach import (
     GREETING,
     PRE_WORKOUT_GREETING,
@@ -50,8 +51,12 @@ from coachw.providers import (
     attach_workarounds,
     create_agent_session,
     default_provider,
+    set_delegate,
+    status_in_instructions,
+    uses_advisor,
     uses_v2_core,
 )
+from coachw.providers.magpie import advisor_brain
 from coachw.session import (
     AGENT_NAME,
     CONTROL_METHOD,
@@ -365,6 +370,9 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     turns = TurnLog()
     turns.attach(session)
+    advisor = start_advisor(provider, brain, agent, session, runner, card)
+    if advisor is not None:
+        ctx.add_shutdown_callback(advisor.finish)
     attach_workarounds(provider, session)
     voice_start = VoiceStart()
     feedback = FeedbackCatcher()
@@ -431,7 +439,14 @@ async def entrypoint(ctx: JobContext) -> None:
     if history and greeting in (GREETING, PRE_WORKOUT_GREETING):
         greeting = RECONNECT_GREETING
     session.generate_reply(instructions=greeting)
-    loop = CoachLoop(brain, agent, session, publish_cue, legacy=legacy)
+    loop = CoachLoop(
+        brain,
+        agent,
+        session,
+        publish_cue,
+        legacy=legacy,
+        status_note=status_in_instructions(provider),
+    )
     coach = asyncio.create_task(loop.run())
     ctx.add_shutdown_callback(lambda: _cancel(coach))
     if not legacy:
@@ -447,6 +462,32 @@ async def entrypoint(ctx: JobContext) -> None:
         task.add_done_callback(refreshes.discard)
 
     session.on("user_state_changed", on_user_state)
+
+
+def start_advisor(
+    provider: str,
+    brain: CoachBrain,
+    agent: CoachAgent,
+    session: AgentSession,
+    runner: RunnerContext | None,
+    card: str,
+) -> AsyncCoachAdvisor | None:
+    """Route B's background brain (COCH-33), when the provider uses one and Magpie has a key."""
+    if not uses_advisor(provider) or (thinker := advisor_brain(os.environ)) is None:
+        return None
+    advisor = AsyncCoachAdvisor(
+        thinker.think,
+        status=brain.status_summary,
+        set_memo=lambda memo: agent.set_note("strategy", memo),
+        speak=brain.offer_insight,
+        remember=runner.remember if runner is not None else None,
+        card=card,
+    )
+    brain.listeners.append(advisor.on_event)
+    session.on("conversation_item_added", advisor.on_item)
+    set_delegate(session, advisor.answer)
+    logger.info("advisor on for provider=%s", provider)
+    return advisor
 
 
 async def _cancel(*tasks: asyncio.Task) -> None:
