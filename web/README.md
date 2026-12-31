@@ -20,6 +20,8 @@ npm run smoke      # after a build: headless Chromium on 390×844 and 1280×800 
 | `src/lib/polyline.ts`, `geo.ts`, `draw.ts` | decode `summary_polyline`, project, draw glowing routes on a canvas (no map tiles) |
 | `src/lib/poster.ts` | share posters (1080×1920 PNG), drawn from numbers and routes only |
 | `src/lib/story.ts` | warm Chinese copy from the real numbers: headline, highlights, poster quotes, run badges |
+| `src/lib/dashCache.ts` | in-app instant open: per-year localStorage copies (stale-while-revalidate) and `window.__COACHW_BOOT_DATA__` |
+| `src/lib/appShell.ts` | in-app native feel: no page zoom, no selection or callouts |
 | `src/lib/autoPoster.ts` | the poster gallery's cards and the idle-time paint queue / cache (no "generate" button) |
 | `src/components/` | story banner, KPI cards, poster gallery, route map, heatmap, route cards, run list |
 | `scripts/fixture.mjs` | synthetic dashboard for tests and the smoke run (made-up routes) |
