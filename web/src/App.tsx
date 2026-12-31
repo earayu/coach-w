@@ -5,7 +5,10 @@ import { bootData, clearDashCache, dashCache } from "./lib/dashCache";
 import { pageOf, yearFromSearch } from "./route";
 import { DashboardPage } from "./components/DashboardPage";
 import { Notice } from "./components/States";
+import { DownloadPage } from "./components/DownloadPage";
 import { PrivacyPage } from "./components/PrivacyPage";
+import { SupportPage } from "./components/SupportPage";
+import { TermsPage } from "./components/TermsPage";
 
 export function App() {
   const page = pageOf(window.location.pathname);
@@ -25,6 +28,9 @@ export function App() {
   }
   if (page.kind === "app") return <AppDashboard />;
   if (page.kind === "privacy") return <PrivacyPage />;
+  if (page.kind === "terms") return <TermsPage />;
+  if (page.kind === "support") return <SupportPage />;
+  if (page.kind === "download") return <DownloadPage />;
   return <Notice kind="unknown" />;
 }
 

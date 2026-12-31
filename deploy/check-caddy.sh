@@ -39,6 +39,10 @@ check /u/demo 200 '<div id="app">'
 check /u/demo?year=2025 200 'cache-control: no-cache'
 check /app/dashboard 200 '<div id="app">'
 check /privacy 200 '<div id="app">'   # App Store privacy policy (COCH-42)
+check /terms 200 '<div id="app">'     # App Store terms of service (COCH-49)
+check /support 200 '<div id="app">'   # App Store support URL (COCH-49)
+check /download 200 'og:title'        # landing page with its share meta (COCH-49)
+check /terms?lang=en 200 'cache-control: no-cache'
 asset="$(curl -s "$base/u/demo" | grep -o '/web-assets/assets/[^"]*\.js' | head -1)"
 check "$asset" 200 'immutable'
 check /web-assets/assets/missing.js 404
@@ -48,4 +52,8 @@ check /rtc 502
 check /twirp/livekit.RoomService/ListRooms 502
 check /u 502                 # only /u/* is the web; the bare path stays with LiveKit
 check /privacy/x 502         # only the exact /privacy page
+check /terms/foo 502         # likewise /terms, /support and /download
+check /support/x 502
+check /download/ios 502
+check /downloads 502
 exit "$fail"

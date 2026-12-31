@@ -466,3 +466,89 @@ describe("privacy policy", () => {
     expect(root.querySelector("h1")?.textContent).toBe("Privacy Policy");
   });
 });
+
+describe("App Store pages and the way in (COCH-49)", () => {
+  const click = async (label: string) => {
+    const button = [...root.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    await act(async () => button.click());
+  };
+
+  it("routes only the exact static pages", () => {
+    for (const kind of ["privacy", "terms", "support", "download"] as const) {
+      expect(pageOf(`/${kind}`)).toEqual({ kind });
+      expect(pageOf(`/${kind}/x`)).toEqual({ kind: "unknown" });
+    }
+    expect(pageOf("/downloads")).toEqual({ kind: "unknown" });
+  });
+
+  it("states the subscription terms 3.1.2 asks for, in both languages", async () => {
+    const { TERMS } = await import("../src/components/TermsPage");
+    vi.spyOn(navigator, "languages", "get").mockReturnValue(["zh-CN"]);
+    vi.stubGlobal("fetch", vi.fn());
+    await mount("/terms");
+    expect(root.querySelector("h1")?.textContent).toBe("服务条款");
+    for (const words of ["永久免费", "自动续期", "24 小时", "Apple ID", "订阅", "reportaproblem.apple.com", "注销账号", "恢复购买"]) {
+      expect(root.textContent).toContain(words);
+    }
+    const privacy = [...root.querySelectorAll("a")].find((a) => a.textContent === "隐私政策" && a.closest(".privacy-card"));
+    expect(privacy?.getAttribute("href")).toBe("/privacy?lang=zh");
+    expect(fetch).not.toHaveBeenCalled();
+    await click("English");
+    expect(root.querySelector("h1")?.textContent).toBe("Terms of Service");
+    for (const words of ["auto-renew", "at least 24 hours before the end of the current period", "Payment is charged to your Apple ID", "Refunds"]) {
+      expect(root.textContent).toContain(words);
+    }
+    expect(TERMS.zh.sections.length).toBe(TERMS.en.sections.length);
+  });
+
+  it("answers the five common questions and gives a way to reach us", async () => {
+    const { SUPPORT } = await import("../src/components/SupportPage");
+    const { SUPPORT_EMAIL } = await import("../src/lib/site");
+    vi.spyOn(navigator, "languages", "get").mockReturnValue(["zh-CN"]);
+    vi.stubGlobal("fetch", vi.fn());
+    await mount("/support");
+    expect(root.querySelector("h1")?.textContent).toBe("技术支持");
+    expect(root.querySelectorAll(".faq").length).toBe(5);
+    for (const words of ["Apple 健康", "200 米", "公开我的跑步主页", "换教练", "恢复购买", "注销账号"]) expect(root.textContent).toContain(words);
+    expect(root.querySelector<HTMLAnchorElement>(".contact-btn")?.href).toContain(`mailto:${SUPPORT_EMAIL}`);
+    expect(SUPPORT.en.faqs.map((f) => f.id)).toEqual(SUPPORT.zh.faqs.map((f) => f.id));
+    render(null, root);
+    await mount("/support?lang=en");
+    expect(root.querySelector("h1")?.textContent).toBe("Support");
+  });
+
+  it("lands new runners on /download with the three features and the legal links", async () => {
+    vi.spyOn(navigator, "languages", "get").mockReturnValue(["zh-CN"]);
+    vi.stubGlobal("fetch", vi.fn());
+    await mount("/download");
+    expect(root.querySelector("h1")?.textContent).toBe("跑过的每一步，都值得被好好看见");
+    expect(root.querySelectorAll(".dl-feature").length).toBe(3);
+    expect(root.textContent).toContain("即将登陆 App Store");
+    expect(root.querySelector("[data-testid=testflight]")?.getAttribute("href")).toMatch(/^(https:\/\/testflight\.apple\.com\/|mailto:)/);
+    const nav = [...root.querySelectorAll(".doc-nav a")].map((a) => a.getAttribute("href"));
+    expect(nav).toEqual(["/download?lang=zh", "/privacy?lang=zh", "/terms?lang=zh", "/support?lang=zh"]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("puts the growth card at the very bottom of a public page, never on the in-app page", async () => {
+    const { dashboardOf, makeRuns } = await import("../scripts/fixture.mjs");
+    const body = JSON.stringify(dashboardOf(makeRuns(12), "all"));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200 })));
+    await mount("/u/demo");
+    const card = root.querySelector<HTMLAnchorElement>("[data-testid=growth-card]");
+    expect(card?.getAttribute("href")).toBe("/download");
+    expect(card?.textContent).toContain("用 Coach W 连接 Apple Health，10 秒生成你的专属跑步主页");
+    // after the map, heatmap and posters: only the footer follows it
+    const main = root.querySelector("main")!;
+    const order = [...main.children];
+    expect(order.indexOf(card!)).toBeGreaterThan(order.indexOf(main.querySelector(".map-card")!));
+    expect(card!.nextElementSibling?.tagName).toBe("FOOTER");
+
+    render(null, root);
+    window.__COACHW_AUTH__ = { accessToken: "a.eyJzdWIiOiJ1MSJ9.c" };
+    await mount("/app/dashboard");
+    expect(root.querySelector(".hero")).not.toBeNull();
+    expect(root.querySelector("[data-testid=growth-card]")).toBeNull();
+    expect(root.textContent).not.toContain("10 秒生成你的专属跑步主页");
+  });
+});

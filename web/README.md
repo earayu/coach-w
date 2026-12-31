@@ -1,7 +1,8 @@
 # web
 
 The running pages (`docs/spec.md` 11.3): a public page `/u/{handle}` and the page the iOS app
-opens in a WebView, `/app/dashboard`. Preact + Vite, built to static files that Caddy serves
+opens in a WebView, `/app/dashboard`; plus the static App Store pages `/privacy`, `/terms`,
+`/support` and the landing page `/download` (COCH-42, COCH-49). Preact + Vite, built to static files that Caddy serves
 (`web/Dockerfile`, `deploy/Caddyfile`); no Node process runs on the server.
 
 ```sh
@@ -15,6 +16,9 @@ npm run smoke      # after a build: headless Chromium on 390×844 and 1280×800 
 | Path | What |
 |---|---|
 | `src/App.tsx`, `src/route.ts` | which page a URL is |
+| `src/lib/site.ts` | site URL, support email, TestFlight / App Store links, page language |
+| `src/components/DocShell.tsx` | frame of the static pages: brand, 中文 / English switch, links between them |
+| `src/components/{Privacy,Terms,Support,Download}Page.tsx` | the static pages; `GrowthCard` (in `DownloadPage.tsx`) sits at the bottom of `/u/{handle}` only |
 | `src/lib/auth.ts` | `/app/dashboard` credentials: injected `window.__COACHW_AUTH__`, or `#invite=…&athlete=…` (cleared at once), kept in `sessionStorage`; never in a query string |
 | `src/lib/api.ts` | the two dashboard endpoints |
 | `src/lib/polyline.ts`, `geo.ts`, `draw.ts` | decode `summary_polyline`, project, draw glowing routes on a canvas (no map tiles) |

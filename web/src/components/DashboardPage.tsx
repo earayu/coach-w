@@ -7,6 +7,7 @@ import { posterFileName } from "../lib/poster";
 import { sharePng } from "../lib/share";
 import { distanceHeadline, highlights, runBadge, subline } from "../lib/story";
 import type { Dashboard, Run, Year } from "../lib/types";
+import { GrowthCard } from "./DownloadPage";
 import { Heatmap } from "./Heatmap";
 import { Kpis, MonthlyBars } from "./Kpis";
 import { PosterGallery } from "./PosterGallery";
@@ -361,6 +362,9 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, 
           </section>
         </>
       )}
+
+      {/* public pages only, below everything: never on the in-app page (/app/dashboard) */}
+      {mode === "public" && <GrowthCard />}
 
       <footer class="foot muted small">
         <span>Coach W · 实时语音跑步教练</span>
