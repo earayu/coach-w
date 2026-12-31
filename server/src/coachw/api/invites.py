@@ -56,6 +56,12 @@ class InviteBook:
             invites.append(Invite(code, name, daily))
         return cls(invites)
 
+    def by_name(self, name: str | None) -> Invite | None:
+        """The invite an account was first written under, for its daily minutes (COCH-39)."""
+        if not name:
+            return None
+        return next((i for i in self._invites if i.name == name), None)
+
     def find(self, code: str) -> Invite | None:
         """Constant-time lookup so response timing does not leak code prefixes."""
         found = None

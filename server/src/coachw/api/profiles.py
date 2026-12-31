@@ -1,8 +1,8 @@
 """The athlete's own profile and dashboard, and the public page's data (COCH-25).
 
-- `GET / PATCH /v1/me/profile`, `GET /v1/me/dashboard?year=all|YYYY`: the athlete, recognised
-  today by invite code + athlete id in headers (`X-Invite-Code`, `X-Athlete-Id`). `authenticate`
-  is the one place that decides who is asking; Sign in with Apple will add a Bearer JWT there.
+- `GET / PATCH /v1/me/profile`, `GET /v1/me/dashboard?year=all|YYYY`: the athlete, recognised by
+  a Sign in with Apple access token (`Authorization: Bearer`, COCH-39) or by invite code + athlete
+  id in headers (`X-Invite-Code`, `X-Athlete-Id`); `api/deps.py` decides which.
 - `GET /v1/u/{handle}/dashboard?year=all|YYYY`: no sign-in. Only for a user whose page is public;
   every other case is the same 404, so the answer never tells a private page from a missing one.
 
@@ -23,12 +23,12 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
 
-from coachw.api.invites import InviteBook
-from coachw.session import parse_athlete_id
+from coachw.api.deps import Authenticator, Principal
 from coachw.workouts.dashboard import dashboard, parse_year
 from coachw.workouts.store import (
     MAX_DISPLAY_NAME,
     MAX_TRIM_M,
+    AccountGone,
     HandleTaken,
     WorkoutStore,
     WrongInvite,
@@ -82,44 +82,39 @@ def _year(raw: str) -> int | None:
         raise HTTPException(422, "year must be 'all' or YYYY") from None
 
 
-def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRouter:
+def profiles_router(auth: Authenticator, store: WorkoutStore | None) -> APIRouter:
     router = APIRouter()
     if store is None:
         # No database: these routes answer 404 like any unknown path.
         return router
 
-    def authenticate(
+    async def authenticate(
         authorization: str, invite_code: str | None, athlete_id: str | None
-    ) -> tuple[str, str]:
-        """(athlete id, invite name) of who is asking. Bearer tokens (Sign in with Apple,
-        Phase 2) will be read here."""
-        if authorization.lower().startswith("bearer "):
-            raise HTTPException(401, "bearer tokens are not supported yet")
-        if not invite_code or not athlete_id:
-            raise HTTPException(401, "X-Invite-Code and X-Athlete-Id are required")
-        try:
-            athlete = parse_athlete_id(athlete_id)
-        except ValueError:
-            raise HTTPException(422, "athlete_id must be a UUID") from None
-        invite = invites.find(invite_code)
-        if invite is None:
-            logger.info("profile rejected: unknown invite code athlete_id=%s", athlete)
-            raise HTTPException(401, "unknown invite code")
-        return athlete, invite.name
+    ) -> Principal:
+        return await auth.principal(authorization, invite_code, athlete_id)
 
-    async def as_owner(fn: Callable[..., Any], *args: Any) -> Any:
+    async def as_owner(fn: Callable[..., Any], who: Principal, *args: Any) -> Any:
+        """Run a store call as `who`. A signed-in account is reached by its user id, so a
+        request racing `DELETE /v1/me` gets 401 and never brings the account back."""
         try:
-            return await asyncio.to_thread(fn, *args)
+            return await asyncio.to_thread(
+                fn, who.athlete_id, who.invite_name, *args, user_id=who.user_id
+            )
+        except AccountGone:
+            logger.info("profile rejected: account deleted athlete_id=%s", who.athlete_id)
+            raise HTTPException(401, "account not found", {"WWW-Authenticate": "Bearer"}) from None
         except WrongInvite:
-            logger.info("profile rejected: athlete bound to another invite athlete_id=%s", args[0])
+            logger.info(
+                "profile rejected: athlete bound to another invite athlete_id=%s", who.athlete_id
+            )
             raise HTTPException(403, "this athlete belongs to another invite") from None
 
     @router.get("/v1/me/profile")
     async def get_profile(
         x_invite_code: Invite = None, x_athlete_id: Athlete = None, authorization: Auth = ""
     ) -> dict[str, Any]:
-        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
-        profile = await as_owner(store.profile, athlete, invite)
+        who = await authenticate(authorization, x_invite_code, x_athlete_id)
+        profile = await as_owner(store.profile, who)
         return profile.private()
 
     @router.patch("/v1/me/profile")
@@ -129,7 +124,7 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
         x_athlete_id: Athlete = None,
         authorization: Auth = "",
     ) -> Any:
-        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
+        who = await authenticate(authorization, x_invite_code, x_athlete_id)
         try:
             body = ProfileChanges.model_validate_json(await request.body())
         except ValidationError as e:
@@ -137,10 +132,10 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
             return JSONResponse({"detail": errors}, status_code=422)
         changes = body.model_dump(include=body.model_fields_set)
         try:
-            profile = await as_owner(store.update_profile, athlete, invite, changes)
+            profile = await as_owner(store.update_profile, who, changes)
         except HandleTaken:
             raise HTTPException(409, "this handle is taken") from None
-        logger.info("profile updated athlete_id=%s fields=%s", athlete, sorted(changes))
+        logger.info("profile updated athlete_id=%s fields=%s", who.athlete_id, sorted(changes))
         return profile.private()
 
     @router.get("/v1/me/dashboard")
@@ -150,9 +145,9 @@ def profiles_router(invites: InviteBook, store: WorkoutStore | None) -> APIRoute
         x_athlete_id: Athlete = None,
         authorization: Auth = "",
     ) -> dict[str, Any]:
-        athlete, invite = authenticate(authorization, x_invite_code, x_athlete_id)
+        who = await authenticate(authorization, x_invite_code, x_athlete_id)
         chosen = _year(year)
-        user_id, profile = await as_owner(store.own_user, athlete, invite)
+        user_id, profile = await as_owner(store.own_user, who)
         rows = await asyncio.to_thread(store.runs, user_id)
         return dashboard(profile.public(), rows, chosen)
 

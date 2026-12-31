@@ -1,4 +1,8 @@
-"""Token API: invite code -> short-lived LiveKit token for one coach session (spec 3.1).
+"""Token API: invite code or signed-in account -> short-lived LiveKit token for one coach
+session (spec 3.1).
+
+Also signs people in with Apple and deletes accounts (`auth.py`, COCH-39); every athlete
+endpoint decides who is asking in `deps.py` (Bearer token first, invite code otherwise).
 
 Also keeps runs in PostgreSQL and relays the owner's to running_page (`running_page.py`,
 spec 11.1), and serves profiles and dashboards (`profiles.py`, COCH-25)."""
@@ -11,37 +15,47 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Annotated
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from livekit import api
 from pydantic import BaseModel
 
+from coachw.api.auth import auth_router
 from coachw.api.config import ApiSettings
+from coachw.api.deps import Authenticator
 from coachw.api.profiles import profiles_router
 from coachw.api.quota import MinuteLedger
 from coachw.api.running_page import Dispatch, running_page_router
 from coachw.api.tokens import issue_token, new_room_name
+from coachw.auth.accounts import AccountStore
+from coachw.auth.apple import AppleKeys, AppleVerifier
+from coachw.auth.session_tokens import SessionTokens
 from coachw.db.database import Database
 from coachw.providers import PROVIDER_BY_ID
-from coachw.session import SessionMeta, parse_athlete_id
+from coachw.session import SessionMeta
 from coachw.workouts.store import WorkoutStore, WrongInvite
 
 # Only athlete_id and room are logged; never the invite code or the person's name (spec 11).
 logger = logging.getLogger("coachw.api")
 
+# module level: FastAPI resolves these annotations by name
+Authorization = Annotated[str, Header()]
+
 RUNNER_USER_TIMEOUT_S = 2.0
 
 
 class SessionRequest(BaseModel):
-    invite_code: str
-    athlete_id: str
+    # the installed apps; ignored when the request carries a Bearer token (COCH-39)
+    invite_code: str = ""
+    athlete_id: str = ""
     # voice provider chosen in the app (GET /v1/providers ids); "" = server default
     voice_provider: str = ""
 
 
 class ProvidersRequest(BaseModel):
-    invite_code: str
+    invite_code: str = ""
 
 
 class SessionResponse(BaseModel):
@@ -83,9 +97,11 @@ def create_app(
     has_coach: CoachCheck | None = None,
     running_page_dispatch: Dispatch | None = None,
     database: Database | None = None,
+    apple_keys: AppleKeys | None = None,
 ) -> FastAPI:
     """`database`: an open pool to use (tests); otherwise one is opened from
-    `settings.database_url`, migrated, and closed when the app stops."""
+    `settings.database_url`, migrated, and closed when the app stops. `apple_keys`: Apple's
+    signing keys (tests pass their own); by default fetched from Apple."""
     owned = None
     if database is None and settings.database_url:
         owned = database = Database(settings.database_url).open()
@@ -99,11 +115,25 @@ def create_app(
 
     app = FastAPI(title="coach-w token API", docs_url=None, redoc_url=None, lifespan=lifespan)
     store = WorkoutStore(database) if database is not None else None
+    accounts = AccountStore(database) if database is not None else None
+    tokens = apple = None
+    if settings.auth.enabled and accounts is not None:
+        tokens = SessionTokens(
+            settings.auth.jwt_secret,
+            access_ttl_s=settings.auth.access_ttl_s,
+            refresh_ttl_s=settings.auth.refresh_ttl_s,
+            clock=clock,
+        )
+        apple = AppleVerifier(apple_keys or AppleKeys(), settings.auth.apple_bundle_id)
+    elif not settings.auth.enabled:
+        logger.info("JWT_SECRET unset: Sign in with Apple is off, invite codes only")
+    auth = Authenticator(settings.invites, tokens, accounts if tokens else None)
+    app.include_router(auth_router(auth, accounts if tokens else None, tokens, apple))
     running_page, app.state.running_page_sync = running_page_router(
-        settings.running_page, settings.invites, store, running_page_dispatch
+        settings.running_page, auth, store, running_page_dispatch
     )
     app.include_router(running_page)
-    app.include_router(profiles_router(settings.invites, store))
+    app.include_router(profiles_router(auth, store))
     has_coach = has_coach or livekit_coach_check(settings)
     ledger = MinuteLedger(settings.quota_tz)
     # One room per athlete until LiveKit finishes it: a phone that reconnects (its own retry, a
@@ -115,7 +145,7 @@ def create_app(
         api.TokenVerifier(settings.livekit_api_key, settings.livekit_api_secret)
     )
 
-    async def runner_user(athlete_id: str, invite_name: str) -> str:
+    async def runner_user(athlete_id: str, invite_name: str | None) -> str:
         """The athlete's user id for the coach's history and memories (COCH-28), resolved under
         their invite like every other write; "" when there is none to give."""
         if store is None:
@@ -144,8 +174,10 @@ def create_app(
         return {"ok": True}
 
     @app.post("/v1/providers")
-    async def list_providers(req: ProvidersRequest) -> dict:
-        if settings.invites.find(req.invite_code) is None:
+    async def list_providers(req: ProvidersRequest, authorization: Authorization = "") -> dict:
+        if await auth.from_bearer(authorization) is None and (
+            settings.invites.find(req.invite_code) is None
+        ):
             raise HTTPException(401, "unknown invite code")
         return {
             "default_provider": settings.default_provider,
@@ -155,15 +187,18 @@ def create_app(
     # async on purpose: FastAPI runs plain `def` handlers in a thread pool, where parallel requests
     # and the webhook would read and replace the ledger at the same time. Nothing here blocks.
     @app.post("/v1/session")
-    async def create_session(req: SessionRequest) -> SessionResponse:
-        try:
-            athlete_id = parse_athlete_id(req.athlete_id)
-        except ValueError:
-            raise HTTPException(422, "athlete_id must be a UUID") from None
-        invite = settings.invites.find(req.invite_code)
-        if invite is None:
-            logger.info("rejected: unknown invite code athlete_id=%s", athlete_id)
-            raise HTTPException(401, "unknown invite code")
+    async def create_session(
+        req: SessionRequest, authorization: Authorization = ""
+    ) -> SessionResponse:
+        who = await auth.principal(authorization, req.invite_code, req.athlete_id)
+        athlete_id = who.athlete_id
+        # Daily minutes: the invite's (shared by every athlete on it, also once signed in), or
+        # the account's own allowance for an account that came without an invite.
+        if who.invite is not None:
+            quota_key, daily_minutes = who.invite.code, who.invite.daily_minutes
+        else:
+            quota_key = f"account:{who.user_id}"
+            daily_minutes = settings.auth.account_daily_minutes
 
         provider = req.voice_provider.strip()
         if provider:
@@ -176,9 +211,9 @@ def create_app(
                 # the keys live on the server only; the phone cannot fix this
                 raise HTTPException(400, f"voice provider '{provider}' is not available")
         effective_provider = provider or settings.default_provider
-        user_id = await runner_user(athlete_id, invite.name)
+        user_id = who.user_id or await runner_user(athlete_id, who.invite_name)
 
-        key = (invite.code, athlete_id)
+        key = (quota_key, athlete_id)
         entry = rooms.get(key)
         candidate = entry[0] if entry is not None and entry[1] == effective_provider else None
         # Check LiveKit before touching the ledger so everything below runs without yielding
@@ -193,8 +228,8 @@ def create_app(
             and cur[0] == candidate
         ):
             del rooms[key]
-        ledger.supersede(invite.code, athlete_id)
-        remaining = invite.daily_minutes * 60 - ledger.used_s(invite.code, now)
+        ledger.supersede(quota_key, athlete_id)
+        remaining = daily_minutes * 60 - ledger.used_s(quota_key, now)
         cur_entry = rooms.get(key)
         room = (
             candidate
@@ -202,7 +237,7 @@ def create_app(
             else None
         )
         reused = room is not None and ledger.reuse(
-            room, invite.code, athlete_id, now, settings.token_ttl_s
+            room, quota_key, athlete_id, now, settings.token_ttl_s
         )
         if not reused and remaining < settings.min_session_s:
             logger.info("rejected: daily minutes used up athlete_id=%s", athlete_id)
@@ -220,7 +255,7 @@ def create_app(
         )
         if not reused:
             ledger.reserve(
-                invite.code,
+                quota_key,
                 issued.room,
                 issued.identity,
                 meta.max_session_s,

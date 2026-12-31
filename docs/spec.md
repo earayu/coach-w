@@ -102,11 +102,25 @@ erDiagram
 - 运动者资料是会话的输入，不写死在提示词或代码里。
 - 邀请码校验集中在 token API 一处，以后整体换成正式登录。
 
-**以后（开放注册时）：**
+**Sign in with Apple 账号（2027-01-01，维护者要求，COCH-39 · P2.1a 服务端底座）：**
 
-- 用 Sign in with Apple 换掉邀请码，服务端加账号表（届时再选数据库）。
-- 运动历史和教练记忆在用户同意后同步到服务端。
-- 按账号做配额和计费。
+任何跑者从 App Store 下载即可用 Apple ID 登录，不再需要邀请码；邀请码在 iOS 切到 Apple 登录（P2.1b）并验证前继续可用（双模）。
+
+- 数据：`users` 行仍然就是运动者（`athlete_id` 仍是教练、LiveKit identity、跑步记录的键），加 `apple_sub`（唯一）、`email`（Apple 给的地址，常是隐私中继，私有，不返回、不进日志）、`subscription_tier`（默认 `free`，P2.3 收费预留，目前全部功能对所有人开放）。`refresh_tokens` 只存 SHA-256（迁移 `0003_apple_auth.sql`）。
+- `POST /v1/auth/apple` `{identity_token, nonce?, display_name?, invite_code?, athlete_id?}`：用 Apple 官方 JWKS（`https://appleid.apple.com/auth/keys`，内存缓存 1 小时，未知 `kid` 最多每分钟提前刷新一次；Apple 不可达时用已缓存的公钥，一个都没有时 503）验 RS256 签名、`iss == https://appleid.apple.com`、`aud == APPLE_BUNDLE_ID`（默认 `com.earayu.coachw`）、`exp`（60 秒时钟偏差）、`iat`、`sub`；带 `nonce` 时校验 token 里的 `nonce` 等于它的 SHA-256。失败 401。
+  - 新 Apple ID：新建一行，服务端生成 `athlete_id`，不绑邀请码，`is_public=false`、`privacy_trim_m=200`、随机可读 handle `runner-xxxxxx`。同一 Apple ID 再登录得到同一账号。
+  - 种子用户认领：首次登录时带上原来的邀请码 + `athlete_id`，把 Apple ID 绑到原来那一行，跑步记录和教练记忆原样保留。仅当这个邀请码就是该运动者绑定的邀请码、且该行还没绑任何 Apple ID 时允许；邀请码不对、不存在或已被别的 Apple ID 绑定一律 403；这个 Apple ID 已有别的账号时 409。邀请码只在 Apple 验签通过后才查，所以这个接口不能拿来试邀请码。认领后该行保留 `invite_name`，旧版 App 用邀请码照常可用。
+  - 返回 `{token_type: "Bearer", access_token, expires_in, refresh_token, refresh_expires_in, user: {athlete_id, handle, display_name, is_public, privacy_trim_m, subscription_tier}, created, claimed}`。
+- 会话：access token 是 HS256 JWT（`JWT_SECRET`，至少 32 字节，`sub` = `users.id`，默认 15 分钟 `COACHW_ACCESS_TOKEN_TTL_S`）；每个请求都按 `sub` 查用户，账号删了 token 立刻失效。refresh token 32 字节随机，默认 60 天（`COACHW_REFRESH_TOKEN_TTL_DAYS`）。`POST /v1/auth/refresh` 每次轮换，旧的立即作废；已作废的再被使用视为泄露，该用户全部 refresh token 作废。`POST /v1/auth/logout` 作废一个（幂等 204）。**没有默认密钥**：未设 `JWT_SECRET` 时这些接口 503、不接受任何 Bearer，邀请码照常；设了但太短时 API 启动失败。
+- 双模鉴权（`api/deps.py`，唯一判断"是谁"的地方）：`/v1/me/*`、`/v1/session`、`/v1/providers`、`POST /v1/running-page/workouts` 先认 `Authorization: Bearer`（有这个头就必须有效，否则 401，不回退到邀请码），运动者取 token 用户那一行的 `athlete_id`，请求里带的任何 `athlete_id` / 邀请码都忽略；没有 Bearer 时照旧认邀请码 + `athlete_id`。Apple-only 账号没有邀请码，用邀请码访问它的 `athlete_id` 一律 403。
+- 语音分钟：认领过的账号沿用原邀请码的每日分钟（和旧 App 共用同一份账本与房间）；没有邀请码的账号用 `COACHW_ACCOUNT_DAILY_MINUTES`（默认 30）。
+- running_page 上传仍受 `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` 约束（11.1），新账号上传 403；普通账号的跑步同步入库另开一单决定。
+- 注销（App Store 审核指南 5.1.1(v)）：`DELETE /v1/me`，只接受 Bearer（邀请码 401），一个事务内删掉该用户的 `coach_memories`、`refresh_tokens`、`workouts` 和 `users` 行，只按这个 `user_id` 删；公开主页立刻 404；重复调用 204。服务端对话记录（`COACHW_TRANSCRIPT_DIR`，在 Agent 主机上按 `athlete_id` 存）和已经发布到 running_page 公开仓库的数据不在这次删除里，待后续处理。
+
+**以后：**
+
+- iOS 切到 Sign in with Apple（P2.1b），之后下线邀请码。
+- 分钟账本进数据库；按 `subscription_tier` 做配额和计费（P2.3）。
 
 ## 4. 教练如何工作
 
@@ -574,7 +588,7 @@ server/
     protocol.py      线协议 v1
     session.py       token API 与 Agent 之间的约定：Agent 名、SessionMeta、athlete_id 校验
     agent/           LiveKit Agent：worker（入口、会话上限）、coach（提示词、工具）、loop（每秒教练循环）
-    api/             token API：app（FastAPI）、invites、quota（分钟账本）、tokens、config；running_page（11.1）、profiles（个人 / 公开主页数据，11.2）、migrate_running_page（旧 JSON 导入）
+    api/             token API：app（FastAPI）、auth（Sign in with Apple、会话、注销，COCH-39）、deps（双模鉴权）、invites、quota（分钟账本）、tokens、config；running_page（11.1）、profiles（个人 / 公开主页数据，11.2）、migrate_running_page（旧 JSON 导入）
     db/              PostgreSQL 连接池与幂等迁移（migrations/*.sql，`python -m coachw.db.migrate`，11.2）
     workouts/        跑步记录：store（入库、合并、导出）、privacy（起终点裁剪 + polyline）、dashboard（统计）
     coach/           MetricsState、Director、EventEngine、CueQueue、CoachBrain（M3，4.8）
