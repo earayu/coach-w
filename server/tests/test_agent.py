@@ -264,10 +264,10 @@ def test_the_coach_is_told_to_look_around_instead_of_guessing_places():
 def test_start_asks_the_athletes_phone():
     phone = FakeParticipant(json.dumps({"ok": True, "status": "starting"}))
     room = SimpleNamespace(local_participant=phone)
-    assert asyncio.run(ask_phone_to_start(room, "athlete-1", "cycling"))["ok"] is True
+    assert asyncio.run(ask_phone_to_start(room, "athlete-1", "running"))["ok"] is True
     [call] = phone.calls
     assert call["method"] == "coach.start" and json.loads(call["payload"]) == {
-        "activity": "cycling"
+        "activity": "running"
     }
     room = SimpleNamespace(local_participant=FakeParticipant(error=TimeoutError()))
     assert asyncio.run(ask_phone_to_start(room, "a", "running"))["ok"] is False
@@ -284,16 +284,16 @@ def start_tool_agent(started: list[str]) -> CoachAgent:
 def test_start_workout_tool_starts_only_when_no_workout_runs():
     started: list[str] = []
     agent = start_tool_agent(started)
-    for dropped in ("walking", "hiking", "other", "swimming"):
+    for dropped in ("cycling", "walking", "hiking", "other", "swimming"):
         assert json.loads(asyncio.run(agent.start_workout(None, dropped)))["ok"] is False
-    ok = json.loads(asyncio.run(agent.start_workout(None, "cycling")))
-    assert ok["ok"] is True and started == ["cycling"]
+    ok = json.loads(asyncio.run(agent.start_workout(None, "running")))
+    assert ok["ok"] is True and started == ["running"]
     agent.brain.on_frame(MetricsFrame.from_dict(FULL))
     busy = json.loads(asyncio.run(agent.start_workout(None, "running")))
     assert busy == {"ok": False, "reason": "a workout is already running"}
-    assert started == ["cycling"]
+    assert started == ["running"]
 
 
 def test_the_coach_starts_the_workout_only_when_asked():
     assert "start_workout" in INSTRUCTIONS and "明确要开始" in INSTRUCTIONS
-    assert "只支持跑步和骑行" in INSTRUCTIONS
+    assert "只陪跑步" in INSTRUCTIONS

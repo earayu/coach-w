@@ -26,6 +26,18 @@ jobs:
     defaults:
       run:
         working-directory: server
+    services:
+      # the same image as deploy/docker-compose.yml; tests make their own databases on it
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s
+          --health-retries 20
+    env:
+      COACHW_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -44,8 +56,11 @@ jobs:
           NODE_IP: 203.0.113.10
           LIVEKIT_API_KEY: ci
           LIVEKIT_API_SECRET: ci-secret
+          POSTGRES_PASSWORD: ci
       - run: docker build -t coachw-server:ci server
-      - run: docker run --rm coachw-server:ci python -c "import coachw.api.app, coachw.agent.worker"
+      - run: >-
+          docker run --rm coachw-server:ci python -c
+          "import coachw.api.app, coachw.agent.worker, coachw.db.migrate, coachw.api.migrate_running_page"
   coachkit:
     runs-on: macos-latest
     defaults:

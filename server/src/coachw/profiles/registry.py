@@ -5,12 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 
 from coachw.profiles.base import ActivityProfile
-from coachw.profiles.cycling import CYCLING
 from coachw.profiles.fallback import FALLBACK
 from coachw.profiles.running import RUNNING
 
-# coach-w coaches running and cycling only (COCH-24)
-PROFILES: tuple[ActivityProfile, ...] = (RUNNING, CYCLING)
+# coach-w coaches running only (COCH-25; walking and hiking went in COCH-24, cycling in COCH-25)
+PROFILES: tuple[ActivityProfile, ...] = (RUNNING,)
 
 
 def _index(profiles: tuple[ActivityProfile, ...]) -> dict[str, ActivityProfile]:
@@ -38,8 +37,8 @@ def activity_spoken_in(text: str) -> str | None:
 
 
 def profile_for(activity: str) -> ActivityProfile:
-    """The profile for `activity`; any other name (e.g. a walking workout started from an older
-    app) gets the fallback rather than an error."""
+    """The profile for `activity`; any other name (e.g. a cycling or walking workout started from
+    an older app) gets the fallback rather than an error."""
     if profile := _BY_ACTIVITY.get(activity):
         return profile
     # claim the activity so the session does not reload the fallback on every frame

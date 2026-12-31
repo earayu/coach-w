@@ -30,6 +30,9 @@ class InviteBook:
     def __len__(self) -> int:
         return len(self._invites)
 
+    def names(self) -> set[str]:
+        return {i.name for i in self._invites}
+
     @classmethod
     def parse(cls, raw: str) -> InviteBook:
         invites = []

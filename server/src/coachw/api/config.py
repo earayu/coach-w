@@ -28,6 +28,8 @@ class ApiSettings:
     default_provider: str = DEFAULT_PROVIDER
     providers: tuple[ProviderStatus, ...] = ()
     running_page: RunningPageSettings = RunningPageSettings()
+    # PostgreSQL for runs and profiles (COCH-25); empty turns those endpoints off (404)
+    database_url: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ApiSettings:
@@ -53,4 +55,5 @@ class ApiSettings:
             default_provider=default_provider(env),
             providers=provider_catalog(env),
             running_page=RunningPageSettings.from_env(env),
+            database_url=env.get("COACHW_DATABASE_URL", "").strip(),
         )

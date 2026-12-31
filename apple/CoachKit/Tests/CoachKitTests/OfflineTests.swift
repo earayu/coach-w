@@ -118,7 +118,7 @@ import Testing
 }
 
 @Test func offlineCoachGroupsKilometresForLongSplits() {
-    var w = SynthWorkout(activity: "cycling", config: .init(splitKm: 5))
+    var w = SynthWorkout(activity: "running", config: .init(splitKm: 5))
     w.run(1500, speed: 7)  // 10.5 km
     #expect(w.kinds == ["split:1", "split:2"])
     #expect(w.cues[1].speech.hasPrefix("第 10 公里，这 5 公里用时"))

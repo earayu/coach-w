@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from coachw.api.app import create_app
 from coachw.api.config import ApiSettings
 from coachw.api.running_page import RunningPageSettings, SyncTrigger
+from coachw.db.database import Database
 
 ALICE = "alice-invite-01"
 BOB = "bob-invite-0002"
@@ -60,19 +61,22 @@ class Dispatches:
             raise ConnectionError("GitHub unreachable")
 
 
-def env(data_dir: Path, **extra: str) -> dict:
+def env(**extra: str) -> dict:
     return {
         **BASE_ENV,
-        "RUNNING_PAGE_DATA_DIR": str(data_dir),
         "RUNNING_PAGE_READ_TOKEN": READ_TOKEN,
         "RUNNING_PAGE_ALLOWED_ATHLETE_IDS": f" {OWNER.upper()} ",
         **extra,
     }
 
 
-def make_client(environ: dict, dispatch: Dispatches | None = None) -> TestClient:
+def make_client(
+    environ: dict, database: Database | None, dispatch: Dispatches | None = None
+) -> TestClient:
     return TestClient(
-        create_app(ApiSettings.from_env(environ), running_page_dispatch=dispatch),
+        create_app(
+            ApiSettings.from_env(environ), running_page_dispatch=dispatch, database=database
+        ),
     )
 
 
@@ -82,8 +86,8 @@ def dispatches() -> Dispatches:
 
 
 @pytest.fixture
-def client(tmp_path: Path, dispatches: Dispatches) -> TestClient:
-    return make_client(env(tmp_path), dispatches)
+def client(database: Database, dispatches: Dispatches) -> TestClient:
+    return make_client(env(), database, dispatches)
 
 
 def upload(client: TestClient, workouts, athlete=OWNER, code=ALICE, trigger_sync=None):
@@ -104,14 +108,14 @@ def export(client: TestClient, token=READ_TOKEN, **params):
 # --- access ---
 
 
-def test_feature_off_without_data_dir():
-    c = make_client(BASE_ENV)
+def test_feature_off_without_a_database():
+    c = make_client(BASE_ENV, None)
     assert upload(c, [RUN]).status_code == 404
     assert export(c).status_code == 404
 
 
-def test_read_side_closed_without_token(tmp_path):
-    c = make_client(env(tmp_path, RUNNING_PAGE_READ_TOKEN=""))
+def test_read_side_closed_without_token(database):
+    c = make_client(env(RUNNING_PAGE_READ_TOKEN=""), database)
     assert upload(c, [RUN]).status_code == 200
     assert export(c).status_code == 404
 
@@ -125,14 +129,25 @@ def test_only_allowed_athletes_may_write(client):
     assert export(client).json() == {"data": {"workouts": []}}
 
 
-def test_empty_allowlist_lets_nobody_write(tmp_path):
-    c = make_client(env(tmp_path, RUNNING_PAGE_ALLOWED_ATHLETE_IDS=""))
+def test_another_invite_cannot_write_to_a_bound_athlete(client, caplog):
+    caplog.set_level("DEBUG")
+    assert upload(client, [RUN]).status_code == 200  # binds OWNER to Alice's invite
+    # Bob's invite is valid and OWNER is on the allowlist, but OWNER is not Bob's
+    r = upload(client, [run(id="6F1C2B9E-0000-4000-8000-0000000000B0")], code=BOB)
+    assert r.status_code == 403
+    assert [w["id"] for w in export(client).json()["data"]["workouts"]] == [RUN["id"]]
+    for secret in ("Alice", "Bob", ALICE, BOB):
+        assert secret not in caplog.text and secret not in r.text
+
+
+def test_empty_allowlist_lets_nobody_write(database):
+    c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=""), database)
     assert upload(c, [RUN]).status_code == 403
 
 
-def test_bad_allowlist_entry_stops_startup(tmp_path):
+def test_bad_allowlist_entry_stops_startup():
     with pytest.raises(ValueError, match="RUNNING_PAGE_ALLOWED_ATHLETE_IDS"):
-        ApiSettings.from_env(env(tmp_path, RUNNING_PAGE_ALLOWED_ATHLETE_IDS="earayu"))
+        ApiSettings.from_env(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS="earayu"))
 
 
 def test_athlete_id_must_be_uuid(client):
@@ -243,19 +258,42 @@ def test_later_upload_without_optional_fields_keeps_them(client):
     assert export(client).json()["data"]["workouts"] == [RUN]
 
 
-def test_runs_survive_a_restart(tmp_path, dispatches):
-    upload(make_client(env(tmp_path), dispatches), [RUN])
-    restarted = make_client(env(tmp_path), dispatches)
+def test_runs_survive_a_restart(database, dispatches):
+    upload(make_client(env(), database, dispatches), [RUN])
+    restarted = make_client(env(), database, dispatches)
     assert export(restarted).json()["data"]["workouts"] == [RUN]
     assert upload(restarted, [RUN]).json()["unchanged"] == 1
 
 
-def test_files_are_private_and_not_named_by_id(tmp_path, client):
+def test_runs_are_kept_per_athlete_and_export_only_the_owners(database):
+    # two athletes may both write (both allowed); only the first is published to running_page
+    second = str(uuid.uuid4())
+    c = make_client(env(RUNNING_PAGE_ALLOWED_ATHLETE_IDS=f"{OWNER},{second}"), database)
+    assert upload(c, [RUN]).json()["created"] == 1
+    other = run(distance={"qty": 9000.0, "units": "m"})  # same HealthKit id, other athlete
+    assert upload(c, [other], athlete=second).json()["created"] == 1
+    with database.connection() as conn:
+        count = conn.execute("SELECT count(*) AS n FROM workouts").fetchone()["n"]
+    assert count == 2
+    owner_only = make_client(env(), database)
+    assert export(owner_only).json()["data"]["workouts"] == [RUN]
+
+
+def test_upload_fills_the_typed_columns(client, database):
     upload(client, [RUN])
-    files = list((tmp_path / "workouts").iterdir())
-    assert len(files) == 1
-    assert RUN["id"] not in files[0].name
-    assert files[0].stat().st_mode & 0o077 == 0
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT w.*, u.athlete_id FROM workouts w JOIN users u ON u.id = w.user_id"
+        ).fetchone()
+    assert row["athlete_id"] == OWNER and row["external_id"] == RUN["id"]
+    assert row["tz_offset"] == "+08:00" and row["local_date"].isoformat() == "2026-12-30"
+    assert row["distance_m"] == 6520.5 and row["duration_s"] == 2112.0
+    assert row["avg_speed_mps"] == 6520.5 / 2112.0
+    assert row["avg_heart_rate"] == 154.0 and row["elevation_gain_m"] == 42.0
+    assert row["is_indoor"] is False
+    # the synthetic route is ~140 m long: nothing survives the default 200 m trim
+    assert row["summary_polyline"] is None
+    assert row["raw_route_json"] == RUN["route"]
 
 
 def test_export_sorted_and_since(client):
@@ -305,21 +343,21 @@ def test_history_batches_trigger_once_at_the_end(client, dispatches):
     assert dispatches.count == 1
 
 
-def test_github_failure_does_not_fail_the_upload(tmp_path):
+def test_github_failure_does_not_fail_the_upload(database):
     failing = Dispatches(fail=True)
-    c = make_client(env(tmp_path), failing)
+    c = make_client(env(), database, failing)
     assert upload(c, [RUN]).status_code == 200
     assert export(c).json()["data"]["workouts"] == [RUN]
 
 
-def test_no_github_settings_means_no_dispatch(tmp_path):
-    c = make_client(env(tmp_path))
+def test_no_github_settings_means_no_dispatch(database):
+    c = make_client(env(), database)
     assert upload(c, [RUN]).json()["sync_requested"] is False
 
 
-def test_github_settings_from_env(tmp_path):
+def test_github_settings_from_env():
     s = RunningPageSettings.from_env(
-        env(tmp_path, RUNNING_PAGE_GITHUB_TOKEN="ghp_x", RUNNING_PAGE_GITHUB_REPO="o/r")
+        env(RUNNING_PAGE_GITHUB_TOKEN="ghp_x", RUNNING_PAGE_GITHUB_REPO="o/r")
     )
     assert s.dispatch_enabled
     assert (s.github_workflow, s.github_ref) == ("run_data_sync.yml", "master")

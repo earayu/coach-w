@@ -1,9 +1,11 @@
 """Relay of the owner's runs to a public running_page site (docs/spec.md 11.1, COCH-23).
 
 The phone posts its HealthKit runs here in the Health Auto Export (HAE) Workouts JSON v2 shape that
-`run_page/health_auto_export_sync.py` in running_page reads. Raw routes stay on this host: the
-running_page workflow pulls them with a read token and trims the start and end of each route
-(`IGNORE_START_END_RANGE`) before anything reaches its public repository.
+`run_page/health_auto_export_sync.py` in running_page reads. Since COCH-25 they are kept in
+PostgreSQL (`coachw.workouts.store`), per athlete, instead of one JSON file per run; the request
+and response shapes did not change. Raw routes stay on this host: the running_page workflow pulls
+them with a read token and trims the start and end of each route (`IGNORE_START_END_RANGE`)
+before anything reaches its public repository. Dashboards read only the trimmed summary line.
 
 Nothing here logs coordinates, invite codes or tokens; only athlete_id and counts.
 """
@@ -11,18 +13,15 @@ Nothing here logs coordinates, invite codes or tokens; only athlete_id and count
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import logging
 import os
-import tempfile
 import time
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -38,6 +37,7 @@ from pydantic import (
 
 from coachw.api.invites import InviteBook
 from coachw.session import parse_athlete_id
+from coachw.workouts.store import WorkoutStore, WrongInvite
 
 logger = logging.getLogger("coachw.api.running_page")
 
@@ -51,7 +51,7 @@ Finite = Annotated[float, Field(allow_inf_nan=False)]
 
 
 class _Model(BaseModel):
-    # Unknown fields are dropped: only what running_page reads is kept on disk.
+    # Unknown fields are dropped: only what running_page reads is kept.
     model_config = ConfigDict(extra="ignore")
 
 
@@ -127,8 +127,6 @@ class UploadRequest(_Model):
 
 @dataclass(frozen=True, slots=True)
 class RunningPageSettings:
-    data_dir: Path | None = None
-    """Where the runs are kept; unset turns the feature off (404)."""
     read_token: str = ""
     """Bearer token for `GET`; unset keeps the read side closed (404)."""
     allowed_athlete_ids: frozenset[str] = frozenset()
@@ -139,10 +137,6 @@ class RunningPageSettings:
     github_ref: str = "master"
     dispatch_interval_s: float = 60.0
     """At most one workflow run per interval; later requests fold into one trailing run."""
-
-    @property
-    def enabled(self) -> bool:
-        return self.data_dir is not None
 
     @property
     def dispatch_enabled(self) -> bool:
@@ -157,9 +151,7 @@ class RunningPageSettings:
                     allowed.add(parse_athlete_id(raw.strip()))
                 except ValueError:
                     raise ValueError("RUNNING_PAGE_ALLOWED_ATHLETE_IDS: not a UUID") from None
-        data_dir = env.get("RUNNING_PAGE_DATA_DIR", "").strip()
         return cls(
-            data_dir=Path(data_dir) if data_dir else None,
             read_token=env.get("RUNNING_PAGE_READ_TOKEN", "").strip(),
             allowed_athlete_ids=frozenset(allowed),
             github_token=env.get("RUNNING_PAGE_GITHUB_TOKEN", "").strip(),
@@ -169,52 +161,6 @@ class RunningPageSettings:
             github_ref=env.get("RUNNING_PAGE_GITHUB_REF", "").strip() or "master",
             dispatch_interval_s=float(env.get("RUNNING_PAGE_DISPATCH_INTERVAL_S", "60")),
         )
-
-
-class WorkoutStore:
-    """One JSON file per run, named by a hash of its id, so a batch rewrites only its own runs."""
-
-    def __init__(self, root: Path) -> None:
-        self._dir = root / "workouts"
-        self._dir.mkdir(parents=True, exist_ok=True)
-
-    def _path(self, workout_id: str) -> Path:
-        return self._dir / f"{hashlib.sha256(workout_id.encode()).hexdigest()}.json"
-
-    def get(self, workout_id: str) -> dict[str, Any] | None:
-        try:
-            return json.loads(self._path(workout_id).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-
-    def merge(self, workout: Workout) -> Literal["created", "updated", "unchanged"]:
-        """Upsert by id. Optional fields missing from a later upload keep their stored value,
-        the same rule running_page applies when it merges exports."""
-        incoming = workout.model_dump(mode="json", exclude_none=True)
-        existing = self.get(workout.id)
-        merged = incoming if existing is None else {**existing, **incoming}
-        if merged == existing:
-            return "unchanged"
-        path = self._path(workout.id)
-        fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=".tmp-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(merged, f, ensure_ascii=False, separators=(",", ":"))
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
-        return "created" if existing is None else "updated"
-
-    def all(self, since: datetime | None = None) -> list[dict[str, Any]]:
-        found = []
-        for path in self._dir.glob("*.json"):
-            workout = json.loads(path.read_text(encoding="utf-8"))
-            start = datetime.strptime(workout["start"], DATE_FORMAT)
-            if since is None or start >= since:
-                found.append((start, workout))
-        found.sort(key=lambda item: item[0])
-        return [w for _, w in found]
 
 
 Dispatch = Callable[[], Awaitable[None]]
@@ -304,20 +250,20 @@ class SyncTrigger:
 def running_page_router(
     settings: RunningPageSettings,
     invites: InviteBook,
+    store: WorkoutStore | None,
     dispatch: Dispatch | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[APIRouter, SyncTrigger | None]:
     router = APIRouter(prefix="/v1/running-page")
-    if not settings.enabled:
-        # Feature off: both routes answer 404 like any unknown path.
+    if store is None:
+        # No database (COACHW_DATABASE_URL unset): both routes answer 404 like any unknown path.
         return router, None
-    assert settings.data_dir is not None
-    store = WorkoutStore(settings.data_dir)
     if dispatch is None and settings.dispatch_enabled:
         dispatch = github_dispatch(settings)
     trigger = SyncTrigger(dispatch, settings.dispatch_interval_s, clock)
 
-    # async on purpose (see app.py): merges and the trigger state never run in parallel threads.
+    # async on purpose (see app.py): the trigger state is only touched on the event loop; the
+    # database work runs in a thread and is atomic per request.
     @router.post("/workouts")
     async def upload(request: Request) -> Any:
         # Validated by hand so a 422 never echoes the input (routes) back, and NaN in the body
@@ -331,16 +277,22 @@ def running_page_router(
             athlete_id = parse_athlete_id(req.athlete_id)
         except ValueError:
             raise HTTPException(422, "athlete_id must be a UUID") from None
-        if invites.find(req.invite_code) is None:
+        invite = invites.find(req.invite_code)
+        if invite is None:
             logger.info("running_page rejected: unknown invite code athlete_id=%s", athlete_id)
             raise HTTPException(401, "unknown invite code")
         if athlete_id not in settings.allowed_athlete_ids:
             logger.info("running_page rejected: athlete not allowed athlete_id=%s", athlete_id)
             raise HTTPException(403, "this athlete may not publish to running_page")
 
-        counts = {"created": 0, "updated": 0, "unchanged": 0}
-        for workout in req.workouts:
-            counts[store.merge(workout)] += 1
+        workouts = [w.model_dump(mode="json", exclude_none=True) for w in req.workouts]
+        try:
+            counts = await asyncio.to_thread(store.merge, athlete_id, invite.name, workouts)
+        except WrongInvite:
+            logger.info(
+                "running_page rejected: athlete bound to another invite athlete_id=%s", athlete_id
+            )
+            raise HTTPException(403, "this athlete belongs to another invite") from None
         if counts["created"] or counts["updated"]:
             trigger.changed()
         sync_requested = req.trigger_sync and trigger.request()
@@ -368,7 +320,8 @@ def running_page_router(
             raise HTTPException(401, "invalid token")
         if since is not None and since.tzinfo is None:
             raise HTTPException(422, "since needs a time zone offset")
-        workouts = store.all(since)
+        # only the running_page owners' runs, whoever else may have runs here
+        workouts = await asyncio.to_thread(store.export, settings.allowed_athlete_ids, since)
         logger.info("running_page export count=%d", len(workouts))
         return {"data": {"workouts": workouts}}
 

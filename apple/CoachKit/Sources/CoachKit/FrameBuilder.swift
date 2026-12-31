@@ -7,7 +7,7 @@ public enum MetricReading: Sendable, Equatable {
     case speed(metersPerSecond: Double)
     /// Cumulative step count for the workout; cadence is derived from it.
     case steps(count: Double)
-    /// Cadence reported directly by a sensor (cycling).
+    /// Cadence reported directly by a sensor instead of derived from the step count.
     case cadence(perMinute: Double)
     case power(watts: Double)
     case strideLength(meters: Double)

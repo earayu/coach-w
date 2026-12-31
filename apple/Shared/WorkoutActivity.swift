@@ -3,10 +3,10 @@ import HealthKit
 
 /// Activities offered in the UI, and how each maps to HealthKit and the wire protocol.
 ///
-/// This is a data table, not coaching logic: coaching differences live in server-side profiles.
+/// coach-w coaches running only (COCH-25). This stays a table so records and frames from older
+/// builds (cycling, walking, ...) still decode: unknown names read as running.
 enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
     case running
-    case cycling
 
     var id: String { rawValue }
 
@@ -16,14 +16,12 @@ enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .running: "跑步"
-        case .cycling: "骑行"
         }
     }
 
     var symbol: String {
         switch self {
         case .running: "figure.run"
-        case .cycling: "figure.outdoor.cycle"
         }
     }
 
@@ -31,7 +29,6 @@ enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
     var subtitle: String {
         switch self {
         case .running: "配速 · 跑姿 · 语音陪跑"
-        case .cycling: "时速播报 · 安全优先"
         }
     }
 
@@ -39,42 +36,39 @@ enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
     var watchSubtitle: String {
         switch self {
         case .running: "配速 · 跑姿"
-        case .cycling: "时速 · 骑行"
         }
     }
 
-    var speedTitle: String { readsSpeedAsPace ? "配速" : "速度" }
-    var averageSpeedTitle: String { readsSpeedAsPace ? "平均配速" : "平均速度" }
-    var speedUnit: String { readsSpeedAsPace ? "/km" : "km/h" }
-    var cadenceTitle: String { readsSpeedAsPace ? "步频" : "踏频" }
+    var speedTitle: String { "配速" }
+    var averageSpeedTitle: String { "平均配速" }
+    var speedUnit: String { "/km" }
+    var cadenceTitle: String { "步频" }
 
     var healthKitType: HKWorkoutActivityType {
         switch self {
         case .running: .running
-        case .cycling: .cycling
         }
     }
 
-    /// Whether cadence should be derived from the step count (on foot) rather than a sensor.
-    var derivesCadenceFromSteps: Bool { self == .running }
+    /// Cadence comes from the step count: every offered activity is on foot.
+    var derivesCadenceFromSteps: Bool { true }
 
-    /// Whether speed reads as pace per km (on foot) or km/h (on wheels), as in the server profiles.
-    var readsSpeedAsPace: Bool { self == .running }
+    /// Speed reads as pace per km, as in the server's running profile.
+    var readsSpeedAsPace: Bool { true }
 
-    /// Cadence unit for display: steps on foot, crank revolutions on a bike.
-    var cadenceUnit: String { readsSpeedAsPace ? "spm" : "rpm" }
+    /// Cadence unit for display: steps per minute.
+    var cadenceUnit: String { "spm" }
 
     /// How the phone's offline announcements pace themselves (docs/spec.md 7.4). Mirrors the
     /// server profiles' split lengths; coaching itself stays on the server.
     var offlineCoach: LocalCoach.Config {
         switch self {
         case .running: LocalCoach.Config(splitKm: 1)
-        case .cycling: LocalCoach.Config(splitKm: 5)
         }
     }
 
     /// Activity of a record or frame. Names the app no longer offers (walking, hiking and other
-    /// in records saved before COCH-24) read as running: on foot, pace per km.
+    /// before COCH-24, cycling before COCH-25) read as running instead of failing to decode.
     init(wireName: String) {
         self = Self(rawValue: wireName) ?? .running
     }
@@ -89,7 +83,7 @@ enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
         return legacyTitles[wireName] ?? "运动"
     }
 
-    private static let legacyTitles = ["walking": "步行", "hiking": "徒步", "other": "其他"]
+    private static let legacyTitles = ["cycling": "骑行", "walking": "步行", "hiking": "徒步", "other": "其他"]
 
     func configuration() -> HKWorkoutConfiguration {
         let configuration = HKWorkoutConfiguration()
@@ -106,16 +100,12 @@ enum HealthTypes {
         HKQuantityType(.heartRate),
         HKQuantityType(.activeEnergyBurned),
         HKQuantityType(.distanceWalkingRunning),
-        HKQuantityType(.distanceCycling),
         HKQuantityType(.stepCount),
         HKQuantityType(.runningSpeed),
         HKQuantityType(.runningPower),
         HKQuantityType(.runningStrideLength),
         HKQuantityType(.runningGroundContactTime),
         HKQuantityType(.runningVerticalOscillation),
-        HKQuantityType(.cyclingSpeed),
-        HKQuantityType(.cyclingPower),
-        HKQuantityType(.cyclingCadence),
         HKQuantityType.workoutType(),
         HKSeriesType.workoutRoute(),
     ]

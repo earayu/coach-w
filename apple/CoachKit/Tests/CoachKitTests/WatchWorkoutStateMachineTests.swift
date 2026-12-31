@@ -92,7 +92,7 @@ import Testing
     sm.handle(.sessionStateChanged(generation: g1, state: .stopped, at: t0 + 30, now: t0 + 30))
 
     // Starting before finishTimeout is rejected cleanly with `.previousWorkoutStillSaving`.
-    #expect(sm.handle(.startRequested(activity: "cycling", now: t0 + 40)).isEmpty)
+    #expect(sm.handle(.startRequested(activity: "running", now: t0 + 40)).isEmpty)
     #expect(sm.notice == .previousWorkoutStillSaving)
 
     // Second tap on End while saving force-ends without restarting save.
@@ -104,13 +104,13 @@ import Testing
     #expect(sm.phase == .idle && sm.generation > g1)
 
     // New workout starts.
-    sm.handle(.startRequested(activity: "cycling", now: t0 + 43))
+    sm.handle(.startRequested(activity: "running", now: t0 + 43))
     let g2 = sm.generation
-    #expect(sm.phase == .starting(activity: "cycling") && sm.notice == nil)
+    #expect(sm.phase == .starting(activity: "running") && sm.notice == nil)
 
     // The old workout's `finishWorkout()` finally throws: must be completely ignored!
     #expect(sm.handle(.finishFailed(generation: g1, message: "old HK error")).isEmpty)
-    #expect(sm.phase == .starting(activity: "cycling") && sm.generation == g2 && sm.notice == nil)
+    #expect(sm.phase == .starting(activity: "running") && sm.generation == g2 && sm.notice == nil)
 }
 
 @Test func watchStartAfterHungSaveTimeoutDiscardsOldSessionAndStartsFresh() {
@@ -121,16 +121,16 @@ import Testing
     sm.handle(.sessionStateChanged(generation: g1, state: .stopped, at: t0 + 10, now: t0 + 10))
 
     // Past 15s timeout -> discards leftover session and starts new one.
-    let effects = sm.handle(.startRequested(activity: "cycling", now: t0 + 30))
+    let effects = sm.handle(.startRequested(activity: "running", now: t0 + 30))
     let g2 = sm.generation
-    #expect(g2 > g1 && sm.phase == .starting(activity: "cycling") && sm.notice == nil)
+    #expect(g2 > g1 && sm.phase == .starting(activity: "running") && sm.notice == nil)
     #expect(effects == [
         .cancelTimer(.finishTimeout),
         .cancelTimer(.forceResetTimeout),
         .stopHeartbeat,
         .endSession,
         .resetResources,
-        .startSession(activity: "cycling", generation: g2),
+        .startSession(activity: "running", generation: g2),
     ])
 }
 

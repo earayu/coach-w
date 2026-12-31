@@ -1,12 +1,10 @@
-"""M4 end-to-end smoke: a session resumed mid-workout, and a ride read in km/h. Needs a real key.
+"""M4 end-to-end smoke: a session resumed mid-workout. Needs a real key.
 
-Runs against a local stack (./scripts/dev.sh) like smoke_voice.py, in two rooms:
-1. resume: as the phone does after a reconnect, sends `coach.resume` (21 minutes, 3.85 km,
-   three kilometres done) the moment the agent joins, then streams running frames from there.
-   Checks that the agent applied it, greets with "back online" instead of a first-time greeting,
-   never announces the start, and announces kilometre 4 (not 1) when it is crossed.
-2. cycling: streams cycling frames at 7 m/s (25.2 km/h) and asks for the speed. Checks that
-   the cycling profile loaded, `get_metrics` was called and the answer is in km/h, not pace.
+Runs against a local stack (./scripts/dev.sh) like smoke_voice.py: as the phone does after a
+reconnect, sends `coach.resume` (21 minutes, 3.85 km, three kilometres done) the moment the agent
+joins, then streams running frames from there. Checks that the agent applied it, greets with
+"back online" instead of a first-time greeting, never announces the start, and announces
+kilometre 4 (not 1) when it is crossed. (The cycling half went with cycling itself, COCH-25.)
 
 Usage (from server/):
   uv run python tests/e2e/smoke_m4.py --invite <code> [--api http://127.0.0.1:8000]
@@ -26,7 +24,7 @@ import urllib.request
 import uuid
 
 from livekit import rtc
-from smoke_voice import ARTIFACTS, RATE, SILENCE, agent_log, peak, say, speak
+from smoke_voice import ARTIFACTS, RATE, SILENCE, agent_log, peak
 
 from coachw.protocol import CUE_TOPIC, METRICS_TOPIC, RESUME_TOPIC
 
@@ -45,7 +43,6 @@ RESUME = {
     "samples": 1180,
 }
 RUN_MPS = 3.03
-RIDE_MPS = 7.0
 
 
 class Room:
@@ -190,50 +187,12 @@ async def resume_run(api_url: str, invite: str) -> tuple[dict, dict]:
     return checks, {"room": "resume", "cues": r.cues, "transcripts": said}
 
 
-async def cycling_run(api_url: str, invite: str) -> tuple[dict, dict]:
-    r = Room(api_url, invite)
-    log_offset = len(agent_log(LOG_CMD))
-    await r.join()
-    streaming = asyncio.create_task(r.stream("cycling", 0.0, 0.0, RIDE_MPS))
-    await asyncio.sleep(20)
-    await r.until_quiet(30)
-    offset = len(agent_log(LOG_CMD))
-    pcm = say("我现在骑得有多快？")
-    t = time.monotonic()
-    await speak(r.source, pcm)
-    end = time.monotonic() + 30
-    while time.monotonic() < end and not r.speaking_since(t + len(pcm) / (RATE * 2)):
-        await asyncio.sleep(0.1)
-    await r.until_quiet(40)
-    await asyncio.sleep(3)
-    streaming.cancel()
-    await r.room.disconnect()
-    await asyncio.sleep(1)
-
-    log = agent_log(LOG_CMD)
-    answer = " ".join(text for ts, text in r.said if ts >= t)
-    first = r.said[0][1] if r.said else ""
-    checks = {
-        # a fresh session greets first; the start cue comes after it
-        "fresh_greeting_first": "教练" in first,
-        "cycling_profile_loaded": "profile loaded: cycling" in log[log_offset:],
-        "speed_tool_called": "tool get_metrics called" in log[offset:],
-        "answer_in_km_per_hour": bool(re.search(r"25|二十五", answer))
-        and bool(re.search(r"公里|千米", answer)),
-        "answer_not_pace": "配速" not in answer and "每公里" not in answer,
-    }
-    return checks, {"room": "cycling", "answer": answer, "transcripts": r.transcripts()}
-
-
 async def main(api_url: str, invite: str) -> int:
-    resume_checks, resume_detail = await resume_run(api_url, invite)
-    cycling_checks, cycling_detail = await cycling_run(api_url, invite)
-    checks = resume_checks | cycling_checks
+    checks, resume_detail = await resume_run(api_url, invite)
     result = {
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "checks": checks,
         "resume": resume_detail,
-        "cycling": cycling_detail,
     }
     ARTIFACTS.mkdir(exist_ok=True)
     (ARTIFACTS / "smoke_m4.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))

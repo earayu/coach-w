@@ -1,12 +1,14 @@
 """Token API: invite code -> short-lived LiveKit token for one coach session (spec 3.1).
 
-Also relays the owner's runs to running_page (`running_page.py`, spec 11.1)."""
+Also keeps runs in PostgreSQL and relays the owner's to running_page (`running_page.py`,
+spec 11.1), and serves profiles and dashboards (`profiles.py`, COCH-25)."""
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 
@@ -15,11 +17,14 @@ from livekit import api
 from pydantic import BaseModel
 
 from coachw.api.config import ApiSettings
+from coachw.api.profiles import profiles_router
 from coachw.api.quota import MinuteLedger
 from coachw.api.running_page import Dispatch, running_page_router
 from coachw.api.tokens import issue_token, new_room_name
+from coachw.db.database import Database
 from coachw.providers import PROVIDER_BY_ID
 from coachw.session import SessionMeta, parse_athlete_id
+from coachw.workouts.store import WorkoutStore
 
 # Only athlete_id and room are logged; never the invite code or the person's name (spec 11).
 logger = logging.getLogger("coachw.api")
@@ -76,12 +81,28 @@ def create_app(
     clock: Callable[[], float] = time.time,
     has_coach: CoachCheck | None = None,
     running_page_dispatch: Dispatch | None = None,
+    database: Database | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="coach-w token API", docs_url=None, redoc_url=None)
+    """`database`: an open pool to use (tests); otherwise one is opened from
+    `settings.database_url`, migrated, and closed when the app stops."""
+    owned = None
+    if database is None and settings.database_url:
+        owned = database = Database(settings.database_url).open()
+        database.migrate()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        if owned is not None:
+            owned.close()
+
+    app = FastAPI(title="coach-w token API", docs_url=None, redoc_url=None, lifespan=lifespan)
+    store = WorkoutStore(database) if database is not None else None
     running_page, app.state.running_page_sync = running_page_router(
-        settings.running_page, settings.invites, running_page_dispatch
+        settings.running_page, settings.invites, store, running_page_dispatch
     )
     app.include_router(running_page)
+    app.include_router(profiles_router(settings.invites, store))
     has_coach = has_coach or livekit_coach_check(settings)
     ledger = MinuteLedger(settings.quota_tz)
     # One room per athlete until LiveKit finishes it: a phone that reconnects (its own retry, a

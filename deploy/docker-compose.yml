@@ -1,7 +1,8 @@
 # coach-w server on one Linux host (docs/spec.md section 10, deploy/README.md).
 # Host networking, as in LiveKit's own VM setup: WebRTC needs the host's UDP ports directly.
 # Only Caddy (80/443), LiveKit RTC (7881/TCP, 50000-60000/UDP) are reachable from outside;
-# LiveKit signalling (7880) and the API (8000) listen on 127.0.0.1 behind Caddy.
+# LiveKit signalling (7880) and the API (8000) listen on 127.0.0.1 behind Caddy, PostgreSQL
+# (5432) on 127.0.0.1 only.
 
 x-logging: &logging
   # Docker's default json-file log never rotates; cap it so a small disk cannot fill up
@@ -47,14 +48,50 @@ services:
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
 
+  # Runs, profiles and public pages (COCH-25). One small container; back up with pg_dump
+  # (deploy/README.md). The API migrates the schema on every start.
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    network_mode: host
+    logging: *logging
+    command:
+      - postgres
+      - -c
+      - listen_addresses=127.0.0.1
+      - -c
+      - port=${POSTGRES_PORT:-5432}
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=30
+    environment:
+      POSTGRES_USER: coachw
+      POSTGRES_DB: coachw
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p ${POSTGRES_PORT:-5432} -U coachw -d coachw"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
   api:
     <<: *server
     command: ["python", "-m", "coachw.api"]
-    depends_on: [livekit]
+    depends_on:
+      livekit:
+        condition: service_started
+      postgres:
+        condition: service_healthy
     environment:
       LIVEKIT_URL: ws://127.0.0.1:7880
       LIVEKIT_PUBLIC_URL: wss://${COACHW_DOMAIN:?set COACHW_DOMAIN in deploy/.env}
-      # the owner's runs relayed to running_page, one JSON per run (docs/spec.md 11.1)
+      COACHW_DATABASE_URL: postgresql://coachw:${POSTGRES_PASSWORD:?}@127.0.0.1:${POSTGRES_PORT:-5432}/coachw
+      # the COCH-23 JSON files, read once by `python -m coachw.api.migrate_running_page`
       RUNNING_PAGE_DATA_DIR: ${RUNNING_PAGE_DATA_DIR-/data/running_page}
     volumes:
       - running_page:/data/running_page
@@ -74,5 +111,6 @@ services:
 volumes:
   transcripts:
   running_page:
+  postgres_data:
   caddy_data:
   caddy_config:

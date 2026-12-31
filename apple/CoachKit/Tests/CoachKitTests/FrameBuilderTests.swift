@@ -28,7 +28,7 @@ private let t0 = Date(timeIntervalSince1970: 1_763_726_400)
 }
 
 @Test func stateChangeAndForceBypassThrottle() {
-    var builder = FrameBuilder(activity: "cycling", minInterval: 1)
+    var builder = FrameBuilder(activity: "running", minInterval: 1)
     _ = builder.frame(state: .running, elapsed: 0, at: t0)
     let paused = builder.frame(state: .paused, elapsed: 0.2, at: t0 + 0.2)
     let forced = builder.frame(state: .paused, elapsed: 0.3, at: t0 + 0.3, force: true)
