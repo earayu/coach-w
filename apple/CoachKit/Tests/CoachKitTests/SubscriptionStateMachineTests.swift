@@ -37,9 +37,16 @@ private func purchasing() -> SubscriptionStateMachine {
     #expect(m.handle(.syncFinished(.serverNotReady)) == [])
     #expect(!m.isPro)
     #expect(m.failure == .syncDeferred)
-    // Billing then reports the App Store fallback (server without memberships, signed in)
-    m.handle(.entitlementChanged(isPro: true))
-    #expect(m.phase == .subscribed)
+    // the store refresh after it reports what the server said: still not Pro
+    m.handle(.entitlementChanged(isPro: false))
+    #expect(m.failure == .syncDeferred)
+    #expect(m.phase != .subscribed)
+    // restore against the same server: still waiting, never subscribed
+    var restoring = ready()
+    restoring.handle(.restoreTapped)
+    #expect(restoring.handle(.restoreFound(.serverNotReady)) == [])
+    restoring.handle(.entitlementChanged(isPro: false))
+    #expect(restoring.failure == .syncDeferred)
 }
 
 @Test func serverTroubleKeepsTheTransactionForARetry() {

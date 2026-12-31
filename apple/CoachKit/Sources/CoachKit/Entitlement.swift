@@ -257,17 +257,20 @@ public enum ProPlan: String, CaseIterable, Sendable, Identifiable {
     public static let preferred: ProPlan = .yearly
 }
 
-/// Whether to treat the runner as Pro. The current account's server entitlement decides; this
-/// device's App Store subscriptions count only while the server has no memberships at all (404)
-/// and someone is signed in with Apple. A server that says `free`, a sync that failed, another
-/// account or an invite code alone is never Pro because of a subscription on this Apple ID.
+/// Whether to treat the runner as Pro: only when the current account's server confirmed it.
+/// The server grants the voice minutes, so a subscription this Apple ID holds never makes anyone
+/// Pro on its own: not while the server has no memberships yet (404), not after a failed sync,
+/// not for another account signed in on the same phone. Such a transaction stays unfinished and
+/// is delivered once the server takes it.
 public enum ProStatus {
-    public static func isPro(
-        server: Entitlement?, serverHasMemberships: Bool, isSignedIn: Bool, activeProductIDs: Set<String>
-    ) -> Bool {
-        if server?.isPro == true { return true }
-        guard !serverHasMemberships, isSignedIn else { return false }
-        return !activeProductIDs.isDisjoint(with: ProPlan.productIDs)
+    public static func isPro(server: Entitlement?) -> Bool {
+        server?.isPro == true
+    }
+
+    /// This Apple ID holds an active Pro subscription the server has not confirmed: the paywall
+    /// may say it is waiting to sync, never that Pro is on.
+    public static func hasUnconfirmedLocalSubscription(server: Entitlement?, activeProductIDs: Set<String>) -> Bool {
+        !isPro(server: server) && !activeProductIDs.isDisjoint(with: ProPlan.productIDs)
     }
 }
 

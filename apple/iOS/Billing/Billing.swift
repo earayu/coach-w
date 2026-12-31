@@ -15,7 +15,7 @@ import StoreKit
 ///   launch or a passing 503 is delivered in this session, not the next;
 /// - `AppStore.sync()` + `Transaction.currentEntitlements` for 「恢复购买」.
 ///
-/// The current account's server entitlement decides Pro (`ProStatus`). Every result that comes
+/// Only the current account's server entitlement makes someone Pro (`ProStatus`). Every result that comes
 /// back after an `await` is dropped when the account changed meanwhile (`accountGeneration`).
 @MainActor
 @Observable
@@ -35,11 +35,13 @@ final class Billing {
     private(set) var activeProductIDs: Set<String> = []
     private(set) var machine = SubscriptionStateMachine()
 
-    var isPro: Bool {
-        ProStatus.isPro(
-            server: entitlement, serverHasMemberships: serverHasMemberships,
-            isSignedIn: AppSettings.shared.isSignedIn, activeProductIDs: activeProductIDs
-        )
+    /// Only what the current account's server confirmed (COCH-47 round 2).
+    var isPro: Bool { ProStatus.isPro(server: entitlement) }
+
+    /// This Apple ID has an active Pro subscription the server has not confirmed yet (a server
+    /// without memberships, a sync still to retry). Shown as "waiting to sync", never as Pro.
+    var hasLocalSubscription: Bool {
+        ProStatus.hasUnconfirmedLocalSubscription(server: entitlement, activeProductIDs: activeProductIDs)
     }
 
     @ObservationIgnored private let service: EntitlementService

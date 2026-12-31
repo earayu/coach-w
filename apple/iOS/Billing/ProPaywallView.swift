@@ -316,6 +316,11 @@ struct ProPaywallView: View {
                 .foregroundStyle(failure == .syncDeferred ? Theme.secondaryText : Theme.orange)
                 .multilineTextAlignment(.center)
                 .onTapGesture { billing.dismissError() }
+        } else if billing.hasLocalSubscription {
+            Text("已检测到这个 Apple ID 的订阅，正在等待同步到你的账号，同步后会员才会生效")
+                .font(.footnote)
+                .foregroundStyle(Theme.secondaryText)
+                .multilineTextAlignment(.center)
         } else if billing.machine.phase == .pending {
             Text("购买正在等待确认（例如家长批准），通过后会自动生效")
                 .font(.footnote)

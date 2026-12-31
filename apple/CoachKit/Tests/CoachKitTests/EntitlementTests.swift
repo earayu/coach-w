@@ -165,19 +165,19 @@ private let proBody = json(#"""
     #expect(body == ["signed_transaction": "eyJ.jws.sig"])
 }
 
-@Test func proFollowsTheCurrentAccountsServer() {
+@Test func onlyTheServerMakesSomeonePro() {
     let free = Entitlement(plan: "free", isPro: false, dailyVoiceMinutes: 15, usedVoiceMinutes: 0, remainingVoiceMinutes: 15)
     let pro = Entitlement(plan: "pro", isPro: true, dailyVoiceMinutes: 120, usedVoiceMinutes: 0, remainingVoiceMinutes: 120)
     let local: Set<String> = [ProPlan.monthly.productID]
-    // the server's Pro always counts
-    #expect(ProStatus.isPro(server: pro, serverHasMemberships: true, isSignedIn: true, activeProductIDs: []))
-    // a server that says free (or failed, or another account) beats this Apple ID's subscription
-    #expect(!ProStatus.isPro(server: free, serverHasMemberships: true, isSignedIn: true, activeProductIDs: local))
-    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: true, isSignedIn: true, activeProductIDs: local))
-    // a server without memberships (404): the App Store's record, signed in only
-    #expect(ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: true, activeProductIDs: local))
-    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: false, activeProductIDs: local))
-    #expect(!ProStatus.isPro(server: nil, serverHasMemberships: false, isSignedIn: true, activeProductIDs: ["com.other"]))
+    #expect(ProStatus.isPro(server: pro))
+    // free, failed sync, another account, or a server without memberships (404 → nil)
+    #expect(!ProStatus.isPro(server: free))
+    #expect(!ProStatus.isPro(server: nil))
+    // this Apple ID's subscription is only "waiting to sync", never Pro
+    #expect(ProStatus.hasUnconfirmedLocalSubscription(server: nil, activeProductIDs: local))
+    #expect(ProStatus.hasUnconfirmedLocalSubscription(server: free, activeProductIDs: local))
+    #expect(!ProStatus.hasUnconfirmedLocalSubscription(server: pro, activeProductIDs: local))
+    #expect(!ProStatus.hasUnconfirmedLocalSubscription(server: nil, activeProductIDs: ["com.other"]))
 }
 
 @Test func productIDsMatchTheStoreKitConfiguration() {

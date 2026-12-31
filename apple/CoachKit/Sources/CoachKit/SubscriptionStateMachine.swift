@@ -251,8 +251,7 @@ public struct SubscriptionStateMachine: Equatable, Sendable {
             // the server answered without Pro: say so instead of pretending
             phase = entitlement.isPro ? .subscribed : .failed(.notActivated)
         case .serverNotReady, .retryLater:
-            // Pro follows `entitlementChanged` (the App Store's record only counts while the
-            // server has no memberships); the transaction stays unfinished either way
+            // only the server confirms Pro; the transaction stays unfinished for the next try
             phase = isPro ? .subscribed : .failed(deferred)
         case .needsSignIn:
             phase = .failed(.needsSignIn)
