@@ -3,15 +3,24 @@ import SwiftUI
 
 /// The 「数据」 tab, the app's home: connect Apple Health once, then the web dashboard with every
 /// run, plus sync, the public page and settings in the top bar.
+///
+/// Opens instantly (COCH-35): the page boots from the dashboard cached on disk and refreshes
+/// behind it; once shown it is never hidden again for a reload, and nothing here runs again just
+/// because the tab came back into view.
 struct DataHomeView: View {
     @Bindable var settings: AppSettings
     let runningPage: RunningPageSync
+    var dataStore: DashboardDataStore = .shared
 
     @State private var loadState: DashboardLoadState = .loading
     @State private var retryCount = 0
     @State private var showProfile = false
     @State private var showSettings = false
     @State private var shareItem: ShareItem?
+    /// The page has been on screen once: from then on it stays visible through reloads.
+    @State private var hasShown = false
+    @State private var checkedHealthAccess = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -73,7 +82,22 @@ struct DataHomeView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
-        .task { await runningPage.refreshHealthAccess() }
+        // `.task` runs each time the tab reappears: do the HealthKit check once, then only when
+        // the app comes back to the foreground (access may have changed in Settings meanwhile)
+        .task {
+            guard !checkedHealthAccess else { return }
+            checkedHealthAccess = true
+            await runningPage.refreshHealthAccess()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            dataStore.refresh(settings)
+            Task { await runningPage.refreshHealthAccess() }
+        }
+        .onChange(of: runningPage.syncGeneration) { _, _ in
+            // new runs went up: fetch the new numbers for the cache too
+            dataStore.refresh(settings, force: true)
+        }
     }
 
     // MARK: Dashboard
@@ -82,19 +106,28 @@ struct DataHomeView: View {
     private var dashboard: some View {
         if settings.isConfigured {
             ZStack {
-                DashboardWebView(
-                    site: settings.siteURL,
-                    inviteCode: settings.trimmedInviteCode,
-                    athleteID: settings.athleteID,
-                    reloadKey: runningPage.syncGeneration + retryCount,
-                    onState: { loadState = $0 },
-                    onShare: { shareItem = $0 }
-                )
-                // new sign-in details need a fresh page and fresh user scripts
-                .id("\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)")
-                .opacity(loadState == .loaded ? 1 : 0)
+                // the disk cache takes milliseconds to read: wait for it rather than boot empty
+                if dataStore.isReady {
+                    DashboardWebView(
+                        site: settings.siteURL,
+                        inviteCode: settings.trimmedInviteCode,
+                        athleteID: settings.athleteID,
+                        reloadKey: runningPage.syncGeneration + retryCount,
+                        bootJSON: dataStore.bootJSON,
+                        bootGeneration: dataStore.generation,
+                        onState: { state in
+                            loadState = state
+                            if state == .loaded { hasShown = true }
+                        },
+                        onShare: { shareItem = $0 }
+                    )
+                    // new sign-in details need a fresh page and fresh user scripts
+                    .id("\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)")
+                    .opacity(loadState == .loaded || hasShown ? 1 : 0)
+                }
                 overlay
             }
+            .onChange(of: settings.trimmedInviteCode) { _, _ in hasShown = false }
         } else {
             welcomeArt
         }
@@ -104,6 +137,8 @@ struct DataHomeView: View {
     private var overlay: some View {
         switch loadState {
         case .loaded:
+            EmptyView()
+        case .loading where hasShown:
             EmptyView()
         case .loading:
             ProgressView("正在打开你的跑步数据…")

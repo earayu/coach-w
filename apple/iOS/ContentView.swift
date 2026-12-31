@@ -8,8 +8,11 @@ struct ContentView: View {
     let store: WorkoutStore
     @Bindable var settings: AppSettings
 
-    @State private var activity: WorkoutActivity = .running
     @State private var showSettings = false
+    @State private var showCoachPicker = false
+    /// The one-time permission asks ran: `.task` runs again on every return to this tab.
+    @State private var didAskPermissions = false
+    private let catalog = CoachCatalog.shared
 
     #if DEBUG
     private var uiPreview: UIPreviewScene? {
@@ -32,42 +35,29 @@ struct ContentView: View {
                 liveBody
                 #endif
             }
-            .toolbar(isWorkoutActive ? .hidden : .automatic, for: .navigationBar)
-            .toolbar {
-                if showRootToolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        NavigationLink {
-                            RecordsView(store: store)
-                        } label: {
-                            Image(systemName: "list.bullet")
-                        }
-                        .accessibilityLabel("运动记录")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .overlay(alignment: .topTrailing) {
-                                    if showConfigDot {
-                                        Circle().fill(Theme.orange).frame(width: 7, height: 7).offset(x: 3, y: -2)
-                                    }
-                                }
-                        }
-                        .accessibilityLabel("设置")
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSettings, onDismiss: { settings.normalize() }) {
                 SettingsView(settings: settings)
+            }
+            .sheet(isPresented: $showCoachPicker) {
+                CoachPickerSheet(
+                    settings: settings,
+                    catalog: catalog,
+                    isVoiceActive: voice.isActive,
+                    onTalkNow: { Task { await voice.start(settings: settings) } },
+                    onOpenSettings: { showSettings = true }
+                )
             }
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .task {
+            guard !didAskPermissions else { return }
+            didAskPermissions = true
             #if DEBUG
             if let preview = uiPreview {
                 if preview == .settings { showSettings = true }
+                if preview == .coachPicker { showCoachPicker = true }
                 return
             }
             #endif
@@ -82,20 +72,6 @@ struct ContentView: View {
         if uiPreview == .active { return true }
         #endif
         return mirror.isActive || mirror.awaitingActivity != nil
-    }
-
-    private var showRootToolbar: Bool {
-        #if DEBUG
-        if uiPreview == .records || uiPreview == .recordDetail { return false }
-        #endif
-        return true
-    }
-
-    private var showConfigDot: Bool {
-        #if DEBUG
-        if uiPreview != nil { return false }
-        #endif
-        return !settings.isConfigured
     }
 
     @ViewBuilder
@@ -122,31 +98,30 @@ struct ContentView: View {
                 onOpenSettings: { showSettings = true }
             )
         } else {
-            LobbyView(
-                selectedActivity: $activity,
+            CoachHomeView(
                 voice: VoiceVisualState(voice: voice),
                 isConfigured: settings.isConfigured,
-                lastRecord: recorder.lastRecord,
+                coachTitle: catalog.title(for: settings),
+                coachJoinsWorkouts: settings.wantsCoachForWorkout,
                 lastError: mirror.lastError,
                 isStartingWatch: mirror.isStartingWatch,
                 isWatchSlowToStart: mirror.isWatchSlowToStart,
-                startingActivity: mirror.startingActivity,
-                coachJoinsWorkouts: settings.wantsCoachForWorkout,
-                onStartWatch: { chosen in
+                onStart: {
                     Task {
                         // the coach talks while the watch wakes up, which can take a while (COCH-17)
                         if settings.wantsCoachForWorkout, !voice.isActive { await voice.start(settings: settings) }
-                        await mirror.startOnWatch(chosen)
+                        await mirror.startOnWatch(.running)
                     }
                 },
                 onCancelStart: { mirror.cancelStart() },
-                onConnectVoice: { Task { await voice.start(settings: settings) } },
                 onToggleMute: { Task { await voice.toggleMute() } },
                 onStopVoice: {
                     diag("phone-ui", "disconnect voice tapped in the lobby")
                     Task { await voice.stop() }
                 },
-                onOpenSettings: { showSettings = true }
+                onChooseCoach: { showCoachPicker = true },
+                onOpenSettings: { showSettings = true },
+                records: { RecordsView(store: store) }
             )
         }
     }
@@ -155,25 +130,26 @@ struct ContentView: View {
     @ViewBuilder
     private func previewBody(_ scene: UIPreviewScene) -> some View {
         switch scene {
-        case .lobby, .settings:
-            LobbyView(
-                selectedActivity: $activity,
+        case .lobby, .settings, .coachPicker:
+            CoachHomeView(
                 voice: VoiceVisualState(
-                    mode: .listening,
-                    isActive: true,
-                    isConnected: true,
+                    mode: .idle,
+                    isActive: false,
+                    isConnected: false,
                     isMuted: false,
                     needsLocalFallback: false
                 ),
                 isConfigured: true,
-                lastRecord: UIPreviewFixtures.sampleRecords.first,
+                coachTitle: "深度教练",
                 lastError: nil,
-                onStartWatch: { _ in },
-                onConnectVoice: {},
+                onStart: {},
                 onToggleMute: {},
                 onStopVoice: {},
-                onOpenSettings: { showSettings = true }
+                onChooseCoach: { showCoachPicker = true },
+                onOpenSettings: { showSettings = true },
+                records: { RecordsView(records: UIPreviewFixtures.sampleRecords) }
             )
+
         case .active:
             WorkoutDashboardView(
                 activity: .running,
@@ -213,6 +189,7 @@ private enum UIPreviewScene: String {
     case records
     case recordDetail = "record_detail"
     case settings
+    case coachPicker = "coach_picker"
 }
 
 /// Synthetic fixtures used solely when launching Simulator with `COACHW_UI_PREVIEW` in DEBUG builds.

@@ -97,3 +97,18 @@ private let pngHeader: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
     let bytes = Data(pngHeader)
     #expect(try SharePayload.pngData(fromDataURL: "DATA:IMAGE/PNG;BASE64," + bytes.base64EncodedString()) == bytes)
 }
+
+@Test func appFeelScriptLocksZoomButKeepsScrolling() {
+    let script = DashboardBridge.appFeelScript
+    #expect(script.contains("maximum-scale=1.0"))
+    #expect(script.contains("user-scalable=no"))
+    #expect(script.contains("-webkit-user-select: none"))
+    #expect(script.contains("-webkit-touch-callout: none"))
+    #expect(script.contains("gesturestart"))
+    // form fields stay editable and selectable
+    #expect(script.contains("input, textarea"))
+    // panning is never disabled, only double-tap zoom
+    #expect(script.contains("touch-action: manipulation"))
+    #expect(!script.contains("touch-action: none"))
+    #expect(!script.contains("overflow: hidden"))
+}

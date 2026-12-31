@@ -1,8 +1,12 @@
 import CoachKit
 import SwiftUI
+import WebKit
 
 /// Two tabs (COCH-29): 「数据」, the home most people come for, and 「AI 教练」 for running with the
 /// voice coach. A workout in progress always brings the coach tab forward.
+///
+/// Both tabs stay alive for the life of the app (COCH-35): switching only changes which one is on
+/// screen, so the dashboard's web view is never rebuilt or reloaded by a tab switch.
 struct RootTabView: View {
     let mirror: MirrorReceiver
     let voice: VoiceSession
@@ -16,6 +20,8 @@ struct RootTabView: View {
     }
 
     @State private var tab: Tab = .data
+    /// The account before an edit in Settings started, until the change settles.
+    @State private var lastAccountKey: String?
 
     var body: some View {
         TabView(selection: $tab) {
@@ -38,6 +44,26 @@ struct RootTabView: View {
         .onChange(of: isWorkingOut) { _, working in
             if working { tab = .coach }
         }
+        .onChange(of: accountKey) { old, _ in
+            lastAccountKey = lastAccountKey ?? old
+        }
+        .task(id: accountKey) {
+            // the invite code changes with every keystroke in Settings: settle first
+            guard let previous = lastAccountKey, previous != accountKey else { return }
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            lastAccountKey = nil
+            // another account (or none): its cached dashboard and web data must not linger
+            DashboardDataStore.shared.use(settings)
+            CoachCatalog.shared.refresh(settings, force: true)
+            await WKWebsiteDataStore.default().removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
+            )
+        }
+    }
+
+    private var accountKey: String {
+        "\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)"
     }
 
     private var isWorkingOut: Bool {

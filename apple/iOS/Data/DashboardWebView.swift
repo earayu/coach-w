@@ -14,15 +14,21 @@ enum DashboardLoadState: Equatable {
 /// The web dashboard (`/app/dashboard`, COCH-27) inside the 「数据」 tab.
 ///
 /// Sign-in goes in through a document-start user script (`DashboardBridge.authScript`), never the
-/// URL. The page shares posters and links through the `coachwShare` message handler; downloads
+/// URL; so does the cached dashboard (`DashboardBridge.bootDataScript`, COCH-35), which lets the
+/// page draw before the network answers. The view lives as long as the tab: switching tabs
+/// never rebuilds or reloads it, and newer data reaches the open page without a reload. The page shares posters and links through the `coachwShare` message handler; downloads
 /// and `data:` images go to the share sheet too. Only the dashboard's own origin loads inside;
 /// links elsewhere open in Safari.
 struct DashboardWebView: UIViewRepresentable {
     let site: URL
     let inviteCode: String
     let athleteID: String
-    /// Changing it reloads the page, e.g. after new runs were synced or on 「重试」.
+    /// Changing it reloads the page, e.g. after new runs were synced or on 「重试」. Once the page
+    /// has shown, a reload keeps it on screen instead of going back to the spinner.
     let reloadKey: Int
+    /// The cached dashboard JSON (`window.__COACHW_BOOT_DATA__`), and its version.
+    let bootJSON: Data?
+    let bootGeneration: Int
     let onState: @MainActor (DashboardLoadState) -> Void
     let onShare: @MainActor (ShareItem) -> Void
 
@@ -30,8 +36,9 @@ struct DashboardWebView: UIViewRepresentable {
         Coordinator(origin: CoachSite.root(site), onState: onState, onShare: onShare)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
-        let content = WKUserContentController()
+    /// The document-start scripts: sign-in, share fallback, and the cached data when there is some.
+    private func installScripts(_ content: WKUserContentController) {
+        content.removeAllUserScripts()
         content.addUserScript(WKUserScript(
             source: DashboardBridge.authScript(inviteCode: inviteCode, athleteID: athleteID, origin: site),
             injectionTime: .atDocumentStart,
@@ -40,13 +47,26 @@ struct DashboardWebView: UIViewRepresentable {
         content.addUserScript(WKUserScript(
             source: DashboardBridge.shareFallbackScript, injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
+        content.addUserScript(WKUserScript(
+            source: DashboardBridge.appFeelScript, injectionTime: .atDocumentStart, forMainFrameOnly: true
+        ))
+        if let bootJSON, let script = DashboardBridge.bootDataScript(json: bootJSON, origin: site) {
+            content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let content = WKUserContentController()
+        installScripts(content)
         // the content controller holds its handlers strongly: go through a weak hop
         content.add(WeakMessageHandler(context.coordinator), name: DashboardBridge.shareHandlerName)
 
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = content
-        // the dashboard holds no secrets of its own; nothing to keep between launches
-        configuration.websiteDataStore = .nonPersistent()
+        // persistent, so the page's scripts and styles come from the disk cache on the next
+        // launch instead of a round trip to Hong Kong (COCH-35); sign-in is injected each time and
+        // the page clears it after reading, and an account change wipes this store
+        configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -57,6 +77,10 @@ struct DashboardWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .black
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
         webView.allowsBackForwardNavigationGestures = false
+        // an app screen, not a web page: no link previews, no pinch or bounce zoom (COCH-35)
+        webView.allowsLinkPreview = false
+        webView.scrollView.delegate = context.coordinator
+        Coordinator.lockZoom(webView.scrollView)
         #if DEBUG
         webView.isInspectable = true
         #endif
@@ -68,6 +92,7 @@ struct DashboardWebView: UIViewRepresentable {
 
         context.coordinator.webView = webView
         context.coordinator.lastReloadKey = reloadKey
+        context.coordinator.lastBootGeneration = bootGeneration
         context.coordinator.load(CoachSite.dashboard(base: site))
         return webView
     }
@@ -76,6 +101,15 @@ struct DashboardWebView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.onState = onState
         coordinator.onShare = onShare
+        if coordinator.lastBootGeneration != bootGeneration {
+            coordinator.lastBootGeneration = bootGeneration
+            // later loads boot with the new data; the open page gets it straight away
+            installScripts(webView.configuration.userContentController)
+            if coordinator.hasShown, let bootJSON,
+               let script = DashboardBridge.bootDataUpdateScript(json: bootJSON, origin: site) {
+                webView.evaluateJavaScript(script, completionHandler: nil)
+            }
+        }
         guard coordinator.lastReloadKey != reloadKey else { return }
         coordinator.lastReloadKey = reloadKey
         coordinator.load(CoachSite.dashboard(base: site))
@@ -87,12 +121,16 @@ struct DashboardWebView: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate,
+        UIScrollViewDelegate {
         let origin: URL
         var onState: @MainActor (DashboardLoadState) -> Void
         var onShare: @MainActor (ShareItem) -> Void
         weak var webView: WKWebView?
         var lastReloadKey = 0
+        var lastBootGeneration = 0
+        /// The page has finished loading once: later reloads happen behind it.
+        private(set) var hasShown = false
         private var downloads: [ObjectIdentifier: URL] = [:]
 
         init(origin: URL, onState: @escaping @MainActor (DashboardLoadState) -> Void, onShare: @escaping @MainActor (ShareItem) -> Void) {
@@ -105,14 +143,24 @@ struct DashboardWebView: UIViewRepresentable {
         private var state: DashboardLoadState = .loading
 
         private func report(_ new: DashboardLoadState) {
+            if new == .loaded { hasShown = true }
+            // a quiet reload that fails keeps the page that is already showing
+            if hasShown, case .failed = new, webView?.url != nil {
+                diag("dashboard", "background reload failed, keeping the page")
+                state = .loaded
+                onState(.loaded)
+                return
+            }
             state = new
             onState(new)
         }
 
         func load(_ url: URL) {
-            // called from SwiftUI's view update: report on the next turn, not during it
-            state = .loading
-            Task { @MainActor [weak self] in self?.onState(.loading) }
+            if !hasShown {
+                // called from SwiftUI's view update: report on the next turn, not during it
+                state = .loading
+                Task { @MainActor [weak self] in self?.onState(.loading) }
+            }
             webView?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20))
         }
 
@@ -179,7 +227,34 @@ struct DashboardWebView: UIViewRepresentable {
             return .allow
         }
 
+        // MARK: Zoom lock
+
+        /// WebKit resets the zoom limits from the page's viewport on every load, so this runs
+        /// again after each navigation and whenever a zoom tries to start.
+        static func lockZoom(_ scrollView: UIScrollView) {
+            scrollView.minimumZoomScale = 1.0
+            scrollView.maximumZoomScale = 1.0
+            scrollView.bouncesZoom = false
+            scrollView.pinchGestureRecognizer?.isEnabled = false
+            if scrollView.zoomScale != 1.0 { scrollView.setZoomScale(1.0, animated: false) }
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
+
+        func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            Self.lockZoom(scrollView)
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            if scrollView.zoomScale != 1.0 { Self.lockZoom(scrollView) }
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            Self.lockZoom(webView.scrollView)
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Self.lockZoom(webView.scrollView)
             report(.loaded)
         }
 
