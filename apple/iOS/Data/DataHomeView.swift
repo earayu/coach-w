@@ -1,0 +1,242 @@
+import CoachKit
+import SwiftUI
+
+/// The 「数据」 tab, the app's home: connect Apple Health once, then the web dashboard with every
+/// run, plus sync, the public page and settings in the top bar.
+struct DataHomeView: View {
+    @Bindable var settings: AppSettings
+    let runningPage: RunningPageSync
+
+    @State private var loadState: DashboardLoadState = .loading
+    @State private var retryCount = 0
+    @State private var showProfile = false
+    @State private var showSettings = false
+    @State private var shareItem: ShareItem?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.canvas.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    if let card = topCard {
+                        card
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    dashboard
+                }
+                .animation(.easeInOut(duration: 0.25), value: topCardID)
+            }
+            .navigationTitle("数据")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Theme.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        diag("phone-ui", "sync now tapped")
+                        Task { await runningPage.syncNow() }
+                    } label: {
+                        if runningPage.isSyncing {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .disabled(!settings.isConfigured || runningPage.isSyncing)
+                    .accessibilityLabel("立即同步")
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showProfile = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .disabled(!settings.isConfigured)
+                    .accessibilityLabel("分享主页")
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+            }
+            .sheet(isPresented: $showProfile) {
+                PublicProfileSheet(settings: settings)
+            }
+            .sheet(isPresented: $showSettings, onDismiss: { settings.normalize() }) {
+                SettingsView(settings: settings)
+            }
+            .shareSheet($shareItem)
+        }
+        .tint(Theme.accent)
+        .preferredColorScheme(.dark)
+        .task { await runningPage.refreshHealthAccess() }
+    }
+
+    // MARK: Dashboard
+
+    @ViewBuilder
+    private var dashboard: some View {
+        if settings.isConfigured {
+            ZStack {
+                DashboardWebView(
+                    site: settings.siteURL,
+                    inviteCode: settings.trimmedInviteCode,
+                    athleteID: settings.athleteID,
+                    reloadKey: runningPage.syncGeneration + retryCount,
+                    onState: { loadState = $0 },
+                    onShare: { shareItem = $0 }
+                )
+                // new sign-in details need a fresh page and fresh user scripts
+                .id("\(settings.siteURL.absoluteString)|\(settings.trimmedInviteCode)")
+                .opacity(loadState == .loaded ? 1 : 0)
+                overlay
+            }
+        } else {
+            welcomeArt
+        }
+    }
+
+    @ViewBuilder
+    private var overlay: some View {
+        switch loadState {
+        case .loaded:
+            EmptyView()
+        case .loading:
+            ProgressView("正在打开你的跑步数据…")
+                .tint(Theme.accent)
+                .foregroundStyle(Theme.secondaryText)
+        case .failed(let message):
+            ContentUnavailableView {
+                Label("暂时看不到数据主页", systemImage: "chart.line.downtrend.xyaxis")
+            } description: {
+                Text("\(message)。你的跑步记录都安全保存在手机和服务里。")
+            } actions: {
+                Button("重试") {
+                    diag("phone-ui", "dashboard retry tapped")
+                    retryCount += 1
+                }
+                .buttonStyle(.borderedProminent)
+                .foregroundStyle(.black)
+            }
+        }
+    }
+
+    private var welcomeArt: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "figure.run.circle.fill")
+                .font(.system(size: 72))
+                .foregroundStyle(Theme.accent)
+            Text("你的每一次奔跑，都值得被看见")
+                .font(.headline)
+            Text("年度里程、配速进步、轨迹地图，一页看完")
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondaryText)
+            Spacer()
+            Spacer()
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 32)
+    }
+
+    // MARK: Top card
+
+    private enum TopCard: Equatable {
+        case inviteCode
+        case connectHealth
+        case syncing
+        case syncFailed(String)
+    }
+
+    private var topCardKind: TopCard? {
+        if !settings.isConfigured { return .inviteCode }
+        if runningPage.isSyncing, runningPage.progress != nil { return .syncing }
+        if runningPage.needsHealthAccess || !runningPage.isEnabled { return .connectHealth }
+        if let error = runningPage.lastError { return .syncFailed(error) }
+        return nil
+    }
+
+    private var topCardID: String { topCardKind.map { "\($0)" } ?? "none" }
+
+    private var topCard: AnyView? {
+        guard let kind = topCardKind else { return nil }
+        switch kind {
+        case .inviteCode:
+            return AnyView(card(
+                icon: "ticket.fill",
+                title: "填好邀请码，开始记录你的跑步",
+                detail: "邀请码在你收到的邀请信息里。",
+                button: "去填写"
+            ) { showSettings = true })
+        case .connectHealth:
+            return AnyView(card(
+                icon: "heart.fill",
+                title: "一键同步你的跑步轨迹与年度数据",
+                detail: "从 Apple 健康读取跑步记录，以后跑完会自动更新。",
+                button: "连接 Apple 健康"
+            ) {
+                diag("phone-ui", "connect health tapped")
+                Task { await runningPage.connectHealth() }
+            })
+        case .syncing:
+            return AnyView(syncingCard)
+        case .syncFailed(let message):
+            return AnyView(card(
+                icon: "exclamationmark.triangle.fill",
+                title: "同步没有完成",
+                detail: message,
+                button: "再试一次"
+            ) { Task { await runningPage.syncNow() } })
+        }
+    }
+
+    private func card(
+        icon: String, title: String, detail: String, button: String, action: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: icon)
+                .font(.title2)
+                .foregroundStyle(Theme.accent)
+                .frame(width: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(Theme.secondaryText)
+            }
+            Spacer(minLength: 8)
+            Button(button, action: action)
+                .buttonStyle(.borderedProminent)
+                .foregroundStyle(.black)
+                .font(.caption.weight(.semibold))
+        }
+        .padding(14)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var syncingCard: some View {
+        let progress = runningPage.progress
+        let text: String = switch progress?.stage {
+        case .reading: "正在读取跑步记录 \(progress?.done ?? 0)/\(progress?.total ?? 0)"
+        case .uploading: "已同步 \(progress?.done ?? 0)/\(progress?.total ?? 0) 次跑步"
+        case nil: "正在同步…"
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(Theme.accent)
+                Text(text).font(.subheadline.weight(.semibold))
+                Spacer()
+            }
+            ProgressView(value: progress?.fraction ?? 0)
+                .tint(Theme.accent)
+            Text("可以先去别处看看，同步完成后这里会自动刷新。")
+                .font(.caption)
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .padding(14)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}

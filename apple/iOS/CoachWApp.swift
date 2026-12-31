@@ -170,7 +170,7 @@ struct CoachWApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(mirror: .shared, voice: .shared, recorder: .shared, store: .shared, settings: .shared)
+            RootTabView(mirror: .shared, voice: .shared, recorder: .shared, store: .shared, settings: .shared)
         }
     }
 }

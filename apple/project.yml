@@ -16,7 +16,7 @@ settings:
     CURRENT_PROJECT_VERSION: "15"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     GENERATE_INFOPLIST_FILE: YES
-    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your live workout metrics so the coach can follow your training. If you turn on running_page sync, it also reads your runs and routes to publish them to your running page."
+    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your runs and routes to show your running stats, and your live metrics so the coach can follow your run."
     INFOPLIST_KEY_NSHealthUpdateUsageDescription: "coach-w saves workouts recorded on your Apple Watch to Health."
 
 packages:
@@ -47,6 +47,7 @@ targets:
         NSMicrophoneUsageDescription: "coach-w uses the microphone so you can talk to your coach during a workout."
         NSLocationWhenInUseUsageDescription: "coach-w uses your location so the coach can tell you where you are and what is nearby, like a toilet or a shop. The lookup runs on this iPhone with Apple Maps."
         NSSpeechRecognitionUsageDescription: "coach-w turns what you said while the coach was offline into text, so the coach still hears it once you are back online."
+        NSPhotoLibraryAddUsageDescription: "coach-w saves the running posters you share to your photo library."
         NSLocalNetworkUsageDescription: "coach-w connects to a coach server on your local network during development."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

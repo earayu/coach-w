@@ -1,0 +1,283 @@
+import CoachKit
+import SwiftUI
+import UIKit
+import WebKit
+
+/// How the embedded dashboard is doing, for the native overlay on top of it.
+enum DashboardLoadState: Equatable {
+    case loading
+    case loaded
+    /// Plain words for the retry card.
+    case failed(String)
+}
+
+/// The web dashboard (`/app/dashboard`, COCH-27) inside the 「数据」 tab.
+///
+/// Sign-in goes in through a document-start user script (`DashboardBridge.authScript`), never the
+/// URL. The page shares posters and links through the `coachwShare` message handler; downloads
+/// and `data:` images go to the share sheet too. Only the dashboard's own origin loads inside;
+/// links elsewhere open in Safari.
+struct DashboardWebView: UIViewRepresentable {
+    let site: URL
+    let inviteCode: String
+    let athleteID: String
+    /// Changing it reloads the page, e.g. after new runs were synced or on 「重试」.
+    let reloadKey: Int
+    let onState: @MainActor (DashboardLoadState) -> Void
+    let onShare: @MainActor (ShareItem) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(origin: CoachSite.root(site), onState: onState, onShare: onShare)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let content = WKUserContentController()
+        content.addUserScript(WKUserScript(
+            source: DashboardBridge.authScript(inviteCode: inviteCode, athleteID: athleteID, origin: site),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        content.addUserScript(WKUserScript(
+            source: DashboardBridge.shareFallbackScript, injectionTime: .atDocumentStart, forMainFrameOnly: true
+        ))
+        // the content controller holds its handlers strongly: go through a weak hop
+        content.add(WeakMessageHandler(context.coordinator), name: DashboardBridge.shareHandlerName)
+
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController = content
+        // the dashboard holds no secrets of its own; nothing to keep between launches
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.allowsInlineMediaPlayback = true
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        webView.allowsBackForwardNavigationGestures = false
+        #if DEBUG
+        webView.isInspectable = true
+        #endif
+
+        let refresh = UIRefreshControl()
+        refresh.tintColor = .white
+        refresh.addTarget(context.coordinator, action: #selector(Coordinator.pullToRefresh(_:)), for: .valueChanged)
+        webView.scrollView.refreshControl = refresh
+
+        context.coordinator.webView = webView
+        context.coordinator.lastReloadKey = reloadKey
+        context.coordinator.load(CoachSite.dashboard(base: site))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onState = onState
+        coordinator.onShare = onShare
+        guard coordinator.lastReloadKey != reloadKey else { return }
+        coordinator.lastReloadKey = reloadKey
+        coordinator.load(CoachSite.dashboard(base: site))
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: DashboardBridge.shareHandlerName)
+        webView.stopLoading()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+        let origin: URL
+        var onState: @MainActor (DashboardLoadState) -> Void
+        var onShare: @MainActor (ShareItem) -> Void
+        weak var webView: WKWebView?
+        var lastReloadKey = 0
+        private var downloads: [ObjectIdentifier: URL] = [:]
+
+        init(origin: URL, onState: @escaping @MainActor (DashboardLoadState) -> Void, onShare: @escaping @MainActor (ShareItem) -> Void) {
+            self.origin = origin
+            self.onState = onState
+            self.onShare = onShare
+        }
+
+        /// The last state reported, so a cancelled navigation never overwrites a real outcome.
+        private var state: DashboardLoadState = .loading
+
+        private func report(_ new: DashboardLoadState) {
+            state = new
+            onState(new)
+        }
+
+        func load(_ url: URL) {
+            // called from SwiftUI's view update: report on the next turn, not during it
+            state = .loading
+            Task { @MainActor [weak self] in self?.onState(.loading) }
+            webView?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20))
+        }
+
+        @objc func pullToRefresh(_ control: UIRefreshControl) {
+            webView?.reload()
+            control.endRefreshing()
+        }
+
+        private func isOwnOrigin(_ url: URL?) -> Bool {
+            guard let url else { return false }
+            return CoachSite.root(url) == origin
+        }
+
+        // MARK: Bridge
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            // only the dashboard itself may ask, not an embedded frame from elsewhere
+            guard message.frameInfo.isMainFrame, isOwnOrigin(message.frameInfo.request.url) else {
+                diag("dashboard", "share request from another origin ignored")
+                return
+            }
+            do {
+                let payload = try SharePayload.parse(message.body)
+                if let item = ShareItem(payload) { onShare(item) }
+            } catch {
+                diag("dashboard", "share request refused: \(error)")
+            }
+        }
+
+        // MARK: Navigation
+
+        func webView(
+            _ webView: WKWebView, decidePolicyFor action: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard let url = action.request.url else { return .cancel }
+            if action.shouldPerformDownload { return .download }
+            if url.scheme?.lowercased() == "data" {
+                // a poster opened or downloaded as a data: link
+                if let data = try? SharePayload.pngData(fromDataURL: url.absoluteString), let item = ShareItem(.png(data)) {
+                    onShare(item)
+                }
+                return .cancel
+            }
+            if url.scheme == "about" || url.scheme == "blob" { return .allow }
+            let isMainFrame = action.targetFrame?.isMainFrame ?? true
+            if !isMainFrame { return .allow }
+            if isOwnOrigin(url) { return .allow }
+            // anything else leaves the app's dashboard: open it in Safari when the person tapped it
+            if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                await UIApplication.shared.open(url)
+            }
+            return .cancel
+        }
+
+        func webView(
+            _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse
+        ) async -> WKNavigationResponsePolicy {
+            if !response.canShowMIMEType { return .download }
+            if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+                diag("dashboard", "dashboard answered \(http.statusCode)")
+                report(.failed(http.statusCode == 404 ? "数据主页还在准备中，稍后再来看看" : "数据主页暂时打不开"))
+                return .cancel
+            }
+            return .allow
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            report(.loaded)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            fail(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            fail(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            diag("dashboard", "web content process ended, reloading")
+            webView.reload()
+        }
+
+        private func fail(_ error: Error) {
+            let ns = error as NSError
+            // cancelled loads (a reload, or a response we turned into a download) are not failures
+            if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
+            // WebKitErrorFrameLoadInterruptedByPolicyChange: our own policy cancelled the load (the
+            // 404 card above, or a response turned into a download). It lives in
+            // "WebKitErrorDomain", not WKError.errorDomain ("WKErrorDomain", codes 1...16).
+            if ns.domain == "WebKitErrorDomain" || ns.domain == WKError.errorDomain, ns.code == 102 { return }
+            diag("dashboard", "load failed: \(ns.domain) \(ns.code)")
+            // a late failure must not replace a 404 card already shown
+            if case .failed = state { return }
+            let offline = ns.domain == NSURLErrorDomain && [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut].contains(ns.code)
+            report(.failed(offline ? "网络好像不太通，连上后再试" : "数据主页暂时打不开"))
+        }
+
+        func webView(
+            _ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload
+        ) {
+            download.delegate = self
+        }
+
+        func webView(
+            _ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload
+        ) {
+            download.delegate = self
+        }
+
+        // MARK: Windows
+
+        /// `target="_blank"`: the dashboard's own pages load here, everything else in Safari.
+        func webView(
+            _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+            for action: WKNavigationAction, windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = action.request.url {
+                if isOwnOrigin(url) {
+                    webView.load(action.request)
+                } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                    UIApplication.shared.open(url)
+                }
+            }
+            return nil
+        }
+
+        // MARK: Downloads
+
+        func download(
+            _ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String
+        ) async -> URL? {
+            let folder = FileManager.default.temporaryDirectory.appending(path: "dashboard-share", directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = (suggestedFilename as NSString).lastPathComponent
+            let url = folder.appending(path: name.isEmpty ? "coach-w.png" : name)
+            try? FileManager.default.removeItem(at: url)
+            downloads[ObjectIdentifier(download)] = url
+            return url
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard let url = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+            if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+                onShare(ShareItem(image: image))
+            } else {
+                onShare(ShareItem(url: url))
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            downloads.removeValue(forKey: ObjectIdentifier(download))
+            diag("dashboard", "download failed: \((error as NSError).code)")
+        }
+    }
+}
+
+/// Forwards script messages without the content controller keeping the coordinator alive.
+@MainActor
+private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}

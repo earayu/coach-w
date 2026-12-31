@@ -190,3 +190,13 @@ private struct HAEDocument: Decodable {
     ))
     #expect(fixture == [outdoor, indoor])
 }
+
+@Test func syncNowResumesAnUnfinishedHistoryImport() {
+    #expect(RunningSyncPlan.next(isEnabled: false, historyImported: nil) == .connect)
+    #expect(RunningSyncPlan.next(isEnabled: false, historyImported: true) == .connect)
+    // first batches went up, a later one failed: the retry keeps importing history
+    #expect(RunningSyncPlan.next(isEnabled: true, historyImported: false) == .history)
+    // state saved before the flag existed
+    #expect(RunningSyncPlan.next(isEnabled: true, historyImported: nil) == .history)
+    #expect(RunningSyncPlan.next(isEnabled: true, historyImported: true) == .incremental)
+}

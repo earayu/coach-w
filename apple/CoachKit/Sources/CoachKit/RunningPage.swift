@@ -194,3 +194,23 @@ public struct RunningPageLedger: Codable, Sendable, Equatable {
         for workout in workouts { synced[workout.id] = workout.fingerprint }
     }
 }
+
+/// What 「立即同步」 should do (COCH-29). The full history import runs until it has finished once:
+/// an import cut off after a few batches resumes from the ledger instead of falling back to the
+/// incremental sync, which only looks back from the moment sync was turned on and would never
+/// pick up the older runs.
+public enum RunningSyncPlan: Equatable, Sendable {
+    /// Ask for Health access, import everything, then keep syncing.
+    case connect
+    /// Import (or keep importing) every past run; the ledger skips what already went up.
+    case history
+    /// Only what is new since the last sync.
+    case incremental
+
+    /// `historyImported` is nil in state saved before the flag existed: import once more to be
+    /// sure, which costs nothing for runs the ledger already has.
+    public static func next(isEnabled: Bool, historyImported: Bool?) -> RunningSyncPlan {
+        guard isEnabled else { return .connect }
+        return historyImported == true ? .incremental : .history
+    }
+}
