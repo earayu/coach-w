@@ -31,15 +31,20 @@ public enum DashboardBridge {
     }
 
     /// Gives pages without the Web Share API a `navigator.share` that hands links to the app;
-    /// a page that has it keeps its own.
+    /// a page that has it keeps its own. Only a link share goes through: files, or a share without
+    /// a `url`, are rejected so the page falls back to `coachwShare` PNGs or a download instead of
+    /// the app sharing the dashboard's own address.
     public static let shareFallbackScript = """
     (function () {
       if (typeof navigator.share === "function") { return; }
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(shareHandlerName);
       if (!handler) { return; }
       navigator.share = function (data) {
-        var url = data && data.url ? String(data.url) : window.location.href;
-        handler.postMessage({ type: "url", url: url });
+        var hasFiles = !!(data && data.files && data.files.length);
+        if (!data || !data.url || hasFiles) {
+          return Promise.reject(new TypeError("unsupported share payload"));
+        }
+        handler.postMessage({ type: "url", url: String(data.url) });
         return Promise.resolve();
       };
     })();

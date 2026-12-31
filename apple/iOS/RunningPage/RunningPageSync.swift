@@ -62,6 +62,9 @@ final class RunningPageSync {
         /// Runs before this are left to the history import.
         var autoSince: Date?
         var lastSyncAt: Date?
+        /// Set once the full history import has finished; until then 「立即同步」 resumes it.
+        /// Optional so state saved before COCH-29's review still decodes (nil reads as not yet).
+        var historyImported: Bool?
     }
 
     private static var stateURL: URL {
@@ -111,29 +114,27 @@ final class RunningPageSync {
             diag("running_page", "authorization failed: \(error.localizedDescription)")
         }
         await refreshHealthAccess()
+        if !isEnabled, state.autoSince == nil {
+            state.autoSince = Date.now.addingTimeInterval(-Self.autoLookback)
+            save()
+        }
+        // history first: an observer query registered now calls back at once, and its sync
+        // would take `isSyncing` and make the import skip itself
+        await syncAllHistory()
         if !isEnabled {
             isEnabled = true
             UserDefaults.standard.set(true, forKey: "running_page_sync")
-            if state.autoSince == nil {
-                state.autoSince = Date.now.addingTimeInterval(-Self.autoLookback)
-                save()
-            }
-            startObserving()
         }
-        await syncAllHistory()
+        startObserving()
     }
 
     /// The 「立即同步」 button: everything on the first go (or after an interrupted first import),
     /// otherwise what is new.
     func syncNow() async {
-        guard isEnabled else {
-            await connectHealth()
-            return
-        }
-        if state.ledger.count == 0 {
-            await syncAllHistory()
-        } else {
-            await syncNew(reason: "sync now")
+        switch RunningSyncPlan.next(isEnabled: isEnabled, historyImported: state.historyImported) {
+        case .connect: await connectHealth()
+        case .history: await syncAllHistory()
+        case .incremental: await syncNew(reason: "sync now")
         }
     }
 
@@ -265,6 +266,7 @@ final class RunningPageSync {
                 self.historyStatus = "正在同步 \(done)/\(pending.count)"
                 self.progress = SyncProgress(stage: .uploading, done: done, total: pending.count)
             }
+            state.historyImported = true
             finish(sent: sent, reason: "history (\(workouts.count) runs)")
         } catch {
             fail(error)

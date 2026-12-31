@@ -144,6 +144,8 @@ struct PublicProfileSheet: View {
             }
         }
         .scrollContentBackground(.hidden)
+        // a slow save would otherwise overwrite edits made meanwhile when its answer arrives
+        .disabled(isSaving)
     }
 
     // MARK: State

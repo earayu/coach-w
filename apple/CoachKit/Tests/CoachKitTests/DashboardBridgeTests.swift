@@ -48,6 +48,16 @@ private let pngHeader: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
     #expect(DashboardBridge.shareHandlerName == "coachwShare")
 }
 
+@Test func shareFallbackNeverSharesThePageItself() {
+    let script = DashboardBridge.shareFallbackScript
+    // no fallback to the dashboard's own (personal) address
+    #expect(!script.contains("location.href"))
+    // files, or no url, are refused so the page uses the PNG channel or a download
+    #expect(script.contains("data.files"))
+    #expect(script.contains(#"Promise.reject(new TypeError("unsupported share payload"))"#))
+    #expect(script.contains(#"postMessage({ type: "url", url: String(data.url) })"#))
+}
+
 @Test func parsesPNGPayload() throws {
     let bytes = Data(pngHeader + [1, 2, 3])
     let body: [String: Any] = ["type": "png", "dataUrl": "data:image/png;base64," + bytes.base64EncodedString()]

@@ -101,8 +101,17 @@ struct DashboardWebView: UIViewRepresentable {
             self.onShare = onShare
         }
 
+        /// The last state reported, so a cancelled navigation never overwrites a real outcome.
+        private var state: DashboardLoadState = .loading
+
+        private func report(_ new: DashboardLoadState) {
+            state = new
+            onState(new)
+        }
+
         func load(_ url: URL) {
             // called from SwiftUI's view update: report on the next turn, not during it
+            state = .loading
             Task { @MainActor [weak self] in self?.onState(.loading) }
             webView?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20))
         }
@@ -164,14 +173,14 @@ struct DashboardWebView: UIViewRepresentable {
             if !response.canShowMIMEType { return .download }
             if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
                 diag("dashboard", "dashboard answered \(http.statusCode)")
-                onState(.failed(http.statusCode == 404 ? "数据主页还在准备中，稍后再来看看" : "数据主页暂时打不开"))
+                report(.failed(http.statusCode == 404 ? "数据主页还在准备中，稍后再来看看" : "数据主页暂时打不开"))
                 return .cancel
             }
             return .allow
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            onState(.loaded)
+            report(.loaded)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -191,10 +200,15 @@ struct DashboardWebView: UIViewRepresentable {
             let ns = error as NSError
             // cancelled loads (a reload, or a response we turned into a download) are not failures
             if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
-            if ns.domain == WKError.errorDomain, ns.code == 102 { return } // frame load interrupted
+            // WebKitErrorFrameLoadInterruptedByPolicyChange: our own policy cancelled the load (the
+            // 404 card above, or a response turned into a download). It lives in
+            // "WebKitErrorDomain", not WKError.errorDomain ("WKErrorDomain", codes 1...16).
+            if ns.domain == "WebKitErrorDomain" || ns.domain == WKError.errorDomain, ns.code == 102 { return }
             diag("dashboard", "load failed: \(ns.domain) \(ns.code)")
+            // a late failure must not replace a 404 card already shown
+            if case .failed = state { return }
             let offline = ns.domain == NSURLErrorDomain && [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut].contains(ns.code)
-            onState(.failed(offline ? "网络好像不太通，连上后再试" : "数据主页暂时打不开"))
+            report(.failed(offline ? "网络好像不太通，连上后再试" : "数据主页暂时打不开"))
         }
 
         func webView(

@@ -113,12 +113,13 @@ final class AppSettings {
             Keychain.set("athlete_id", athleteID)
         }
         inviteCode = (Keychain.get("invite_code") ?? "").trimmedForSettings
-        let savedURL = (UserDefaults.standard.string(forKey: "api_base_url") ?? "").trimmedForSettings
         #if DEBUG
+        let savedURL = (UserDefaults.standard.string(forKey: "api_base_url") ?? "").trimmedForSettings
         apiBaseURL = savedURL.isEmpty ? CoachSite.defaultBase.absoluteString : savedURL
         #else
-        // the server field is gone from release builds: an old or broken value must not strand anyone
-        apiBaseURL = ServerAddress.parse(savedURL) == nil ? CoachSite.defaultBase.absoluteString : savedURL
+        // release builds have no server field: always the official server, so a development
+        // address saved by an earlier build (e.g. a LAN `http://192.168.x.x`) cannot strand anyone
+        apiBaseURL = CoachSite.defaultBase.absoluteString
         #endif
         voiceProvider = UserDefaults.standard.string(forKey: "voice_provider") ?? ""
         cueWriter = UserDefaults.standard.string(forKey: "cue_writer") ?? Self.defaultCueWriter
