@@ -27,6 +27,8 @@ TICK_S = 1.0
 SUMMARY_EVERY_S = 45.0
 # Fragments of one sentence each start a turn; one refresh per couple of seconds is enough.
 SPEAKING_REFRESH_S = 2.0
+# A model that takes no conversation items gets the live status in its instructions this often.
+STATUS_NOTE_EVERY_S = 15.0
 
 BUSY_AGENT_STATES = ("speaking", "thinking")
 
@@ -48,6 +50,8 @@ class Agent(Protocol):
 
     async def inject_status(self, text: str) -> None: ...
 
+    async def set_note(self, key: str, text: str) -> None: ...
+
 
 class CoachLoop:
     def __init__(
@@ -59,8 +63,11 @@ class CoachLoop:
         clock: Callable[[], float] = time.monotonic,
         *,
         legacy: bool = False,
+        status_note: bool = False,
     ) -> None:
         self.legacy = legacy
+        self.status_note = status_note
+        """4-live (COCH-33): the status goes into the instructions, not the conversation."""
         self.brain = brain
         self.agent = agent
         self.session = session
@@ -92,13 +99,13 @@ class CoachLoop:
             await self.deliver(delivery)
             return
 
-        if (
-            self.legacy
-            and not user_speaking
-            and not agent_busy
-            and self.clock() - self._summary_at >= SUMMARY_EVERY_S
-        ):
+        if user_speaking or agent_busy:
+            return
+        if self.legacy and self.clock() - self._summary_at >= SUMMARY_EVERY_S:
             await self.refresh_status()
+        elif self.status_note and self.clock() - self._summary_at >= STATUS_NOTE_EVERY_S:
+            self._summary_at = self.clock()
+            await self.agent.set_note("status", self.brain.status_summary() or "")
 
     async def athlete_started_speaking(self) -> None:
         """Legacy only. Put the watch's readings of this moment in front of the model before the

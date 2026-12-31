@@ -1,5 +1,5 @@
-"""Voice provider registry: the Route A coach pipelines (COCH-28), the older realtime models
-and the OpenRouter pipeline.
+"""Voice provider registry: the Route A coach pipelines (COCH-28), the Route B full-duplex
+realtime coaches (COCH-33), the older realtime models and the OpenRouter pipeline.
 
 Vendor SDKs and plugins are imported only inside this package (AGENTS.md), so switching models
 never touches coach code. Each provider reads its own settings and keys from the server's
@@ -9,7 +9,7 @@ environment; the phone only ever sees the product names below, never a key or a 
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -20,6 +20,10 @@ ProviderKind = Literal["realtime", "pipeline"]
 
 SOL = "v2_pipeline_sol"
 FAST = "v2_pipeline_fast"
+LIVE_DUPLEX = "v2_live_duplex"
+LIVE_OMNI = "v2_live_omni"
+# Route B: the realtime voice is backed by the server-side advisor (Magpie, COCH-33)
+ADVISED = (LIVE_DUPLEX, LIVE_OMNI)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +86,20 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         env_keys=("DASHSCOPE_API_KEY", "QWEN_API_KEY"),
     ),
     ProviderSpec(
+        id=LIVE_DUPLEX,
+        title="实时全双工教练",
+        detail="像打电话一样随时插话、随时打断，后台同时帮你做深度分析（内测）",
+        kind="realtime",
+        env_keys=("DASHSCOPE_API_KEY",),
+    ),
+    ProviderSpec(
+        id=LIVE_OMNI,
+        title="轻快实时教练",
+        detail="轻快的实时陪跑，留作对比（内测）",
+        kind="realtime",
+        env_keys=("DASHSCOPE_API_KEY",),
+    ),
+    ProviderSpec(
         id="openrouter",
         title="实验线路 A",
         detail="开发对比用",
@@ -123,11 +141,33 @@ def route_a_default(env: Mapping[str, str] = os.environ) -> str:
 
 
 def uses_v2_core(name: str) -> bool:
-    """Pipelines get the v2 coach core: live context injected as a system message for each
-    turn, proactive lines as `instructions=`. The realtime models keep the workarounds they
-    needed (status and cues as user turns, spec 14.1)."""
+    """Pipelines and 4-live get the v2 coach core: proactive lines as `instructions=`, no
+    user-turn workarounds. The other realtime models keep the workarounds they needed (status
+    and cues as user turns, spec 14.1)."""
     spec = PROVIDER_BY_ID.get(name)
-    return spec is not None and spec.kind == "pipeline"
+    return spec is not None and (spec.kind == "pipeline" or name == LIVE_DUPLEX)
+
+
+def status_in_instructions(name: str) -> bool:
+    """4-live takes no conversation items: the live status rides in the instructions."""
+    return name == LIVE_DUPLEX
+
+
+def uses_advisor(name: str) -> bool:
+    return name in ADVISED
+
+
+def set_delegate(session: AgentSession, delegate: Callable[[str], Awaitable[str]]) -> None:
+    """Route the realtime model's delegated questions to `delegate` (4-live only)."""
+    from livekit.agents import llm as lk_llm
+
+    from coachw.providers.qwen_live import LiveDuplexModel
+
+    model = session.llm
+    if isinstance(model, lk_llm.DuplexRealtimeAdapter) and isinstance(
+        model.duplex_model, LiveDuplexModel
+    ):
+        model.duplex_model.delegate = delegate
 
 
 def _qwen(env: Mapping[str, str]) -> llm.RealtimeModel:
@@ -154,7 +194,21 @@ def _xai(env: Mapping[str, str]) -> llm.RealtimeModel:
     return create_xai_realtime(env)
 
 
+def _live_duplex(env: Mapping[str, str]) -> llm.RealtimeModel:
+    from coachw.providers.qwen_live import create_live_duplex
+
+    return create_live_duplex(env)
+
+
+def _live_omni(env: Mapping[str, str]) -> llm.RealtimeModel:
+    from coachw.providers.qwen_live import create_omni_realtime
+
+    return create_omni_realtime(env)
+
+
 PROVIDERS: dict[str, Callable[[Mapping[str, str]], llm.RealtimeModel]] = {
+    LIVE_DUPLEX: _live_duplex,
+    LIVE_OMNI: _live_omni,
     "qwen": _qwen,
     "openai": _openai,
     "gemini": _gemini,

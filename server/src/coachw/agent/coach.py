@@ -166,6 +166,21 @@ class CoachAgent(Agent):
         self._base_tools = list(self.tools)
         self._status_id: str | None = None
         self._status_lock = asyncio.Lock()
+        self._profile_prompt = ""
+        self._notes: dict[str, str] = {}
+
+    def _composed(self) -> str:
+        parts = [self._base_instructions, self._profile_prompt, *self._notes.values()]
+        return "\n".join(p for p in parts if p)
+
+    async def set_note(self, key: str, text: str) -> None:
+        """Keep a short context note (the advisor's strategy memo, the live status for a model
+        that takes no conversation items) in the instructions; empty text removes it."""
+        if text:
+            self._notes[key] = text
+        elif self._notes.pop(key, None) is None:
+            return
+        await self.update_instructions(self._composed())
 
     async def apply_profile(self) -> None:
         """Load the current profile's prompt fragment and tools into the live session."""
@@ -173,7 +188,8 @@ class CoachAgent(Agent):
         if profile is None:
             return
         # from the base each time: livekit keeps the live instructions in Agent._instructions
-        await self.update_instructions(self._base_instructions + "\n" + profile.prompt)
+        self._profile_prompt = profile.prompt
+        await self.update_instructions(self._composed())
         await self.update_tools(
             self._base_tools + [profile_tool(self.brain, t) for t in profile.tools]
         )

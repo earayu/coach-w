@@ -51,6 +51,9 @@ SESSION_ALT_MENTION_M = 10.0
 
 # A due request is worth saying for this long, then the next one comes.
 REQUEST_TTL_S = 20.0
+# The advisor speaks at most once in this long, and only while its point is fresh (COCH-33).
+ADVISOR_COOLDOWN_S = 180.0
+ADVISOR_TTL_S = 60.0
 
 # Cues the watch also buzzes for.
 WATCH_PRIORITIES = (CuePriority.EMERGENCY, CuePriority.CORRECTION, CuePriority.MILESTONE)
@@ -139,6 +142,8 @@ class CoachBrain:
         self.alerts: dict[str, int] = {}
         self.profile_version = 0
         self.resumed: CoachResume | None = None
+        self.listeners: list[Callable[[CoachEvent], None]] = []
+        """Told every event the rules raise, e.g. the advisor (COCH-33); never decide timing."""
 
     # -- input ---------------------------------------------------------------------------------
 
@@ -248,6 +253,8 @@ class CoachBrain:
             events = self._merge_due_requests(events, due)
         for event in events:
             self.queue.offer(event, now)
+            for listener in self.listeners:
+                listener(event)
         release = self.queue.next(now, user_speaking=user_speaking, agent_speaking=agent_speaking)
         if release is None:
             return None
@@ -321,6 +328,20 @@ class CoachBrain:
             cooldown_key=f"request:{request.id}",
             cooldown_s=0.0,
             ttl_s=REQUEST_TTL_S,
+        )
+
+    def offer_insight(self, text: str) -> None:
+        """The advisor's one line, queued like any cue: the queue decides when, or drops it."""
+        self.queue.offer(
+            CoachEvent(
+                kind="advisor",
+                priority=CuePriority.COMPANION,
+                facts=f"后台分析：{text}",
+                cooldown_key="advisor",
+                cooldown_s=ADVISOR_COOLDOWN_S,
+                ttl_s=ADVISOR_TTL_S,
+            ),
+            self._clock(),
         )
 
     def _terrain_summary(self) -> str | None:
