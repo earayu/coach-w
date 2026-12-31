@@ -88,9 +88,10 @@ class Database:
         self._pool.close()
 
     @contextmanager
-    def connection(self) -> Iterator[psycopg.Connection]:
-        """A pooled connection; commits when the block ends without an error."""
-        with self._pool.connection() as conn:
+    def connection(self, timeout: float | None = None) -> Iterator[psycopg.Connection]:
+        """A pooled connection; commits when the block ends without an error. `timeout`: how
+        long to wait for a free connection (default: the pool's 30 s), then `PoolTimeout`."""
+        with self._pool.connection(timeout=timeout) as conn:
             yield conn
 
     def migrate(self) -> list[str]:

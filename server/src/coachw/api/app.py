@@ -55,6 +55,35 @@ logger = logging.getLogger("coachw.api")
 Authorization = Annotated[str, Header()]
 
 RUNNER_USER_TIMEOUT_S = 2.0
+HEALTH_DB_TIMEOUT_S = 3.0
+# Under HEALTH_DB_TIMEOUT_S, so PostgreSQL cancels a stalled probe itself and the connection goes
+# back to the pool; `asyncio.wait_for` alone would leave the thread holding it (COCH-53 review).
+HEALTH_POOL_WAIT_S = 1.0
+HEALTH_STATEMENT_TIMEOUT_MS = 2000
+
+
+def database_health(database: Database) -> dict[str, int | None]:
+    """The schema version and row counts `/healthz` reports; raises when the database cannot
+    answer. Counts only: nothing here can name a person."""
+    timeout = f"{int(HEALTH_STATEMENT_TIMEOUT_MS)}ms"
+    with database.connection(timeout=HEALTH_POOL_WAIT_S) as conn, conn.transaction():
+        # transaction-local (is_local=true): the pooled connection keeps its usual settings
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))
+        conn.execute("SELECT set_config('lock_timeout', %s, true)", (timeout,))
+        # one statement, so one statement_timeout bounds the whole probe
+        row = conn.execute(
+            """
+            SELECT (SELECT max(version) FROM schema_migrations) AS schema_version,
+                   (SELECT count(*) FROM users) AS users_count,
+                   (SELECT count(*) FROM workouts) AS workouts_count
+            """
+        ).fetchone()
+    assert row is not None
+    return {
+        "schema_version": row["schema_version"],
+        "users_count": row["users_count"],
+        "workouts_count": row["workouts_count"],
+    }
 
 
 class SessionRequest(BaseModel):
@@ -229,9 +258,35 @@ def create_app(
             logger.warning("runner user lookup failed: %s", type(e).__name__)
             return ""
 
+    started = time.monotonic()
+
+    # Internal only: bound to 127.0.0.1:8000 and never proxied by Caddy (deploy/Caddyfile only
+    # forwards /v1/*). Counts and versions, never an id, a name, a key or a coordinate.
     @app.get("/healthz")
-    def healthz() -> dict:
-        return {"ok": True}
+    async def healthz() -> JSONResponse:
+        body: dict[str, object] = {
+            "ok": True,
+            "db_ok": None,  # no database configured (tests, invite-only dev runs)
+            "schema_version": None,
+            "users_count": None,
+            "workouts_count": None,
+            "active_sessions": ledger.active_sessions(),
+            "uptime_s": int(time.monotonic() - started),
+        }
+        if database is None:
+            return JSONResponse(body)
+        try:
+            body.update(
+                await asyncio.wait_for(
+                    asyncio.to_thread(database_health, database), HEALTH_DB_TIMEOUT_S
+                )
+            )
+            body["db_ok"] = True
+        except (TimeoutError, psycopg.Error) as e:
+            logger.warning("healthz: database check failed: %s", type(e).__name__)
+            body.update(ok=False, db_ok=False)
+            return JSONResponse(body, status_code=503)
+        return JSONResponse(body)
 
     @app.post("/v1/providers")
     async def list_providers(
