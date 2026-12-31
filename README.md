@@ -27,7 +27,7 @@ Qwen Realtime (DashScope)
 - **Code decides when to speak; the model decides how.** A director, an event engine and a cue queue (priority, cooldown, expiry, "don't talk over the user") pick the moments; the realtime model turns each cue into natural speech.
 - **One core, many activity profiles.** No sport-specific branches outside `profiles/`.
 - **Optional running_page sync.** The owner can publish every run in Apple Health to a [running_page](https://github.com/yihong0618/running_page) site: HealthKit wakes the app after each run, the server keeps the raw route and the site trims each route's start and end before publishing (spec 11.1, `deploy/README.md`).
-- **Running pages.** A public page `/u/{handle}` and an in-app page with yearly totals, a glowing route map, a contribution heatmap, route cards and one-tap 1080×1920 share posters, drawn in the browser from privacy-trimmed routes (spec 11.3, `web/`).
+- **Running pages.** A public page `/u/{handle}` and an in-app page with yearly totals, a glowing route map, a contribution heatmap, route cards and 1080×1920 share posters that are ready before you ask (one tap to share), drawn in the browser from privacy-trimmed routes (spec 11.3, `web/`).
 
 ## Repository
 

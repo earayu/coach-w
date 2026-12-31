@@ -30,7 +30,7 @@ function Thumb({ route, onPick }: { route: Route; onPick: (run: Run) => void }) 
   const d = useMemo(() => routeSvgPath(route, 100, 100, 12), [route]);
   const { run } = route;
   return (
-    <button class="thumb" onClick={() => onPick(run)} aria-label={`${formatDate(run.local_date)} ${formatKm(run.distance_m)} 公里，生成海报`}>
+    <button class="thumb" onClick={() => onPick(run)} aria-label={`${formatDate(run.local_date)} ${formatKm(run.distance_m)} 公里，换成这次的海报`}>
       <svg viewBox="0 0 100 100" class="thumb-route" aria-hidden="true">
         <path d={d} class="glow" />
         <path d={d} class="core" />

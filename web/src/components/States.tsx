@@ -1,4 +1,5 @@
 import type { ApiError } from "../lib/api";
+import { EMPTY_STORY } from "../lib/story";
 
 type Kind = ApiError | "no_credentials" | "unknown" | "empty";
 
@@ -13,7 +14,7 @@ const COPY: Record<Kind, { title: string; body: string }> = {
   network: { title: "网络不太好", body: "暂时连不上服务器，请稍后再试。" },
   server: { title: "服务器开小差了", body: "请稍后再试。" },
   unknown: { title: "页面不存在", body: "检查一下链接吧。" },
-  empty: { title: "还没有跑步记录", body: "在 Coach W App 里同步 Apple 健康的跑步后，这里会自动出现你的数据。" },
+  empty: { title: EMPTY_STORY.title, body: `${EMPTY_STORY.body}在 Coach W App 里同步 Apple 健康的跑步后，你的数据会自动出现在这里。` },
 };
 
 export function Notice({ kind, onRetry }: { kind: Kind; onRetry?: () => void }) {

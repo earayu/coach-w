@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { DashboardError, type ApiError } from "../lib/api";
+import { galleryCards, posterCache } from "../lib/autoPoster";
 import { routesOf } from "../lib/geo";
-import type { PosterSpec } from "../lib/poster";
+import { posterFileName } from "../lib/poster";
+import { sharePng } from "../lib/share";
+import { distanceHeadline, highlights, runBadge, subline } from "../lib/story";
 import type { Dashboard, Run, Year } from "../lib/types";
 import { Heatmap } from "./Heatmap";
 import { Kpis, MonthlyBars } from "./Kpis";
+import { PosterGallery } from "./PosterGallery";
 import { PosterGrid } from "./PosterGrid";
-import { PosterModal } from "./PosterModal";
 import { RouteMap } from "./RouteMap";
 import { RunDetail } from "./RunDetail";
 import { RunList } from "./RunList";
@@ -26,14 +29,15 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
-  const [poster, setPoster] = useState<PosterSpec | null>(null);
+  const [active, setActive] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const mapRef = useRef<HTMLElement>(null);
+  const galleryRef = useRef<HTMLDivElement>(null);
 
-  // A year switch closes the poster and the picked run: both belong to the data on screen.
+  // A year switch drops the picked run: it belongs to the data on screen.
   const changeYear = useCallback((y: Year) => {
-    setPoster(null);
     setSelected(null);
+    setActive(0);
     setYear(y);
   }, []);
 
@@ -76,11 +80,45 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
 
   const routes = useMemo(() => (data ? routesOf(data.runs) : []), [data]);
   const selectedRun = useMemo(() => data?.runs.find((r) => r.id === selected) ?? null, [data, selected]);
+  // the posters are painted on their own in idle time; only the ones whose content changed repaint
+  const cards = useMemo(() => (data ? galleryCards(data, selectedRun, shareUrl) : []), [data, selectedRun, shareUrl]);
+  const story = useMemo(
+    () => (data ? { headline: distanceHeadline(data.summary.total_distance_km, data.year), subline: subline(data), highlights: highlights(data) } : null),
+    [data],
+  );
 
-  const focusRun = useCallback((run: Run) => {
-    setSelected(run.id);
-    mapRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  // picking a run makes its poster the one in view
+  const pick = useCallback((id: string | null) => {
+    setSelected(id);
+    if (id) setActive(1);
   }, []);
+
+  const focusRun = useCallback(
+    (run: Run) => {
+      pick(run.id);
+      mapRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    [pick],
+  );
+
+  const posterOf = useCallback(
+    (run: Run) => {
+      pick(run.id);
+      galleryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    [pick],
+  );
+
+  const shareRun = useCallback(async () => {
+    const card = cards.find((c) => c.id === "run");
+    if (!card) return;
+    try {
+      const { blob } = await posterCache().get(card.spec);
+      if ((await sharePng(blob, posterFileName(card.spec))) === "download") setToast("海报已保存；在手机上也可以长按图片存到相册");
+    } catch {
+      setToast("这次没能保存，长按海报图片也可以存到相册");
+    }
+  }, [cards]);
 
   const copyLink = useCallback(async () => {
     if (!shareUrl) return;
@@ -129,6 +167,22 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
         </nav>
       )}
 
+      {story && !empty && !error && (
+        <section class="story" aria-label="跑步故事">
+          <p class="story-headline">{story.headline}</p>
+          <p class="story-sub muted">{story.subline}</p>
+          {story.highlights.length > 0 && (
+            <ul class="badges">
+              {story.highlights.map((h) => (
+                <li class={`badge ${h.kind}`} key={h.kind}>
+                  {h.text}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       {error ? (
         // the chosen year failed: never leave another year's numbers under its label
         <Notice kind={error} onRetry={retry} />
@@ -137,10 +191,9 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
       ) : (
         <>
           <Kpis summary={data.summary} />
-          <div class="cta-row">
-            <button class="btn primary" disabled={loading} onClick={() => setPoster({ kind: "year", dashboard: data, shareUrl })}>
-              生成{data.year === "all" ? "总计" : `${data.year} 年度`}分享海报
-            </button>
+
+          <div ref={galleryRef} class="gallery-anchor">
+            <PosterGallery cards={cards} active={Math.min(active, Math.max(cards.length - 1, 0))} onActive={setActive} onToast={setToast} />
           </div>
 
           <section class="card map-card" ref={mapRef}>
@@ -148,14 +201,8 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
               <h2>轨迹地图</h2>
               <span class="muted small">{routes.length} 条室外路线 · 起终点已隐私裁剪</span>
             </div>
-            <RouteMap routes={routes} selected={selected} onSelect={setSelected} />
-            {selectedRun && (
-              <RunDetail
-                run={selectedRun}
-                onClose={() => setSelected(null)}
-                onPoster={() => setPoster({ kind: "run", run: selectedRun, profile: data.profile, shareUrl })}
-              />
-            )}
+            <RouteMap routes={routes} selected={selected} onSelect={pick} />
+            {selectedRun && <RunDetail run={selectedRun} badge={runBadge(selectedRun)} onClose={() => pick(null)} onShare={shareRun} />}
           </section>
 
           <div class="two-col">
@@ -178,12 +225,9 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
             <section class="card">
               <div class="card-head">
                 <h2>路线海报墙</h2>
-                <span class="muted small">点击生成单次海报</span>
+                <span class="muted small">点一下，换成这次的海报</span>
               </div>
-              <PosterGrid
-                routes={routes}
-                onPick={(run) => setPoster({ kind: "run", run, profile: data.profile, shareUrl })}
-              />
+              <PosterGrid routes={routes} onPick={posterOf} />
             </section>
           )}
 
@@ -201,7 +245,6 @@ export function DashboardPage({ mode, initialYear, load, shareUrl }: Props) {
         <span>路线灵感来自 running_page（MIT）</span>
       </footer>
 
-      {poster && <PosterModal spec={poster} onClose={() => setPoster(null)} onToast={setToast} />}
       {toast && (
         <div class="toast" role="status">
           {toast}

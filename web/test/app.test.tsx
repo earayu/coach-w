@@ -67,7 +67,20 @@ describe("pages", () => {
   it("shows an empty state for an athlete without runs", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ profile: { handle: "x1", display_name: "" }, years: [], runs: [] }), { status: 200 })));
     await mount("/u/x1");
-    expect(root.textContent).toContain("还没有跑步记录");
+    expect(root.textContent).toContain("你的第一条荧光轨迹正在路上");
+    expect(root.textContent).toContain("这里会为你点亮");
+  });
+
+  it("shows the story and the posters at once, with no generate button", async () => {
+    const { dashboardOf, makeRuns } = await import("../scripts/fixture.mjs");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(dashboardOf(makeRuns(112), "all")), { status: 200 })));
+    await mount("/u/demo");
+    const text = root.textContent ?? "";
+    expect(text).toContain("个全马");
+    expect(text).toContain("半马达成 🏅");
+    expect(root.querySelectorAll("[data-testid=auto-poster]").length).toBe(3);
+    expect(text).toContain("一键分享 / 保存海报");
+    expect([...root.querySelectorAll("button")].some((b) => /生成/.test(b.textContent ?? ""))).toBe(false);
   });
 
   it("never shows another year's numbers after a year switch fails", async () => {
@@ -75,7 +88,7 @@ describe("pages", () => {
     let next = 503;
     vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("year=all") ? new Response(JSON.stringify(ok), { status: 200 }) : new Response("{}", { status: next }))));
     await mount("/u/x1");
-    expect(root.textContent).toContain("生成总计分享海报");
+    expect(root.textContent).toContain("一键分享 / 保存海报");
 
     const click = async (label: string) => {
       const button = [...root.querySelectorAll("button")].find((b) => b.textContent === label)!;
@@ -87,16 +100,16 @@ describe("pages", () => {
 
     await click("2025");
     expect(root.textContent).toContain("服务器开小差了");
-    expect(root.textContent).not.toContain("分享海报");
+    expect(root.textContent).not.toContain("我的跑步海报");
     expect(root.textContent).not.toContain("总距离");
     expect(root.querySelector("button.chip.on")?.textContent).toBe("2025");
 
     next = 404;
     await click("2026");
     expect(root.textContent).toContain("该跑步主页未公开或不存在");
-    expect(root.textContent).not.toContain("分享海报");
+    expect(root.textContent).not.toContain("我的跑步海报");
 
     await click("全部");
-    expect(root.textContent).toContain("生成总计分享海报");
+    expect(root.textContent).toContain("总计高光");
   });
 });

@@ -1,12 +1,15 @@
 import { formatDate, formatDuration, formatElevation, formatHeartRate, formatKm, formatPace, formatWeekday, runTitle, formatClock } from "../lib/format";
 import type { Run } from "../lib/types";
 
-export function RunDetail({ run, onClose, onPoster }: { run: Run; onClose: () => void; onPoster: () => void }) {
+export function RunDetail({ run, badge, onClose, onShare }: { run: Run; badge?: string | null; onClose: () => void; onShare: () => void }) {
   return (
     <div class="detail" role="region" aria-label="单次跑步">
       <div class="detail-head">
         <div>
-          <div class="detail-title">{runTitle(run.start_local, run.is_indoor)}</div>
+          <div class="detail-title">
+            {runTitle(run.start_local, run.is_indoor)}
+            {badge && <span class="badge milestone small">{badge}</span>}
+          </div>
           <div class="muted small">
             {formatDate(run.local_date)} {formatWeekday(run.local_date)} {formatClock(run.start_local)}
           </div>
@@ -22,8 +25,8 @@ export function RunDetail({ run, onClose, onPoster }: { run: Run; onClose: () =>
         <Stat label="心率" value={formatHeartRate(run.avg_heart_rate)} unit="bpm" />
         <Stat label="爬升" value={formatElevation(run.elevation_gain_m)} unit="m" />
       </div>
-      <button class="btn primary block" onClick={onPoster}>
-        生成这次跑步的海报
+      <button class="btn primary block" onClick={onShare}>
+        分享这次跑步的海报
       </button>
     </div>
   );
