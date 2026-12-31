@@ -1,67 +1,389 @@
 """Route B (COCH-33): full-duplex realtime coaches on DashScope's `/api-ws/v1/realtime`.
 
-- `v2_live_duplex`: `qwen-audio-4-live`, native full duplex (`turn_detection.type = "duplex"`) with
-  client delegation: small talk, live numbers and barge-in stay on the realtime model; a question
-  that needs history or planning is handed to the server (`AsyncCoachAdvisor`) and its answer is
-  sent back for the realtime model to say.
-- `v2_live_omni`: `qwen3.8-omni-flash-realtime` on the same plugin path as the old `qwen` coach,
-  kept as a lighter comparison.
+- `v2_live_duplex`: `qwen-audio-4-live`. It speaks the v4 `session.*` protocol, which shares
+  nothing with the 3.x frames of `livekit-plugins-aliyun`, so it is a thin `llm.DuplexModel` of its
+  own, run by LiveKit's `DuplexRealtimeAdapter` (continuous output split into generations,
+  `supports_overlapping_speech`: the runner and the coach may talk at once, the model yields).
+- `v2_live_omni`: `qwen3.8-omni-flash-realtime` on the plugin path of the old `qwen` coach (with
+  its workarounds), kept as a lighter comparison.
 
-Protocol rules for 4-live (measured from the Hong Kong host 2026-12-31, per COCH-33): every client
-event carries a unique `event_id`; audio formats are `"pcm"`; the server rejects
-`conversation.item.create`, so context (live status, strategy memo, tool results, a cue to say)
-reaches the model only through `session.update` instructions. The delegation event names below
-were not part of that measurement and are still to be verified live (spec 14.2).
-
-`livekit-plugins-aliyun` 1.8.10 only accepts the 3.x model names and prices, so both models are
-built from a listed name and then switched to the real one.
+The 4-live protocol, as measured on the Hong Kong host (2026-12-31/2027-01-01, COCH-33 review):
+- every client event carries a fresh UUID `event_id`;
+- `session.update` always sends the whole session (a partial one loses `delegation`, `voice` or
+  `tools`) and never `max_history_turns` (rejected);
+- audio up: `session.input_audio.append` (16 kHz mono PCM16); down: `session.output_audio.delta`
+  (24 kHz mono PCM16, continuous, no `response.*` events); transcripts:
+  `session.input_transcript.delta` (the runner) and `session.output_transcript.delta` (the coach);
+- speaking on request: `session.commentary.append` (no `response.create`, no
+  `conversation.item.create`); the server answers `session.commentary.appended` and speaks;
+- client delegation: `session.delegation.created` (question in `summary`, else `arguments.request`)
+  answered with `session.commentary.append` carrying the `delegation_id`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import json
 import logging
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
-from livekit.agents import llm
+import aiohttp
+from livekit import rtc
+from livekit.agents import llm, utils
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.plugins import aliyun
 
+from coachw.providers.qwen import _RealtimeSession as _QwenSession
+
 logger = logging.getLogger("coachw.agent")
 
+DEFAULT_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 LIVE_MODEL = "qwen-audio-4-live"
-LIVE_VOICE = "longanhuan_v4"
+LIVE_VOICE = "yunshu"  # the 4-live default; longanhuan_v4 closed the session with 1011
 OMNI_MODEL = "qwen3.8-omni-flash-realtime"
-OMNI_VOICE = "Cherry"
+OMNI_VOICE = "Tina"
 OMNI_VAD_SILENCE_MS = 1200
-# Delegation (client type): the server asks, the client answers (to be verified live, spec 14.2).
-DELEGATION_REQUESTED = "response.delegation.requested"
-DELEGATION_RESULT = "delegation.result"
+IN_RATE, OUT_RATE = 16000, 24000
 DELEGATE_WHEN = (
     "跑者问到需要结合历史跑步记录、训练计划、配速策略或身体状态深度判断的问题时交给后台；"
     "闲聊、报实时数字、打招呼、被打断时自己直接接。"
 )
 DELEGATION_FALLBACK = "后台暂时没有结论，先按他现在的感觉给一句稳妥的建议，别编数字。"
-MAX_TOOL_NOTES = 3
-TOOL_NOTE_CHARS = 300
+# the runner's words count as said once no new piece arrives for this long
+INPUT_FINAL_AFTER_S = 1.0
+RECONNECT_ATTEMPTS = 5
+CONNECT_TIMEOUT_S = 10.0
 
 Delegate = Callable[[str], Awaitable[str]]
-
-# a listed model/voice pair the plugin validates before we switch to the real model
-_LISTED_MODEL, _LISTED_VOICE = "qwen-audio-3.1-realtime-flash", "longanqian_v3.1"
 
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
     return env.get(name, "").strip() or default
 
 
-class _UnlistedSession(aliyun.realtime.RealtimeSession):
+def delegation_question(event: Mapping[str, Any]) -> str:
+    if summary := str(event.get("summary") or "").strip():
+        return summary
+    try:
+        args = json.loads(event.get("arguments") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    return str(args.get("request") or "").strip() if isinstance(args, dict) else ""
+
+
+class LiveDuplexModel(llm.DuplexModel):
+    def __init__(self, *, api_key: str, model: str, voice: str, url: str = DEFAULT_URL) -> None:
+        super().__init__(
+            capabilities=llm.DuplexCapabilities(
+                user_transcription=True,
+                auto_tool_reply_generation=True,
+                mutable_instructions=True,
+                mutable_tools=True,
+            )
+        )
+        self.api_key, self._model, self.voice, self.url = api_key, model, voice, url
+        self.delegate: Delegate | None = None
+        """Answers the model's delegated questions; set by the agent (the advisor)."""
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def provider(self) -> str:
+        return "dashscope"
+
+    def session(self) -> LiveDuplexSession:
+        return LiveDuplexSession(self)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class LiveDuplexSession(llm.DuplexSession):
+    _duplex_model: LiveDuplexModel
+
+    def __init__(self, model: LiveDuplexModel) -> None:
+        super().__init__(model)
+        self._instructions = ""
+        self._tools = llm.ToolContext.empty()
+        self._audio_ch: utils.aio.Chan[llm.DuplexAudioFrame] = utils.aio.Chan()
+        self._resampler: rtc.AudioResampler | None = None
+        self._bytes = utils.audio.AudioByteStream(IN_RATE, 1, samples_per_channel=IN_RATE // 10)
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._out: asyncio.Queue[str] = asyncio.Queue()
+        self._heard = ""
+        self._heard_id = ""
+        self._heard_timer: asyncio.TimerHandle | None = None
+        self._delegations: set[asyncio.Task[None]] = set()
+        self._main = asyncio.create_task(self._run(), name="LiveDuplexSession.run")
+
+    # -- outbound ------------------------------------------------------------------------------
+
+    def send(self, event: dict[str, Any]) -> None:
+        event["event_id"] = uuid.uuid4().hex
+        if self._ws is None or self._ws.closed:
+            return  # nothing to send it on: audio and asks of a dead socket are worthless
+        self._out.put_nowait(json.dumps(event, ensure_ascii=False))
+
+    def session_update(self) -> dict[str, Any]:
+        tools = self._tools.parse_function_tools("openai") if self._tools.flatten() else []
+        return {
+            "type": "session.update",
+            "session": {
+                "modalities": ["text", "audio"],
+                "voice": self._duplex_model.voice,
+                "input_audio_format": "pcm",
+                "output_audio_format": "pcm",
+                "turn_detection": {"type": "duplex"},
+                "delegation": {"type": "client", "instructions": DELEGATE_WHEN},
+                "instructions": self._instructions,
+                "tools": tools,
+            },
+        }
+
+    def push_audio(self, frame: rtc.AudioFrame) -> None:
+        if frame.sample_rate != IN_RATE or frame.num_channels != 1:
+            if self._resampler is None:
+                self._resampler = rtc.AudioResampler(frame.sample_rate, IN_RATE, num_channels=1)
+            frames = self._resampler.push(_mono(frame))
+        else:
+            frames = [frame]
+        for f in frames:
+            for chunk in self._bytes.write(f.data.tobytes()):
+                self.send(
+                    {
+                        "type": "session.input_audio.append",
+                        "audio": base64.b64encode(chunk.data.tobytes()).decode(),
+                    }
+                )
+
+    def commentary(self, content: str, delegation_id: str | None = None) -> None:
+        event: dict[str, Any] = {"type": "session.commentary.append", "content": content}
+        if delegation_id:
+            event["delegation_id"] = delegation_id
+        self.send(event)
+
+    async def _update_instructions(self, instructions: str) -> None:
+        self._instructions = instructions
+        self.send(self.session_update())
+
+    async def _update_tools(self, tools: list[llm.Tool]) -> None:
+        self._tools = llm.ToolContext(tools)
+        self.send(self.session_update())
+
+    async def _append_items(self, items: list[llm.ChatItem]) -> None:
+        # 4-live takes no conversation items; what it must know rides in the instructions
+        return None
+
+    def _update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN):
+        return None
+
+    def _generate_reply(self, *, instructions: NotGivenOr[str] = NOT_GIVEN, **_: Any) -> None:
+        if isinstance(instructions, str) and instructions:
+            self.commentary(instructions)
+
+    @property
+    def audio_stream(self) -> AsyncIterator[llm.DuplexAudioFrame]:
+        return self._audio_ch.__aiter__()
+
+    @property
+    def tools(self) -> llm.ToolContext:
+        return self._tools
+
+    # -- inbound -------------------------------------------------------------------------------
+
+    def on_server_event(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "session.output_audio.delta":
+            pcm = base64.b64decode(event.get("delta") or "")
+            if pcm:
+                frame = rtc.AudioFrame(pcm, OUT_RATE, 1, len(pcm) // 2)
+                self._audio_ch.send_nowait(llm.DuplexAudioFrame(frame, event.get("start_ms")))
+        elif kind == "session.output_transcript.delta":
+            self._finish_heard()  # the coach answers: the runner's turn is over
+            if text := event.get("delta") or event.get("text"):
+                self.emit(
+                    "transcript_delta",
+                    llm.DuplexOutputTranscriptDelta(
+                        text, event.get("start_ms"), event.get("end_ms")
+                    ),
+                )
+        elif kind == "session.input_transcript.delta":
+            self._on_heard(str(event.get("delta") or event.get("text") or ""))
+        elif kind == "session.delegation.created":
+            self._delegate(event)
+        elif kind == "error":
+            error = event.get("error") or {}
+            logger.warning("4-live error: %s", error.get("code") or error.get("type"))
+        elif kind not in ("session.created", "session.updated", "session.commentary.appended"):
+            logger.debug("4-live event not handled: %s", kind)
+
+    def _on_heard(self, text: str) -> None:
+        if not text:
+            return
+        if not self._heard:
+            self._heard_id = utils.shortuuid("item_")
+            self.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        self._heard += text
+        self.emit(
+            "input_audio_transcription_completed",
+            llm.InputTranscriptionCompleted(self._heard_id, self._heard, is_final=False),
+        )
+        if self._heard_timer is not None:
+            self._heard_timer.cancel()
+        self._heard_timer = asyncio.get_running_loop().call_later(
+            INPUT_FINAL_AFTER_S, self._finish_heard
+        )
+
+    def _finish_heard(self) -> None:
+        if self._heard_timer is not None:
+            self._heard_timer.cancel()
+            self._heard_timer = None
+        if not self._heard:
+            return
+        heard, self._heard = self._heard, ""
+        self.emit("input_speech_stopped", llm.InputSpeechStoppedEvent(True))
+        self.emit(
+            "input_audio_transcription_completed",
+            llm.InputTranscriptionCompleted(self._heard_id, heard, is_final=True),
+        )
+
+    def _delegate(self, event: dict[str, Any]) -> None:
+        delegation_id = str(event.get("delegation_id") or "")
+        if not delegation_id:
+            return
+        task = asyncio.create_task(self._answer(delegation_id, delegation_question(event)))
+        self._delegations.add(task)
+        task.add_done_callback(self._delegations.discard)
+
+    async def _answer(self, delegation_id: str, question: str) -> None:
+        result = DELEGATION_FALLBACK
+        if (delegate := self._duplex_model.delegate) is not None:
+            try:
+                result = await delegate(question) or DELEGATION_FALLBACK
+            except Exception as e:  # the advisor must never take the voice down
+                logger.warning("delegation failed: %s", type(e).__name__)
+        self.commentary(result, delegation_id)
+
+    def _cancel_delegations(self) -> None:
+        for task in self._delegations:
+            task.cancel()
+        self._delegations.clear()
+
+    # -- connection ----------------------------------------------------------------------------
+
+    async def _connect(self, http: aiohttp.ClientSession) -> aiohttp.ClientWebSocketResponse:
+        m = self._duplex_model
+        headers = {"Authorization": f"Bearer {m.api_key}", "x-dashscope-dataInspection": "disable"}
+        return await asyncio.wait_for(
+            http.ws_connect(f"{m.url}?model={m.model}", headers=headers), CONNECT_TIMEOUT_S
+        )
+
+    async def _run(self) -> None:
+        await self._configured.wait()  # the whole configuration goes in the first update
+        failures = 0
+        async with aiohttp.ClientSession() as http:
+            while not self._closing:
+                try:
+                    ws = await self._connect(http)
+                except (TimeoutError, aiohttp.ClientError) as e:
+                    failures += 1
+                    logger.warning("4-live connect failed (%d): %s", failures, type(e).__name__)
+                    if failures >= RECONNECT_ATTEMPTS:
+                        self.emit(
+                            "error",
+                            llm.RealtimeModelError(
+                                timestamp=time.time(),
+                                label=self._duplex_model.label,
+                                error=e,
+                                recoverable=False,
+                            ),
+                        )
+                        return
+                    await asyncio.sleep(min(2**failures, 10))
+                    continue
+                if self._ws is not None:
+                    self._cancel_delegations()  # asked on the old socket, unanswerable here
+                    self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
+                failures = 0
+                self._ws = ws
+                self._out = asyncio.Queue()
+                self.send(self.session_update())
+                writer = asyncio.create_task(self._write(ws))
+                try:
+                    await self._read(ws)
+                finally:
+                    await utils.aio.cancel_and_wait(writer)
+
+    async def _write(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        while True:
+            data = await self._out.get()
+            try:
+                await ws.send_str(data)
+            except (ConnectionResetError, aiohttp.ClientError):
+                return
+
+    async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type is aiohttp.WSMsgType.TEXT:
+                try:
+                    self.on_server_event(json.loads(msg.data))
+                except Exception as e:  # one bad event must not end the session
+                    logger.warning("4-live event failed: %s", type(e).__name__)
+        logger.info("4-live socket closed: %s", ws.close_code)
+
+    async def aclose(self) -> None:
+        await super().aclose()
+        self._cancel_delegations()
+        self._finish_heard()
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+        await utils.aio.cancel_and_wait(self._main)
+        self._audio_ch.close()
+
+
+def _mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    if frame.num_channels == 1:
+        return frame
+    data = frame.data  # interleaved int16
+    first = data[:: frame.num_channels]
+    return rtc.AudioFrame(first.tobytes(), frame.sample_rate, 1, frame.samples_per_channel)
+
+
+def create_live_duplex(env: Mapping[str, str]) -> llm.DuplexRealtimeAdapter:
+    key = _get(env, "DASHSCOPE_API_KEY", "")
+    if not key:
+        raise ValueError("DASHSCOPE_API_KEY is required")
+    return llm.DuplexRealtimeAdapter(
+        LiveDuplexModel(
+            api_key=key,
+            model=_get(env, "QWEN_LIVE_MODEL", LIVE_MODEL),
+            voice=_get(env, "QWEN_LIVE_VOICE", LIVE_VOICE),
+            url=_get(env, "QWEN_LIVE_BASE_URL", DEFAULT_URL),
+        )
+    )
+
+
+# -- omni: the 3.x plugin with an unlisted model ---------------------------------------------------
+
+# a listed model/voice pair the plugin validates before we switch to the real model
+_LISTED_MODEL, _LISTED_VOICE = "qwen-audio-3.1-realtime-flash", "longanqian_v3.1"
+
+
+class _UnlistedSession(_QwenSession):
+    """The `qwen` session (keeps untranscribed audio turns on tool syncs, ignores benign errors)
+    with token usage counted without a price: the plugin has none for this model."""
+
     def _record_response_usage_cost(
         self, *, response_id: str, usage: dict[str, Any]
     ) -> tuple[int, int, int, int]:
-        # the plugin's price table has no entry for these models: count tokens, skip the price
         i = usage.get("input_tokens_details") or {}
         o = usage.get("output_tokens_details") or {}
         return (
@@ -73,166 +395,15 @@ class _UnlistedSession(aliyun.realtime.RealtimeSession):
 
 
 class _UnlistedModel(aliyun.realtime.RealtimeModel):
-    session_class: type[_UnlistedSession] = _UnlistedSession
-
     def __init__(self, *, model: str, voice: str, **kwargs: Any) -> None:
         super().__init__(model=_LISTED_MODEL, voice=_LISTED_VOICE, **kwargs)
         self._opts.model = model  # type: ignore[assignment]
         self._opts.voice = voice
 
     def session(self, *, turn_detection_disabled: bool = False) -> _UnlistedSession:
-        session = self.session_class(self, turn_detection_disabled=turn_detection_disabled)
+        session = _UnlistedSession(self, turn_detection_disabled=turn_detection_disabled)
         self._sessions.add(session)
         return session
-
-
-class LiveDuplexSession(_UnlistedSession):
-    """One 4-live conversation. The local chat context is only a mirror: nothing in it is sent
-    as a conversation item; what the model must know is folded into the instructions."""
-
-    _realtime_model: LiveDuplexModel
-
-    def __init__(self, realtime_model: LiveDuplexModel, **kwargs: Any) -> None:
-        self._cue: str | None = None
-        self._tool_notes: list[str] = []
-        self._delegations: set[asyncio.Task[None]] = set()
-        super().__init__(realtime_model, **kwargs)
-
-    def send_event(self, event: dict[str, Any]) -> None:
-        if event.get("type") == "conversation.item.create":
-            logger.warning("4-live rejects conversation.item.create; not sent")
-            return
-        event.setdefault("event_id", uuid.uuid4().hex)
-        super().send_event(event)
-
-    def _composed_instructions(self) -> str:
-        parts = [self._instructions or ""]
-        if self._tool_notes:
-            parts.append("【工具结果】\n" + "\n".join(self._tool_notes))
-        if self._cue:
-            parts.append(f"现在主动对跑者说：{self._cue}")
-        return "\n\n".join(p for p in parts if p)
-
-    def _push_instructions(self) -> None:
-        self.send_event(
-            {"type": "session.update", "session": {"instructions": self._composed_instructions()}}
-        )
-
-    def _create_session_update_event(self) -> dict[str, Any]:
-        # also sent on every reconnect: delegations asked on the old socket can no longer be
-        # answered there
-        self._cancel_delegations()
-        event = super()._create_session_update_event()
-        session = event["session"]
-        session["turn_detection"] = {"type": "duplex"}
-        session["input_audio_format"] = session["output_audio_format"] = "pcm"
-        session["delegation"] = {"type": "client", "instructions": DELEGATE_WHEN}
-        if instructions := self._composed_instructions():
-            session["instructions"] = instructions
-        event["event_id"] = uuid.uuid4().hex
-        return event
-
-    def _create_chat_ctx_events(self) -> list[dict[str, Any]]:
-        return []  # nothing to replay: the instructions carry the context
-
-    async def update_instructions(self, instructions: str) -> None:
-        self._instructions = instructions
-        self._push_instructions()
-
-    async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
-        new_ctx = chat_ctx.copy(
-            exclude_empty_message=True, exclude_handoff=True, exclude_config_update=True
-        )
-        fresh = [
-            f"{item.name}：{item.output[:TOOL_NOTE_CHARS]}"
-            for item in new_ctx.items
-            if item.type == "function_call_output" and self._chat_ctx.get_by_id(item.id) is None
-        ]
-        self._chat_ctx = new_ctx
-        if fresh:
-            self._tool_notes = (self._tool_notes + fresh)[-MAX_TOOL_NOTES:]
-            self._push_instructions()
-
-    def generate_reply(
-        self, *, instructions: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
-    ) -> asyncio.Future[llm.GenerationCreatedEvent]:
-        if isinstance(instructions, str):
-            self._cue = instructions
-            self._push_instructions()
-        return super().generate_reply(**kwargs)
-
-    def _forget_cue(self) -> None:
-        if self._cue is not None:
-            self._cue = None
-            self._push_instructions()
-
-    def _handle_response_done(self, event: dict[str, Any]) -> None:
-        super()._handle_response_done(event)
-        self._forget_cue()  # said (or cut off): it must not come back in the next reply
-
-    def _handle_server_event(self, event: dict[str, Any]) -> None:
-        kind = event.get("type")
-        if kind == DELEGATION_REQUESTED:
-            self._start_delegation(event)
-            return
-        if kind == "input_audio_buffer.speech_started":
-            self._forget_cue()  # barge-in: the runner speaks, the cue is dropped
-        super()._handle_server_event(event)
-
-    def _start_delegation(self, event: dict[str, Any]) -> None:
-        delegation_id = str(event.get("delegation_id") or "")
-        question = str(event.get("query") or event.get("question") or "")
-        delegate = self._realtime_model.delegate
-        if not delegation_id:
-            return
-        task = asyncio.create_task(self._answer(delegation_id, question, delegate))
-        self._delegations.add(task)
-        task.add_done_callback(self._delegations.discard)
-
-    async def _answer(self, delegation_id: str, question: str, delegate: Delegate | None) -> None:
-        result = DELEGATION_FALLBACK
-        if delegate is not None:
-            try:
-                result = await delegate(question) or DELEGATION_FALLBACK
-            except Exception as e:  # the advisor must never take the voice down
-                logger.warning("delegation failed: %s", type(e).__name__)
-        self.send_event(
-            {"type": DELEGATION_RESULT, "delegation_id": delegation_id, "result": result}
-        )
-
-    def _cancel_delegations(self) -> None:
-        for task in self._delegations:
-            task.cancel()
-        self._delegations.clear()
-
-    async def aclose(self) -> None:
-        self._cancel_delegations()
-        await super().aclose()
-
-
-class LiveDuplexModel(_UnlistedModel):
-    session_class = LiveDuplexSession
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.delegate: Delegate | None = None
-        """Answers the realtime model's delegated questions; set by the agent (the advisor)."""
-
-
-def create_live_duplex(env: Mapping[str, str]) -> LiveDuplexModel:
-    key = _get(env, "DASHSCOPE_API_KEY", "")
-    if not key:
-        raise ValueError("DASHSCOPE_API_KEY is required")
-    kwargs: dict[str, Any] = {}
-    if base_url := env.get("QWEN_LIVE_BASE_URL", "").strip():
-        kwargs["base_url"] = base_url
-    return LiveDuplexModel(
-        model=_get(env, "QWEN_LIVE_MODEL", LIVE_MODEL),
-        voice=_get(env, "QWEN_LIVE_VOICE", LIVE_VOICE),
-        turn_detection={"type": "server_vad"},  # replaced by duplex in session.update
-        api_key=key,
-        **kwargs,
-    )
 
 
 def create_omni_realtime(env: Mapping[str, str]) -> llm.RealtimeModel:

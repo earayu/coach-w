@@ -159,10 +159,15 @@ def uses_advisor(name: str) -> bool:
 
 def set_delegate(session: AgentSession, delegate: Callable[[str], Awaitable[str]]) -> None:
     """Route the realtime model's delegated questions to `delegate` (4-live only)."""
+    from livekit.agents import llm as lk_llm
+
     from coachw.providers.qwen_live import LiveDuplexModel
 
-    if isinstance(session.llm, LiveDuplexModel):
-        session.llm.delegate = delegate
+    model = session.llm
+    if isinstance(model, lk_llm.DuplexRealtimeAdapter) and isinstance(
+        model.duplex_model, LiveDuplexModel
+    ):
+        model.duplex_model.delegate = delegate
 
 
 def _qwen(env: Mapping[str, str]) -> llm.RealtimeModel:

@@ -6,13 +6,13 @@ session. Three outputs only: a one- or two-sentence strategy memo in the coach's
 at most one restrained line through the cue queue (`SILENT` when there is nothing worth saying),
 and long-term memories written through the runner's idempotent store.
 
-Results arrive late by nature: one older than the last applied is dropped, and a memo expires.
+Results arrive late by nature: a memo older than the last one applied is dropped and a memo
+expires; a delegated answer is always returned, whatever else finished first.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import time
@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from coachw.agent.transcript import classify
 from coachw.coach.events import CoachEvent
 from coachw.protocol import CuePriority
 from coachw.runner.memories import KINDS
@@ -33,7 +34,9 @@ SILENT = "SILENT"
 DRIFT_COOLDOWN_S = 240.0
 MEMO_TTL_S = 360.0
 DELEGATION_TIMEOUT_S = 8.0
-WRAP_UP_TIMEOUT_S = 25.0
+# The whole wrap-up, inside LiveKit's 10 s shutdown budget; each model gets a share of it.
+WRAP_UP_TIMEOUT_S = 8.0
+WRAP_UP_MODEL_TIMEOUT_S = 3.5
 CONVERSATION_LINES = 40
 MEMO_CHARS = 120
 SAY_CHARS = 80
@@ -108,9 +111,11 @@ class AsyncCoachAdvisor:
         self._tasks: set[asyncio.Task[None]] = set()
         self._busy = False
         self._seen_splits: set[str] = set()
+        self._pending_split: str | None = None
+        self._closed = False
         self._drift_at: float | None = None
         self._asked = 0
-        self._applied = 0
+        self._memo_version = 0
         self._memo_expiry: asyncio.Task[None] | None = None
 
     # -- triggers ------------------------------------------------------------------------------
@@ -120,7 +125,11 @@ class AsyncCoachAdvisor:
         if event.kind.startswith("split:"):
             if event.kind not in self._seen_splits:
                 self._seen_splits.add(event.kind)
-                self._spawn(f"刚完成一个分段：{event.facts}")
+                what = f"刚完成一个分段：{event.facts}"
+                if self._busy:
+                    self._pending_split = what  # the latest split, asked once the work is done
+                else:
+                    self._spawn(what)
         elif event.priority is CuePriority.CORRECTION:
             now = self.clock()
             if self._drift_at is None or now - self._drift_at >= DRIFT_COOLDOWN_S:
@@ -128,12 +137,13 @@ class AsyncCoachAdvisor:
                 self._spawn(f"规则发现明显偏离：{event.facts}")
 
     def on_item(self, ev: Any) -> None:
-        """`conversation_item_added`: keeps the last lines for questions and the wrap-up."""
+        """`conversation_item_added`: keeps the last lines for questions and the wrap-up. Cues
+        and status summaries sent as user turns (the omni path) are not the runner's words."""
         item = ev.item
-        role = getattr(item, "role", None)
         text = getattr(item, "text_content", None)
-        if role in ("user", "assistant") and text:
-            self.conversation.append(f"{'跑者' if role == 'user' else '教练'}：{text}")
+        kind = classify(getattr(item, "role", None), text or "")
+        if text and kind in ("user", "coach"):
+            self.conversation.append(f"{'跑者' if kind == 'user' else '教练'}：{text}")
 
     async def answer(self, question: str) -> str:
         """A delegated question: the answer for the realtime coach to say, or "" when none."""
@@ -146,7 +156,7 @@ class AsyncCoachAdvisor:
         """After the run: store what is worth keeping. Returns how many memories were written."""
         if self.remember is None or not self.conversation:
             return 0
-        text = await self.think(WRAP_UP, self._context(), timeout_s=WRAP_UP_TIMEOUT_S)
+        text = await self.think(WRAP_UP, self._context(), timeout_s=WRAP_UP_MODEL_TIMEOUT_S)
         written = 0
         for kind, content in parse_advice(text).memories:
             try:
@@ -158,12 +168,17 @@ class AsyncCoachAdvisor:
         return written
 
     async def finish(self) -> None:
-        """Session end: the wrap-up, then nothing left running."""
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(self.wrap_up(), WRAP_UP_TIMEOUT_S + 5)
-        await self.aclose()
+        """Session end: the wrap-up within its budget, then nothing left running, even when the
+        wrap-up fails, times out or is cancelled."""
+        try:
+            await asyncio.wait_for(self.wrap_up(), WRAP_UP_TIMEOUT_S)
+        except Exception as e:
+            logger.warning("advisor wrap-up skipped: %s", type(e).__name__)
+        finally:
+            await self.aclose()
 
     async def aclose(self) -> None:
+        self._closed = True
         tasks = [*self._tasks, *([self._memo_expiry] if self._memo_expiry else [])]
         for task in tasks:
             task.cancel()
@@ -172,7 +187,7 @@ class AsyncCoachAdvisor:
     # -- work ----------------------------------------------------------------------------------
 
     def _spawn(self, what: str) -> None:
-        if self._busy:
+        if self._busy or self._closed:
             return  # one background thought at a time; the next trigger brings fresh data
         self._busy = True
         task = asyncio.create_task(self._advise(what))
@@ -188,6 +203,9 @@ class AsyncCoachAdvisor:
             logger.warning("advisor failed: %s", type(e).__name__)
         finally:
             self._busy = False
+            if (pending := self._pending_split) is not None:
+                self._pending_split = None
+                self._spawn(pending)
 
     def _context(self) -> str:
         parts = [self.card or "（新跑者，没有画像）", self.status() or "（没有实时状态）"]
@@ -201,11 +219,10 @@ class AsyncCoachAdvisor:
         text = await self.think(SYSTEM, f"{self._context()}\n\n{what}", timeout_s=timeout_s)
         if text is None:
             return None  # Magpie down or slow: the realtime coach carries on alone
-        if mine < self._applied:
-            return None  # a newer thought already landed
-        self._applied = mine
         advice = parse_advice(text)
-        if advice.memo:
+        # only the shared memo is versioned: an older thought never replaces a newer memo
+        if advice.memo and mine > self._memo_version:
+            self._memo_version = mine
             await self.set_memo(f"【后台策略备忘】{advice.memo}")
             self._expire_memo_later()
         return advice

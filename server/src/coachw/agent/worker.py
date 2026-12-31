@@ -56,7 +56,7 @@ from coachw.providers import (
     uses_advisor,
     uses_v2_core,
 )
-from coachw.providers.magpie import advisor_brain
+from coachw.providers.magpie import AdvisorBrain, advisor_brain
 from coachw.session import (
     AGENT_NAME,
     CONTROL_METHOD,
@@ -331,8 +331,10 @@ async def entrypoint(ctx: JobContext) -> None:
         if database_url and meta.user_id
         else None
     )
-    if runner is not None:
-        ctx.add_shutdown_callback(runner.aclose)
+    # one shutdown callback, in order: LiveKit runs callbacks concurrently, and the advisor's
+    # wrap-up writes memories through the runner's pool (COCH-33)
+    closing = SessionResources(runner)
+    ctx.add_shutdown_callback(closing.aclose)
     card = await runner_card(runner) if runner is not None else ""
     directory = transcript_dir()
     history = (
@@ -370,9 +372,7 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     turns = TurnLog()
     turns.attach(session)
-    advisor = start_advisor(provider, brain, agent, session, runner, card)
-    if advisor is not None:
-        ctx.add_shutdown_callback(advisor.finish)
+    closing.advisor, closing.thinker = start_advisor(provider, brain, agent, session, runner, card)
     attach_workarounds(provider, session)
     voice_start = VoiceStart()
     feedback = FeedbackCatcher()
@@ -471,10 +471,10 @@ def start_advisor(
     session: AgentSession,
     runner: RunnerContext | None,
     card: str,
-) -> AsyncCoachAdvisor | None:
+) -> tuple[AsyncCoachAdvisor | None, AdvisorBrain | None]:
     """Route B's background brain (COCH-33), when the provider uses one and Magpie has a key."""
     if not uses_advisor(provider) or (thinker := advisor_brain(os.environ)) is None:
-        return None
+        return None, None
     advisor = AsyncCoachAdvisor(
         thinker.think,
         status=brain.status_summary,
@@ -487,7 +487,29 @@ def start_advisor(
     session.on("conversation_item_added", advisor.on_item)
     set_delegate(session, advisor.answer)
     logger.info("advisor on for provider=%s", provider)
-    return advisor
+    return advisor, thinker
+
+
+class SessionResources:
+    """What a session closes at the end, in order: the advisor's wrap-up (it still writes to
+    the database), the advisor's HTTP client, then the database pool."""
+
+    def __init__(self, runner: RunnerContext | None) -> None:
+        self.runner = runner
+        self.advisor: AsyncCoachAdvisor | None = None
+        self.thinker: AdvisorBrain | None = None
+
+    async def aclose(self) -> None:
+        try:
+            if self.advisor is not None:
+                await self.advisor.finish()
+        finally:
+            try:
+                if self.thinker is not None:
+                    await self.thinker.aclose()
+            finally:
+                if self.runner is not None:
+                    await self.runner.aclose()
 
 
 async def _cancel(*tasks: asyncio.Task) -> None:

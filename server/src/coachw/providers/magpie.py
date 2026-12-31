@@ -73,6 +73,9 @@ class AdvisorBrain:
                 logger.info("advisor model %s failed: %s", model, type(e).__name__)
         return None
 
+    async def aclose(self) -> None:
+        await self.client.close()
+
 
 def advisor_brain(env: Mapping[str, str]) -> AdvisorBrain | None:
     settings = AdvisorSettings.from_env(env)

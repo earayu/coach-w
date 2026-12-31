@@ -1,13 +1,17 @@
 """Route B (COCH-33): the 4-live protocol frames, the omni comparison, the async advisor and
-the runner-facing catalog. No network: the WebSocket task is stubbed and events are recorded."""
+the runner-facing catalog. No network: 4-live talks to a local fake DashScope socket."""
 
 import asyncio
+import base64
 import json
 import uuid
 from datetime import UTC, date
 
+import numpy as np
 import pytest
 import synth
+from aiohttp import web
+from livekit import rtc
 from livekit.agents import AgentSession, llm
 from livekit.plugins import aliyun
 from runners import add_user
@@ -16,6 +20,7 @@ from coachw.agent.advisor import DRIFT_COOLDOWN_S, AsyncCoachAdvisor, parse_advi
 from coachw.agent.coach import CoachAgent
 from coachw.agent.loop import STATUS_NOTE_EVERY_S, CoachLoop
 from coachw.agent.runner_context import RunnerContext
+from coachw.agent.worker import SessionResources
 from coachw.coach.brain import CoachBrain
 from coachw.coach.events import CoachEvent
 from coachw.profiles.base import Athlete
@@ -35,13 +40,15 @@ from coachw.providers import (
     uses_v2_core,
 )
 from coachw.providers.magpie import AdvisorBrain, AdvisorSettings, advisor_brain
+from coachw.providers.qwen import _RealtimeSession as _QwenSession
 from coachw.providers.qwen_live import (
     DELEGATION_FALLBACK,
-    DELEGATION_REQUESTED,
-    DELEGATION_RESULT,
     LIVE_MODEL,
     OMNI_MODEL,
+    OMNI_VOICE,
     LiveDuplexModel,
+    _UnlistedSession,
+    delegation_question,
 )
 from coachw.runner.memories import MemoryStore
 
@@ -49,186 +56,249 @@ DASH = {"DASHSCOPE_API_KEY": "dk"}
 BOTH = DASH | {"MAGPIE_API_KEY": "mk"}
 
 
-# -- 4-live protocol ------------------------------------------------------------------------------
+# -- 4-live protocol (frames as measured on the Hong Kong host) ------------------------------------
+
+FORBIDDEN = {"input_audio_buffer.append", "response.create", "conversation.item.create"}
 
 
-@pytest.fixture
-def sent(monkeypatch):
-    """Every client event the session queues, with the WebSocket task stubbed out."""
-    events: list[dict] = []
+class FakeDashScope:
+    """A local stand-in for `wss://.../api-ws/v1/realtime?model=qwen-audio-4-live`: records what
+    the client sends and plays the server frames it is given."""
 
-    async def no_socket(self):
-        return None
+    def __init__(self):
+        self.received: list[dict] = []
+        self.got = asyncio.Condition()
+        self.sockets: list[web.WebSocketResponse] = []
+        self.model = None
 
-    monkeypatch.setattr(aliyun.realtime.RealtimeSession, "_main_task", no_socket)
-    monkeypatch.setattr(
-        aliyun.realtime.RealtimeSession, "send_event", lambda self, event: events.append(event)
-    )
-    return events
+    async def handler(self, request):
+        self.model = request.query.get("model")
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.sockets.append(ws)
+        await ws.send_json({"type": "session.created", "session": {"voice": "yunshu"}})
+        async for msg in ws:
+            event = json.loads(msg.data)
+            async with self.got:
+                self.received.append(event)
+                self.got.notify_all()
+        return ws
+
+    async def play(self, *events):
+        for event in events:
+            await self.sockets[-1].send_json(event)
+
+    async def wait_for(self, kind, count=1):
+        async with self.got:
+            await asyncio.wait_for(
+                self.got.wait_for(
+                    lambda: len([e for e in self.received if e["type"] == kind]) >= count
+                ),
+                5,
+            )
+        return [e for e in self.received if e["type"] == kind]
 
 
-def live_session():
-    model = get_realtime_model(LIVE_DUPLEX, DASH)
-    assert isinstance(model, LiveDuplexModel)
-    return model, model.session()
+async def start_fake():
+    fake = FakeDashScope()
+    app = web.Application()
+    app.router.add_get("/api-ws/v1/realtime", fake.handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    env = DASH | {"QWEN_LIVE_BASE_URL": f"ws://127.0.0.1:{port}/api-ws/v1/realtime"}
+    return fake, runner, env
 
 
-def instructions_sent(events):
-    return [e["session"]["instructions"] for e in events if e["type"] == "session.update"]
+def pcm(samples, value=8000):
+    return base64.b64encode(np.full(samples, value, dtype=np.int16).tobytes()).decode()
 
 
-def test_session_update_turns_on_duplex_and_client_delegation(sent):
+def test_live_duplex_end_to_end_on_the_measured_frames():
     async def main():
-        model, session = live_session()
-        assert model.model == LIVE_MODEL
-        await session.update_instructions("你是教练")
-        update = session._create_session_update_event()
+        fake, server, env = await start_fake()
+        adapter = get_realtime_model(LIVE_DUPLEX, env)
+        assert isinstance(adapter, llm.DuplexRealtimeAdapter)
+        caps = adapter.capabilities
+        assert caps.supports_overlapping_speech and caps.turn_detection
+        assert caps.user_transcription and caps.audio_output
+        assert caps.mutable_instructions and caps.mutable_tools
+        rt = adapter.session()
+        heard, generations = [], []
+        rt.on("input_audio_transcription_completed", heard.append)
+        rt.on("generation_created", generations.append)
+        asked = []
+
+        async def advisor(question):
+            asked.append(question)
+            return "这个月跑了八次，今天放松跑"
+
+        adapter.duplex_model.delegate = advisor
+        await rt._update_session(instructions="你是教练", tools=[])
+        (update,) = await fake.wait_for("session.update")
+        assert fake.model == LIVE_MODEL
         s = update["session"]
-        assert s["turn_detection"] == {"type": "duplex"}
-        assert s["input_audio_format"] == "pcm" and s["output_audio_format"] == "pcm"
-        assert s["delegation"]["type"] == "client"
-        assert s["instructions"] == "你是教练"
-        uuid.UUID(update["event_id"])
-        assert session._create_chat_ctx_events() == []  # nothing replayed on reconnect
+        assert s["modalities"] == ["text", "audio"] and s["voice"] == "yunshu"
+        assert s["input_audio_format"] == s["output_audio_format"] == "pcm"
+        assert s["turn_detection"] == {"type": "duplex"} and s["delegation"]["type"] == "client"
+        assert s["instructions"] == "你是教练" and s["tools"] == []
+        assert "max_history_turns" not in s
+
+        # up: 48 kHz stereo from the room is sent as 16 kHz mono session.input_audio.append
+        stereo = np.zeros(4800 * 2, dtype=np.int16)
+        for _ in range(3):
+            rt.push_audio(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 4800))
+        (chunk, *_) = await fake.wait_for("session.input_audio.append")
+        assert len(base64.b64decode(chunk["audio"])) == 1600 * 2  # 100 ms at 16 kHz mono
+
+        # the runner speaks, the coach answers with audio and its transcript
+        await fake.play(
+            {"type": "session.input_transcript.delta", "delta": "我最近"},
+            {"type": "session.input_transcript.delta", "delta": "跑得怎么样"},
+            {"type": "session.output_transcript.delta", "delta": "我帮你看看。", "start_ms": 0},
+            # the model's own silence first (the gate learns its floor), then speech
+            *[
+                {
+                    "type": "session.output_audio.delta",
+                    "delta": pcm(2400, 30 if i < 8 else 8000),
+                    "start_ms": i * 100,
+                }
+                for i in range(18)
+            ],
+        )
+        for _ in range(50):
+            if generations and any(h.is_final for h in heard):
+                break
+            await asyncio.sleep(0.05)
+        final = [h for h in heard if h.is_final]
+        assert [h.transcript for h in final] == ["我最近跑得怎么样"]
+        assert generations, "the coach's audio became a generation for LiveKit to play"
+
+        # delegation: summary first, answered with session.commentary.append + delegation_id
+        await fake.play(
+            {
+                "type": "session.delegation.created",
+                "delegation_id": "call_1",
+                "summary": "查询用户最近一个月的跑步记录。",
+                "arguments": json.dumps({"request": "最近一个月跑步记录"}),
+            }
+        )
+        (answer,) = await fake.wait_for("session.commentary.append")
+        assert asked == ["查询用户最近一个月的跑步记录。"]
+        assert answer["delegation_id"] == "call_1"
+        assert answer["content"] == "这个月跑了八次，今天放松跑"
+
+        # a cue or greeting is a commentary, never response.create
+        rt.generate_reply(instructions="【教练提示】完成第 1 公里")
+        commentaries = await fake.wait_for("session.commentary.append", 2)
+        assert commentaries[-1]["content"] == "【教练提示】完成第 1 公里"
+        assert "delegation_id" not in commentaries[-1]
+
+        # instructions change: the whole session again, delegation and voice included
+        await rt.update_instructions("你是教练\n【后台策略备忘】压住前三公里")
+        updates = await fake.wait_for("session.update", 2)
+        assert updates[-1]["session"]["delegation"]["type"] == "client"
+        assert updates[-1]["session"]["voice"] == "yunshu"
+        assert "max_history_turns" not in updates[-1]["session"]
+
+        ids = [e["event_id"] for e in fake.received]
+        assert len(ids) == len(set(ids))
+        assert all(len(uuid.UUID(i).hex) == 32 for i in ids)
+        assert not {e["type"] for e in fake.received} & FORBIDDEN
+        await rt.aclose()
+        await server.cleanup()
 
     asyncio.run(main())
 
 
-def test_every_event_has_a_unique_event_id_and_no_item_is_ever_created(sent):
+def test_delegation_question_falls_back_to_the_arguments_request():
+    assert delegation_question({"arguments": json.dumps({"request": "配速怎么排"})}) == "配速怎么排"
+    assert delegation_question({"summary": "", "arguments": "not json"}) == ""
+
+
+def live_session():
+    adapter = get_realtime_model(LIVE_DUPLEX, DASH)
+    model = adapter.duplex_model
+    assert isinstance(model, LiveDuplexModel)
+    session = model.session()
+    sent: list[dict] = []
+    session.send = lambda event: sent.append(event)  # no socket: record what would go out
+    return model, session, sent
+
+
+def test_a_failing_or_missing_advisor_still_answers_the_delegation():
     async def main():
-        _, session = live_session()
-        await session.update_instructions("你是教练")
-        session.send_event({"type": "conversation.item.create", "item": {}})
-        ctx = llm.ChatContext.empty()
-        ctx.add_message(role="user", content="我心率多少")
-        ctx.add_message(role="system", content="【运动状态】心率 150")
-        await session.update_chat_ctx(ctx)
-        future = session.generate_reply(instructions="【教练提示】完成第 1 公里")
-        future.cancel()
-        assert sent and all(e["type"] != "conversation.item.create" for e in sent)
-        ids = [e["event_id"] for e in sent]
-        assert len(ids) == len(set(ids)) and all(ids)
+        model, session, sent = live_session()
+
+        async def broken(question):
+            raise RuntimeError("magpie down")
+
+        for delegate in (None, broken):
+            model.delegate = delegate
+            session.on_server_event(
+                {"type": "session.delegation.created", "delegation_id": "d", "summary": "q"}
+            )
+            await asyncio.gather(*session._delegations)
+        assert [e["content"] for e in sent] == [DELEGATION_FALLBACK, DELEGATION_FALLBACK]
+        assert all(e["type"] == "session.commentary.append" for e in sent)
         await session.aclose()
 
     asyncio.run(main())
 
 
-def test_a_cue_rides_in_the_instructions_and_is_dropped_after_it_is_said(sent):
+def test_close_cancels_pending_delegations():
     async def main():
-        _, session = live_session()
-        await session.update_instructions("你是教练")
-        session.generate_reply(instructions="【教练提示】完成第 1 公里").cancel()
-        assert "现在主动对跑者说：【教练提示】完成第 1 公里" in instructions_sent(sent)[-1]
-        session._handle_response_done({"type": "response.done", "response": {}})
-        assert instructions_sent(sent)[-1] == "你是教练"
-
-    asyncio.run(main())
-
-
-def test_barge_in_drops_the_cue(sent):
-    async def main():
-        _, session = live_session()
-        await session.update_instructions("你是教练")
-        session.generate_reply(instructions="【教练提示】上坡了").cancel()
-        session._handle_server_event({"type": "input_audio_buffer.speech_started"})
-        assert instructions_sent(sent)[-1] == "你是教练"
-
-    asyncio.run(main())
-
-
-def test_tool_results_go_into_the_instructions(sent):
-    async def main():
-        _, session = live_session()
-        await session.update_instructions("你是教练")
-        ctx = llm.ChatContext.empty()
-        ctx.items.append(
-            llm.FunctionCallOutput(
-                call_id="c1", name="get_metrics", output='{"hr": 150}', is_error=False
-            )
-        )
-        await session.update_chat_ctx(ctx)
-        assert '【工具结果】\nget_metrics：{"hr": 150}' in instructions_sent(sent)[-1]
-        sent.clear()
-        await session.update_chat_ctx(ctx)  # the same output again: nothing new to say
-        assert sent == []
-
-    asyncio.run(main())
-
-
-def test_a_delegated_question_is_answered_by_the_advisor(sent):
-    async def main():
-        model, session = live_session()
-        asked: list[str] = []
-
-        async def advisor(question: str) -> str:
-            asked.append(question)
-            return "这周量够了，今天放松跑"
-
-        model.delegate = advisor
-        session._handle_server_event(
-            {"type": DELEGATION_REQUESTED, "delegation_id": "d1", "query": "今天该跑多快"}
-        )
-        await asyncio.gather(*session._delegations)
-        result = [e for e in sent if e["type"] == DELEGATION_RESULT]
-        assert asked == ["今天该跑多快"]
-        assert result[0]["delegation_id"] == "d1"
-        assert result[0]["result"] == "这周量够了，今天放松跑"
-
-    asyncio.run(main())
-
-
-def test_a_failing_or_missing_advisor_still_answers_the_delegation(sent):
-    async def main():
-        model, session = live_session()
-
-        async def broken(question: str) -> str:
-            raise RuntimeError("magpie down")
-
-        for delegate in (None, broken):
-            model.delegate = delegate
-            session._handle_server_event(
-                {"type": DELEGATION_REQUESTED, "delegation_id": "d", "query": "q"}
-            )
-            await asyncio.gather(*session._delegations)
-        results = [e["result"] for e in sent if e["type"] == DELEGATION_RESULT]
-        assert results == [DELEGATION_FALLBACK, DELEGATION_FALLBACK]
-
-    asyncio.run(main())
-
-
-def test_a_reconnect_or_close_cancels_pending_delegations(sent):
-    async def main():
-        model, session = live_session()
+        model, session, sent = live_session()
         model.delegate = lambda q: asyncio.sleep(60, result="late")
-        session._handle_server_event(
-            {"type": DELEGATION_REQUESTED, "delegation_id": "d1", "query": "q"}
+        session.on_server_event(
+            {"type": "session.delegation.created", "delegation_id": "d1", "summary": "q"}
         )
         (task,) = session._delegations
-        session._create_session_update_event()  # a new socket
-        await asyncio.sleep(0)
-        assert task.cancelled() and not session._delegations
-        assert not [e for e in sent if e["type"] == DELEGATION_RESULT]
+        await session.aclose()
+        assert task.cancelled() and sent == []
 
     asyncio.run(main())
 
 
-def test_usage_on_an_unlisted_model_is_counted_without_a_price(sent):
+def test_a_reconnect_cancels_pending_delegations():
     async def main():
-        _, session = live_session()
-        usage = {"input_tokens_details": {"audio_tokens": 7}, "output_tokens_details": {}}
-        assert session._record_response_usage_cost(response_id="r", usage=usage) == (0, 7, 0, 0)
+        fake, server, env = await start_fake()
+        adapter = get_realtime_model(LIVE_DUPLEX, env)
+        rt = adapter.session()
+        reconnected = []
+        rt.on("session_reconnected", reconnected.append)
+        adapter.duplex_model.delegate = lambda q: asyncio.sleep(60, result="late")
+        await rt._update_session(instructions="你是教练", tools=[])
+        await fake.wait_for("session.update")
+        await fake.play(
+            {"type": "session.delegation.created", "delegation_id": "d1", "summary": "q"}
+        )
+        duplex = rt.duplex_session
+        for _ in range(50):
+            if duplex._delegations:
+                break
+            await asyncio.sleep(0.02)
+        (task,) = duplex._delegations
+        await fake.sockets[-1].close()  # the server drops the socket
+        await fake.wait_for("session.update", 2)  # a new socket, configured again in full
+        assert task.cancelled() and reconnected
+        assert not [e for e in fake.received if e["type"] == "session.commentary.append"]
+        await rt.aclose()
+        await server.cleanup()
 
     asyncio.run(main())
 
 
-def test_set_delegate_reaches_only_the_duplex_model(sent):
+def test_set_delegate_reaches_only_the_duplex_model():
     async def main():
-        async def advisor(question: str) -> str:
+        async def advisor(question):
             return ""
 
         live = create_agent_session(LIVE_DUPLEX, DASH)
         set_delegate(live, advisor)
-        assert live.llm.delegate is advisor
+        assert live.llm.duplex_model.delegate is advisor
         set_delegate(create_agent_session(LIVE_OMNI, DASH), advisor)  # no-op, no error
 
     asyncio.run(main())
@@ -240,11 +310,32 @@ def test_set_delegate_reaches_only_the_duplex_model(sent):
 def test_omni_runs_on_the_aliyun_plugin_with_server_vad():
     async def main():
         model = get_realtime_model(LIVE_OMNI, DASH | {"QWEN_OMNI_VAD_SILENCE_MS": "900"})
-        assert model.model == OMNI_MODEL
+        assert model.model == OMNI_MODEL and model._opts.voice == OMNI_VOICE == "Tina"
         assert model._opts.turn_detection == {"type": "server_vad", "silence_duration_ms": 900}
         assert isinstance(create_agent_session(LIVE_OMNI, DASH), AgentSession)
 
     asyncio.run(main())
+
+
+def test_omni_keeps_untranscribed_audio_turns_like_qwen(monkeypatch):
+    # the omni session is the qwen one: a tool-reply sync does not delete the runner's audio turn
+    # whose transcript has not arrived yet, even when the plugin's update fails
+    assert issubclass(_UnlistedSession, _QwenSession)
+    session = object.__new__(_UnlistedSession)
+    said = llm.ChatMessage(id="a1", role="assistant", content=["hi"])
+    pending = llm.ChatMessage(id="u1", role="user", content=[])
+    session._chat_ctx = llm.ChatContext([said, pending])
+    synced: list = []
+
+    async def update(self, chat_ctx):
+        synced.append([i.id for i in self._chat_ctx.items])  # what the plugin diffs against
+        raise RuntimeError("ws closed")
+
+    monkeypatch.setattr(aliyun.realtime.RealtimeSession, "update_chat_ctx", update)
+    with pytest.raises(RuntimeError, match="ws closed"):
+        asyncio.run(session.update_chat_ctx(llm.ChatContext([said])))
+    assert synced == [["a1"]]  # hidden from the diff: the plugin has nothing to delete
+    assert session._chat_ctx.get_by_id("u1") is not None
 
 
 def test_route_b_needs_the_dashscope_key():
@@ -392,10 +483,14 @@ def test_the_advisor_never_blocks_the_caller():
         loop = asyncio.get_running_loop()
         started = loop.time()
         advisor.on_event(event("split:1"))
-        advisor.on_event(event("split:2"))  # busy: skipped, no queue of stale thoughts
+        advisor.on_event(event("split:2"))  # busy: kept, asked right after
         assert loop.time() - started < 0.05 and said == []
         await settle(advisor)
         assert said == ["慢点"]
+        assert [("分段" in p and "完成第 1 公里" in p) for _, p in advisor.think.prompts] == [
+            True,
+            True,
+        ]
 
     asyncio.run(main())
 
@@ -409,6 +504,51 @@ def test_magpie_down_or_raising_stays_quiet():
         await settle(advisor)
         assert memos == [] and said == [] and not advisor._busy
         assert await advisor.answer("今天怎么跑") == ""
+
+    asyncio.run(main())
+
+
+def test_splits_while_busy_are_not_dropped_only_the_latest_is_kept():
+    async def main():
+        gate = asyncio.Event()
+        prompts: list[str] = []
+
+        async def think(system, prompt, *, timeout_s=None):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                await gate.wait()
+            return '{"say": "SILENT"}'
+
+        advisor, _, _ = make_advisor(think)
+        advisor.on_event(event("split:1", facts="第 1 公里"))
+        await asyncio.sleep(0)
+        advisor.on_event(event("split:2", facts="第 2 公里"))
+        advisor.on_event(event("split:3", facts="第 3 公里"))
+        gate.set()
+        await settle(advisor)
+        assert len(prompts) == 2 and "第 3 公里" in prompts[1] and not advisor._busy
+
+    asyncio.run(main())
+
+
+def test_a_delegated_answer_is_never_swallowed_by_a_split_that_finished_first():
+    async def main():
+        question = asyncio.Event()
+
+        async def think(system, prompt, *, timeout_s=None):
+            if "跑者问" in prompt:
+                await question.wait()
+                return '{"memo": "", "say": "今天放松跑"}'
+            return '{"memo": "保持", "say": "SILENT"}'
+
+        advisor, memos, _ = make_advisor(think)
+        asking = asyncio.create_task(advisor.answer("今天怎么跑"))
+        await asyncio.sleep(0)
+        advisor.on_event(event("split:1"))  # asked after, answered first
+        await settle(advisor)
+        question.set()
+        assert await asking == "今天放松跑"
+        assert memos == ["【后台策略备忘】保持"]
 
     asyncio.run(main())
 
@@ -453,6 +593,79 @@ def test_wrap_up_writes_memories_to_postgres(database):
     assert stored == ["三月跑完半马", "左膝有旧伤"]
 
 
+def test_session_end_writes_memories_before_the_pool_closes(database):
+    user = add_user(database)
+    runner = RunnerContext(database, user, UTC, lambda tz: date(2026, 12, 31))
+    order: list[str] = []
+    closed = {"pool": False}
+
+    async def remember(kind, content):
+        assert not closed["pool"], "the pool closed before the wrap-up wrote"
+        order.append("remember")
+        return await runner.remember(kind, content)
+
+    class Thinker:
+        async def aclose(self):
+            order.append("thinker")
+
+    async def close_runner():
+        order.append("runner")
+        closed["pool"] = True  # the shared test pool stays open for the fixture to drop
+
+    reply = '{"memories": [{"kind": "goal", "content": "三月跑完半马"}]}'
+
+    async def main():
+        resources = SessionResources(runner)
+        resources.runner = type("R", (), {"aclose": staticmethod(close_runner)})()
+        resources.advisor, _, _ = make_advisor(FakeThink(reply), remember=remember)
+        resources.advisor.conversation.append("跑者：我三月想跑完半马")
+        resources.thinker = Thinker()
+        await resources.aclose()
+
+    asyncio.run(main())
+    assert order == ["remember", "thinker", "runner"]
+    assert [m.content for m in MemoryStore(database).active(user)] == ["三月跑完半马"]
+
+
+def test_session_end_closes_everything_even_when_the_wrap_up_fails():
+    order: list[str] = []
+
+    async def remember(kind, content):
+        raise RuntimeError("db down")
+
+    class Closer:
+        def __init__(self, name):
+            self.name = name
+
+        async def aclose(self):
+            order.append(self.name)
+
+    async def main():
+        resources = SessionResources(Closer("runner"))
+        resources.advisor, _, _ = make_advisor(
+            FakeThink(RuntimeError("magpie down")), remember=remember
+        )
+        resources.advisor.conversation.append("跑者：x")
+        resources.thinker = Closer("thinker")
+        await resources.aclose()
+        assert resources.advisor._closed
+
+    asyncio.run(main())
+    assert order == ["thinker", "runner"]
+
+
+def test_magpie_brain_closes_its_http_client():
+    closed = []
+
+    class Client:
+        async def close(self):
+            closed.append(True)
+
+    brain = AdvisorBrain(AdvisorSettings(api_key="mk"), Client())
+    asyncio.run(brain.aclose())
+    assert closed == [True]
+
+
 def test_wrap_up_skips_without_a_conversation_or_a_store():
     async def main():
         think = FakeThink('{"memories": []}')
@@ -484,6 +697,10 @@ def test_conversation_lines_are_collected():
     advisor.on_item(Ev("user", "左膝有点疼"))
     advisor.on_item(Ev("assistant", "那就慢一点"))
     advisor.on_item(Ev("system", "【运动状态】"))
+    # the omni path sends cues and status summaries as user turns: not the runner's words
+    advisor.on_item(Ev("user", "【教练提示】完成第 1 公里，配速 5:30"))
+    advisor.on_item(Ev("user", "【运动状态】心率 150"))
+    advisor.on_item(Ev("assistant", "[ERROR: timeout]"))
     assert list(advisor.conversation) == ["跑者：左膝有点疼", "教练：那就慢一点"]
 
 
