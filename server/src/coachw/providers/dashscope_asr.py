@@ -10,10 +10,12 @@ endpoint after any model change (spec 14.2).
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import json
 import logging
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -39,6 +41,21 @@ DEFAULT_MODEL = "qwen3-asr-flash-realtime"
 SAMPLE_RATE = 16000
 SILENCE_MS = 500
 LANGUAGE = "zh"
+# Warn once if 6 s of 100 ms chunks arrive as pure zeros (digital silence from client mic).
+SILENCE_WARN_CHUNKS = 60
+
+
+def pcm16_peak(pcm: bytes) -> int:
+    """Peak absolute sample amplitude in a little-endian 16-bit PCM buffer (0..32768)."""
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return 0
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    lo, hi = min(samples), max(samples)
+    return max(-lo, hi)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +113,9 @@ class TranscriptEvents:
         """Raises APIStatusError for a server error."""
         msg = json.loads(raw)
         kind = msg.get("type")
+        if kind == "session.updated":
+            logger.info("asr session ready language=%s", self.language)
+            return []
         if kind == "input_audio_buffer.speech_started":
             return self._start()
         if kind == "conversation.item.input_audio_transcription.text":
@@ -112,6 +132,8 @@ class TranscriptEvents:
             text = (msg.get("transcript") or "").strip()
             out = self._start() if text else []
             if text:
+                # length only, never the spoken words (spec 11)
+                logger.info("asr final transcript chars=%d", len(text))
                 out.append(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=self._data(text)
@@ -123,6 +145,9 @@ class TranscriptEvents:
             return out
         if kind == "error":
             error = msg.get("error") or {}
+            logger.warning(
+                "asr server error code=%s message=%s", error.get("code"), error.get("message")
+            )
             raise APIStatusError(f"asr error: {error.get('code')}: {error.get('message')}")
         return []
 
@@ -186,11 +211,26 @@ class SpeechStream(stt.SpeechStream):
         try:
             ws = await self._stt._connect(self._conn_options.timeout)
         except TimeoutError as e:
+            logger.warning("asr connect timed out model=%s", opts.model)
             raise APITimeoutError("asr connect timed out") from e
         except aiohttp.ClientError as e:
+            logger.warning("asr connect failed model=%s error=%s", opts.model, type(e).__name__)
             raise APIConnectionError(f"asr connect failed: {type(e).__name__}") from e
+        logger.info(
+            "asr connected model=%s sample_rate=%d silence_ms=%d",
+            opts.model,
+            SAMPLE_RATE,
+            opts.silence_ms,
+        )
+
+        chunks_sent = 0
+        silent_chunks = 0
+        max_peak = 0
+        heard_audio = False
+        warned_silence = False
 
         async def send() -> None:
+            nonlocal chunks_sent, silent_chunks, max_peak, heard_audio, warned_silence
             await ws.send_str(session_update(opts))
             # 100 ms chunks, as DashScope's examples send them
             chunks = utils.audio.AudioByteStream(
@@ -203,12 +243,40 @@ class SpeechStream(stt.SpeechStream):
                     else chunks.write(data.data.tobytes())
                 )
                 for frame in frames:
-                    await ws.send_str(audio_append(frame.data.tobytes()))
+                    pcm = frame.data.tobytes()
+                    chunks_sent += 1
+                    peak = pcm16_peak(pcm)
+                    if peak > max_peak:
+                        max_peak = peak
+                    if peak > 0:
+                        if not heard_audio:
+                            heard_audio = True
+                            logger.info(
+                                "asr first non-silent audio peak=%d after %.1fs",
+                                peak,
+                                chunks_sent * 0.1,
+                            )
+                    elif not heard_audio:
+                        silent_chunks += 1
+                        if silent_chunks >= SILENCE_WARN_CHUNKS and not warned_silence:
+                            warned_silence = True
+                            logger.warning(
+                                "asr receiving pure digital silence for %.1fs "
+                                "(chunks=%d peak=0; check client mic)",
+                                silent_chunks * 0.1,
+                                silent_chunks,
+                            )
+                    await ws.send_str(audio_append(pcm))
 
         async def receive() -> None:
             while True:
                 msg = await ws.receive()
                 if msg.type != aiohttp.WSMsgType.TEXT:
+                    logger.warning(
+                        "asr connection closed type=%s code=%s",
+                        msg.type.name,
+                        getattr(ws, "close_code", None),
+                    )
                     raise APIConnectionError(f"asr connection closed ({msg.type.name})")
                 for event in events.on_message(msg.data):
                     self._event_ch.send_nowait(event)
@@ -221,7 +289,9 @@ class SpeechStream(stt.SpeechStream):
             for task in done:
                 task.result()
         except aiohttp.ClientError as e:  # the socket broke mid-stream
+            logger.warning("asr connection lost error=%s", type(e).__name__)
             raise APIConnectionError(f"asr connection lost: {type(e).__name__}") from e
         finally:
             await utils.aio.gracefully_cancel(sending, receiving)
             await ws.close()
+            logger.info("asr stream closed chunks=%d max_peak=%d", chunks_sent, max_peak)

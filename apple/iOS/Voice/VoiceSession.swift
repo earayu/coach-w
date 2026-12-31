@@ -148,6 +148,11 @@ final class VoiceSession: NSObject {
             diag("voice", "start ignored: already \(String(describing: status))")
             return
         }
+        micMeter.reset { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.recoverSilentMicrophone()
+            }
+        }
         AudioManager.shared.remove(localAudioRenderer: micMeter)
         AudioManager.shared.add(localAudioRenderer: micMeter)
         await enableAudioPreparation()
@@ -373,7 +378,11 @@ final class VoiceSession: NSObject {
                 if micEnabled { self.onWillEnableMicrophone?() }
                 do {
                     try await room.localParticipant.setMicrophone(enabled: micEnabled)
-                    if micEnabled { await self.enableAudioPreparation() }
+                    if micEnabled, AudioManager.shared.isMicrophoneMuted {
+                        // Guard against stale ADM mute left by always-prepared mode or a prior session.
+                        AudioManager.shared.isMicrophoneMuted = false
+                        diag("voice", "cleared stale ADM microphone mute")
+                    }
                 } catch {
                     // Leaving here dropped every reconnect within seconds, for 37 minutes, while
                     // the phone was in a pocket (COCH-22). Stay: the coach still talks, cues
@@ -591,6 +600,24 @@ final class VoiceSession: NSObject {
         }
     }
 
+    /// One-shot microphone reset when connected and unmuted, yet LiveKit captures pure digital
+    /// silence (0.0000 peak) for several seconds (COCH-12 / iOS AVAudioSession stale mute).
+    private func recoverSilentMicrophone() async {
+        guard status == .connected, !isMuted, let room else { return }
+        diag("voice", "digital silence detected while unmuted; resetting microphone")
+        MicMeter.logAudioState("before mic reset")
+        do {
+            try await room.localParticipant.setMicrophone(enabled: false)
+            try await room.localParticipant.setMicrophone(enabled: true)
+            if AudioManager.shared.isMicrophoneMuted {
+                AudioManager.shared.isMicrophoneMuted = false
+            }
+            MicMeter.logAudioState("after mic reset")
+        } catch {
+            diag("voice", "microphone reset failed: \(error.localizedDescription)")
+        }
+    }
+
     private func retryMicrophone(in room: Room, generation gen: Int) {
         let id = ObjectIdentifier(room)
         Task { [weak self] in
@@ -677,6 +704,22 @@ final class MicMeter: NSObject, AudioRenderer, @unchecked Sendable {
     private var peak: Float = 0
     private var frames = 0
     private var since = Date()
+    private var silentWindows = 0
+    private var recoveryTriggered = false
+    private var reportedFirstWindow = false
+    private var onDigitalSilence: (@Sendable () -> Void)?
+
+    func reset(onDigitalSilence: @escaping @Sendable () -> Void) {
+        lock.lock()
+        peak = 0
+        frames = 0
+        since = Date()
+        silentWindows = 0
+        recoveryTriggered = false
+        reportedFirstWindow = false
+        self.onDigitalSilence = onDigitalSilence
+        lock.unlock()
+    }
 
     func render(pcmBuffer: AVAudioPCMBuffer) {
         var bufferPeak: Float = 0
@@ -689,21 +732,43 @@ final class MicMeter: NSObject, AudioRenderer, @unchecked Sendable {
         peak = max(peak, bufferPeak)
         frames += Int(pcmBuffer.frameLength)
         let due = Date().timeIntervalSince(since) >= 3
-        let report = due ? (peak, frames) : nil
-        if due { peak = 0; frames = 0; since = Date() }
-        lock.unlock()
-        if let (p, n) = report {
-            log.info("mic peak \(String(format: "%.4f", p), privacy: .public) over \(n, privacy: .public) frames")
+        var report: (Float, Int, Bool)?
+        var triggerSilence: (@Sendable () -> Void)?
+        if due {
+            let p = peak
+            let n = frames
+            let first = !reportedFirstWindow
+            reportedFirstWindow = true
+            peak = 0
+            frames = 0
+            since = Date()
+            if p == 0, n > 0 {
+                silentWindows += 1
+                if silentWindows >= 2, !recoveryTriggered {
+                    recoveryTriggered = true
+                    triggerSilence = onDigitalSilence
+                }
+            } else if p > 0 {
+                silentWindows = 0
+            }
+            report = (p, n, first)
         }
+        lock.unlock()
+        if let (p, n, first) = report {
+            let line = "mic peak \(String(format: "%.4f", p)) over \(n) frames"
+            log.info("\(line, privacy: .public)")
+            if first || p == 0 { diag("voice", line) }
+        }
+        triggerSilence?()
     }
 
     static func logAudioState(_ context: String) {
         let session = AVAudioSession.sharedInstance()
         let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue)" }.joined(separator: ",")
         let outputs = session.currentRoute.outputs.map { "\($0.portType.rawValue)" }.joined(separator: ",")
-        log.info(
-            "audio \(context, privacy: .public): category \(session.category.rawValue, privacy: .public) mode \(session.mode.rawValue, privacy: .public) in [\(inputs, privacy: .public)] out [\(outputs, privacy: .public)] inputAvailable \(session.isInputAvailable, privacy: .public) permission \(AVAudioApplication.shared.recordPermission.rawValue, privacy: .public) engineRunning \(AudioManager.shared.isEngineRunning, privacy: .public) micMuted \(AudioManager.shared.isMicrophoneMuted, privacy: .public)"
-        )
+        let summary = "audio \(context): category \(session.category.rawValue) mode \(session.mode.rawValue) in [\(inputs)] out [\(outputs)] inputAvailable \(session.isInputAvailable) permission \(AVAudioApplication.shared.recordPermission.rawValue) engineRunning \(AudioManager.shared.isEngineRunning) micMuted \(AudioManager.shared.isMicrophoneMuted)"
+        log.info("\(summary, privacy: .public)")
+        diag("voice", summary)
     }
 }
 

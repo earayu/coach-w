@@ -33,7 +33,7 @@ from coachw.agent.feedback import FeedbackCatcher
 from coachw.agent.loop import CoachLoop
 from coachw.agent.memory import AthleteMemory
 from coachw.agent.runner_context import RunnerContext
-from coachw.agent.transcript import Transcript, is_empty_turn, recent_conversation, transcript_dir
+from coachw.agent.transcript import Transcript, recent_conversation, transcript_dir
 from coachw.agent.voice_start import VoiceStart, control_heard
 from coachw.coach.brain import DEFAULT_TZ, CoachBrain
 from coachw.profiles.base import Athlete
@@ -384,26 +384,15 @@ async def entrypoint(ctx: JobContext) -> None:
         task.add_done_callback(pending.discard)
 
     def on_athlete_words(ev: Any) -> None:
-        # a clear "let's start" / "pause" / product feedback works even when the model only agrees
-        if not ev.is_final:
-            return
-        if not is_empty_turn(ev.transcript):
-            brain.note_athlete_spoke()
-        if (
-            memory is not None
-            and (note := feedback.heard(ev.transcript, time.monotonic()))
-            and memory.note_feedback(note)
-        ):
-            logger.info("captured product feedback from athlete speech")
-        if brain.workout_in_progress():
-            latest = brain.state.latest
-            paused = latest is not None and latest.state is WorkoutState.PAUSED
-            if action := control_heard(ev.transcript, paused=paused):
-                logger.info("athlete asked to %s the workout", action)
-                run(agent.request_control(action))
-        elif activity := voice_start.heard(ev.transcript):
-            logger.info("athlete asked to start %s", activity)
-            run(agent.request_start(activity))
+        handle_athlete_words(
+            ev,
+            brain=brain,
+            agent=agent,
+            memory=memory,
+            feedback=feedback,
+            voice_start=voice_start,
+            run=run,
+        )
 
     session.on("user_input_transcribed", on_athlete_words)
     if directory is not None:
@@ -462,6 +451,37 @@ async def entrypoint(ctx: JobContext) -> None:
         task.add_done_callback(refreshes.discard)
 
     session.on("user_state_changed", on_user_state)
+
+
+def handle_athlete_words(
+    ev: Any,
+    *,
+    brain: CoachBrain,
+    agent: CoachAgent,
+    memory: AthleteMemory | None,
+    feedback: FeedbackCatcher,
+    voice_start: VoiceStart,
+    run: Any,
+    now: float | None = None,
+) -> None:
+    """Deterministic handlers for athlete speech (start, pause/resume/end, product feedback)."""
+    if not ev.is_final:
+        return
+    if (
+        memory is not None
+        and (note := feedback.heard(ev.transcript, time.monotonic() if now is None else now))
+        and memory.note_feedback(note)
+    ):
+        logger.info("captured product feedback from athlete speech")
+    if brain.workout_in_progress():
+        latest = brain.state.latest
+        paused = latest is not None and latest.state is WorkoutState.PAUSED
+        if action := control_heard(ev.transcript, paused=paused):
+            logger.info("athlete asked to %s the workout", action)
+            run(agent.request_control(action))
+    elif activity := voice_start.heard(ev.transcript):
+        logger.info("athlete asked to start %s", activity)
+        run(agent.request_start(activity))
 
 
 def start_advisor(
