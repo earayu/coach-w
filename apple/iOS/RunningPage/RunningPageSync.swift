@@ -25,7 +25,21 @@ final class RunningPageSync {
     private(set) var lastError: String?
     /// While importing history, e.g. "正在上传 50/120".
     private(set) var historyStatus: String?
+    /// While importing history: how far along, for a progress bar.
+    private(set) var progress: SyncProgress?
+    /// Whether Health has not been asked for access yet (the 「数据」 tab shows its welcome card).
+    private(set) var needsHealthAccess = false
+    /// Goes up whenever runs reach the server, so the dashboard knows to reload.
+    private(set) var syncGeneration = 0
     var syncedCount: Int { state.ledger.count }
+
+    struct SyncProgress: Equatable {
+        enum Stage { case reading, uploading }
+        let stage: Stage
+        let done: Int
+        let total: Int
+        var fraction: Double { total > 0 ? Double(done) / Double(total) : 0 }
+    }
 
     /// How far back the background sync looks when it is first turned on; older runs come
     /// with "sync all history".
@@ -75,6 +89,52 @@ final class RunningPageSync {
             })
         }
         if isEnabled { startObserving() }
+    }
+
+    /// Asks HealthKit whether the access sheet would still appear. It never says what was granted.
+    func refreshHealthAccess() async {
+        guard HKHealthStore.isHealthDataAvailable() else {
+            needsHealthAccess = false
+            return
+        }
+        let status = try? await store.statusForAuthorizationRequest(toShare: HealthTypes.share, read: HealthTypes.read)
+        needsHealthAccess = status == .shouldRequest
+    }
+
+    /// The 「数据」 tab's one button: ask for Health access, keep syncing new runs from now on, and
+    /// bring in every past run right away.
+    func connectHealth() async {
+        diag("running_page", "connect health tapped")
+        do {
+            try await store.requestAuthorization(toShare: HealthTypes.share, read: HealthTypes.read)
+        } catch {
+            diag("running_page", "authorization failed: \(error.localizedDescription)")
+        }
+        await refreshHealthAccess()
+        if !isEnabled {
+            isEnabled = true
+            UserDefaults.standard.set(true, forKey: "running_page_sync")
+            if state.autoSince == nil {
+                state.autoSince = Date.now.addingTimeInterval(-Self.autoLookback)
+                save()
+            }
+            startObserving()
+        }
+        await syncAllHistory()
+    }
+
+    /// The 「立即同步」 button: everything on the first go (or after an interrupted first import),
+    /// otherwise what is new.
+    func syncNow() async {
+        guard isEnabled else {
+            await connectHealth()
+            return
+        }
+        if state.ledger.count == 0 {
+            await syncAllHistory()
+        } else {
+            await syncNew(reason: "sync now")
+        }
     }
 
     func setEnabled(_ on: Bool) {
@@ -186,19 +246,24 @@ final class RunningPageSync {
         defer {
             isSyncing = false
             historyStatus = nil
+            progress = nil
             endBackgroundTime()
         }
         diag("running_page", "history import started")
         do {
             historyStatus = "正在读取健康数据…"
             let all = try await runs(since: nil)
+            progress = SyncProgress(stage: .reading, done: 0, total: all.count)
             let workouts = try await convert(all) { done, total in
                 self.historyStatus = "正在读取健康数据 \(done)/\(total)"
+                self.progress = SyncProgress(stage: .reading, done: done, total: total)
             }
             let pending = state.ledger.pending(workouts)
-            historyStatus = "正在上传 0/\(pending.count)"
+            historyStatus = "正在同步 0/\(pending.count)"
+            progress = SyncProgress(stage: .uploading, done: 0, total: pending.count)
             let sent = try await upload(pending, settings: settings) { done in
-                self.historyStatus = "正在上传 \(done)/\(pending.count)"
+                self.historyStatus = "正在同步 \(done)/\(pending.count)"
+                self.progress = SyncProgress(stage: .uploading, done: done, total: pending.count)
             }
             finish(sent: sent, reason: "history (\(workouts.count) runs)")
         } catch {
@@ -224,6 +289,7 @@ final class RunningPageSync {
         state.lastSyncAt = .now
         lastSyncAt = state.lastSyncAt
         lastError = nil
+        if sent > 0 { syncGeneration += 1 }
         save()
         diag("running_page", "synced \(sent) runs (\(reason))")
     }
@@ -369,12 +435,12 @@ enum RunningPageError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidBaseURL: "服务器地址无效"
-        case .unknownInvite: "邀请码无效"
-        case .notAllowed: "服务器没有允许这台手机的运动者 ID 发布跑步记录"
-        case .disabled: "服务器没有开启 running_page 同步"
-        case .rejected: "服务器拒收了跑步记录（数据格式不对）"
-        case .server(let code): "服务器错误（\(code)）"
+        case .invalidBaseURL: "服务地址不对"
+        case .unknownInvite: "邀请码无效，请在设置里检查"
+        case .notAllowed: "这台手机还没开通跑步同步"
+        case .disabled: "跑步同步暂未开放"
+        case .rejected: "有几次跑步没能同步，请稍后再试"
+        case .server: "服务暂时不可用，请稍后再试"
         }
     }
 }

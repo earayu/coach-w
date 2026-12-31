@@ -77,13 +77,11 @@ enum WorkoutActivity: String, CaseIterable, Identifiable, Sendable {
         self = Self.allCases.first { $0.healthKitType == healthKitType } ?? .running
     }
 
-    /// Title for a saved record, keeping the names of activities the app no longer offers.
+    /// Title for a saved record. Records of activities the app no longer offers (cycling,
+    /// walking, ...) from older builds read as a plain 「运动」: the app is running only (COCH-29).
     static func recordTitle(wireName: String) -> String {
-        if let activity = Self(rawValue: wireName) { return activity.title }
-        return legacyTitles[wireName] ?? "运动"
+        Self(rawValue: wireName)?.title ?? "运动"
     }
-
-    private static let legacyTitles = ["cycling": "骑行", "walking": "步行", "hiking": "徒步", "other": "其他"]
 
     func configuration() -> HKWorkoutConfiguration {
         let configuration = HKWorkoutConfiguration()

@@ -23,6 +23,14 @@ struct ServerProvider: Decodable, Sendable, Identifiable, Equatable {
 struct ProviderCatalog: Decodable, Sendable, Equatable {
     let defaultProvider: String
     let providers: [ServerProvider]
+
+    /// The coaches to offer, named by CoachKit so no vendor or model name reaches the screen.
+    var coachChoices: [CoachChoice] {
+        CoachChoice.list(
+            providers: providers.map { VoiceProviderInfo(id: $0.id, kind: $0.kind, configured: $0.configured) },
+            defaultID: defaultProvider
+        )
+    }
 }
 
 private struct ErrorBody: Decodable {
@@ -38,11 +46,11 @@ enum TokenError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidBaseURL: "服务器地址无效"
-        case .unknownInvite: "邀请码无效"
-        case .quotaExhausted: "今天的语音分钟已经用完"
-        case .providerUnavailable(let detail): "语音模型未就绪：\(detail)"
-        case .server(let code): "服务器错误（\(code)）"
+        case .invalidBaseURL: "服务地址不对"
+        case .unknownInvite: "邀请码无效，请在设置里检查"
+        case .quotaExhausted: "今天的教练时长已经用完，明天再来"
+        case .providerUnavailable: "这位教练暂时不在，换「推荐教练」试试"
+        case .server: "服务暂时不可用，请稍后再试"
         }
     }
 }
@@ -75,7 +83,8 @@ enum TokenClient {
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             return try decoder.decode(SessionGrant.self, from: data)
         case 400:
-            let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data).detail) ?? "服务端未配置该语音模型"
+            let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data).detail) ?? "provider not configured"
+            diag("voice", "session refused: \(detail)")
             throw TokenError.providerUnavailable(detail)
         case 401: throw TokenError.unknownInvite
         case 429: throw TokenError.quotaExhausted

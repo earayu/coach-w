@@ -50,7 +50,8 @@ final class AppSettings {
         didSet { Keychain.set("invite_code", inviteCode.trimmedForSettings) }
     }
 
-    /// Token API base URL, e.g. `https://coach.example.com` or `http://192.168.1.10:8000` in development.
+    /// Server base URL: `https://coach.apemind.ai` unless a developer build points it elsewhere,
+    /// e.g. `http://192.168.1.10:8000`. Nobody using the app has to know it exists.
     var apiBaseURL: String {
         didSet { UserDefaults.standard.set(apiBaseURL.trimmedForSettings, forKey: "api_base_url") }
     }
@@ -75,26 +76,22 @@ final class AppSettings {
     /// Whether starting a workout should bring the coach along right now.
     var wantsCoachForWorkout: Bool { coachJoinsWorkouts && isConfigured }
 
-    /// Fallback voice provider list when offline or talking to an older server
-    /// (`server/src/coachw/providers/__init__.py` PROVIDER_SPECS).
-    static let voiceProviders: [(id: String, title: String, detail: String)] = [
-        ("qwen", "Qwen Realtime", "通义千问原生实时语音（DashScope）"),
-        ("openrouter", "OpenRouter 语音", "用 OpenRouter Key 跑 STT + LLM + TTS（OpenRouter 无 /v1/realtime）"),
-        ("openai", "OpenAI Realtime", "OpenAI 原生实时语音（支持自定义 Base URL）"),
-        ("gemini", "Gemini Live", "Google 原生实时语音"),
-        ("xai", "xAI Grok Voice", "Grok 原生实时语音"),
-    ]
-
-    /// What the server offers (`server/src/coachw/session.py` DEFAULT_WRITER_MODELS).
+    #if DEBUG
+    /// Developer builds only: what the server offers (`server/src/coachw/session.py`
+    /// DEFAULT_WRITER_MODELS). Release builds keep the default and never show model names.
     static let cueWriters: [(id: String, title: String, detail: String)] = [
         ("", "实时模型直接说", "最快，但不太会结合常识看数据"),
         ("qwen3.8-flash", "Qwen3.8 Flash 先写稿", "约慢 1 秒，懂常识"),
         ("qwen3.8-max", "Qwen3.8 Max 先写稿", "约慢 1.5 秒，最懂常识"),
         ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash 先写稿", "约慢 0.6 秒"),
     ]
+    #endif
     static let defaultCueWriter = "qwen3.8-flash"
 
     var trimmedInviteCode: String { inviteCode.trimmedForSettings }
+
+    /// The site that serves the dashboard and public pages, next to the API.
+    var siteURL: URL { serverURL ?? CoachSite.defaultBase }
 
     /// Only `http` / `https` with a host counts as configured.
     var serverURL: URL? { ServerAddress.parse(apiBaseURL) }
@@ -116,7 +113,13 @@ final class AppSettings {
             Keychain.set("athlete_id", athleteID)
         }
         inviteCode = (Keychain.get("invite_code") ?? "").trimmedForSettings
-        apiBaseURL = (UserDefaults.standard.string(forKey: "api_base_url") ?? "").trimmedForSettings
+        let savedURL = (UserDefaults.standard.string(forKey: "api_base_url") ?? "").trimmedForSettings
+        #if DEBUG
+        apiBaseURL = savedURL.isEmpty ? CoachSite.defaultBase.absoluteString : savedURL
+        #else
+        // the server field is gone from release builds: an old or broken value must not strand anyone
+        apiBaseURL = ServerAddress.parse(savedURL) == nil ? CoachSite.defaultBase.absoluteString : savedURL
+        #endif
         voiceProvider = UserDefaults.standard.string(forKey: "voice_provider") ?? ""
         cueWriter = UserDefaults.standard.string(forKey: "cue_writer") ?? Self.defaultCueWriter
         coachJoinsWorkouts = UserDefaults.standard.object(forKey: "coach_joins_workouts") as? Bool ?? true
