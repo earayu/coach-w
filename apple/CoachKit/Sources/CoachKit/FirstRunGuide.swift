@@ -168,10 +168,11 @@ public struct FirstRunGuide: Equatable, Sendable {
         case .importFinished(let result):
             guard isImporting else { return [] }
             switch result {
-            case .imported(let runs):
+            case .imported(let runs) where runs > 0:
                 phase = .celebrating(runs: runs)
                 return completed() + [.endClosingBeatLater]
-            case .empty:
+            case .imported, .empty:
+                // never 「点亮了 0 次跑步」
                 phase = .noRunsYet
                 return completed() + [.endClosingBeatLater]
             case .failed, .busy:

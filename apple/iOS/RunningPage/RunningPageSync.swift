@@ -289,7 +289,7 @@ final class RunningPageSync {
     /// Every run in Apple Health. Repeatable: what the server already has is skipped here, and
     /// the server merges by workout id anyway.
     ///
-    /// Health answering with no runs at all leaves the history unimported: reading may simply
+    /// Health answering with no usable runs leaves the history unimported: reading may simply
     /// not have been allowed (HealthKit never says), and once it is, 「立即同步」 must bring in
     /// everything, not only the last day (COCH-50).
     @discardableResult
@@ -329,9 +329,11 @@ final class RunningPageSync {
                 self.progress = SyncProgress(stage: .uploading, done: done, total: pending.count)
             }
             try checkAccount(gen)
-            if RunningSyncPlan.historyImported(afterReading: all.count) { state.historyImported = true }
+            // runs that convert to nothing (no distance, e.g. distance reading not allowed) count
+            // as none: a later sync, once allowed, must import the whole history
+            if RunningSyncPlan.historyImported(afterReading: workouts.count) { state.historyImported = true }
             finish(sent: sent, reason: "history (\(workouts.count) runs)")
-            return all.isEmpty ? .empty : .imported(runs: workouts.count)
+            return workouts.isEmpty ? .empty : .imported(runs: workouts.count)
         } catch {
             guard gen == accountGeneration else { return staleAccount("history") }
             // locked mid-import: the unlock notification carries on with it

@@ -202,6 +202,19 @@ private func promptedGuide(_ account: String = "site|account:a") -> FirstRunGuid
     #expect(RunningSyncPlan.next(isEnabled: true, historyImported: true) == .incremental)
 }
 
+/// Health returned runs but none converted (no distance: 「体能训练」 allowed, 「步行+跑步距离」
+/// not): treated as no runs, never 「点亮了 0 次跑步」, and the history stays unimported.
+@Test func runsThatConvertToNothingAreNotCelebrated() {
+    var guide = promptedGuide()
+    guide.handle(.connectTapped)
+    #expect(guide.handle(.importFinished(.imported(runs: 0)))
+        == [.markCompleted(accountKey: "site|account:a"), .showDataTab, .endClosingBeatLater])
+    #expect(guide.phase == .noRunsYet)
+    // RunningPageSync counts converted runs: 1 read from Health, 0 usable
+    #expect(!RunningSyncPlan.historyImported(afterReading: 0))
+    #expect(RunningSyncPlan.next(isEnabled: true, historyImported: nil) == .history)
+}
+
 @Test func failedOrBusyImportHandsOverToTheDataTab() {
     for result in [HealthImportResult.failed, .busy] {
         var guide = promptedGuide()
