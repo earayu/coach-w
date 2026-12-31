@@ -70,5 +70,5 @@ def _migrated(databases: Databases) -> Iterator[Database]:
 def database(_migrated: Database) -> Database:
     """The session's migrated database, emptied before each test."""
     with _migrated.connection() as conn:
-        conn.execute("TRUNCATE coach_memories, workouts, users")
+        conn.execute("TRUNCATE refresh_tokens, coach_memories, workouts, users")
     return _migrated

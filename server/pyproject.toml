@@ -5,6 +5,8 @@ description = "coach-w server: realtime voice coach agent and token API"
 license = "Apache-2.0"
 requires-python = "==3.12.*"
 dependencies = [
+    # Sign in with Apple identity tokens (RS256) and our own session tokens (HS256), COCH-39
+    "cryptography==50.0.2",
     "fastapi==0.163.1",
     "livekit-agents==1.8.10",
     "livekit-api==1.2.2",
@@ -15,6 +17,7 @@ dependencies = [
     "livekit-plugins-xai==1.8.10",
     "psycopg-pool==3.3.0",
     "psycopg[binary]==3.3.11",
+    "pyjwt==2.15.1",
     "uvicorn==0.54.0",
 ]
 

@@ -138,9 +138,10 @@ def test_me_needs_invite_and_athlete(client):
     assert client.get("/v1/me/dashboard", headers={"X-Invite-Code": ALICE}).status_code == 401
 
 
-def test_bearer_tokens_are_reserved_for_later(client):
+def test_bearer_tokens_need_sign_in_configured(client):
+    # no JWT_SECRET here: a Bearer token is refused, never silently swapped for the invite
     r = client.get("/v1/me/profile", headers={**me(), "Authorization": "Bearer abc"})
-    assert r.status_code == 401 and "not supported" in r.text
+    assert r.status_code == 401 and "not accepted" in r.text
 
 
 def test_without_a_database_the_routes_do_not_exist():

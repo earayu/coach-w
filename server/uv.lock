@@ -221,6 +221,7 @@ name = "coachw"
 version = "0.0.1"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "livekit-agents" },
     { name = "livekit-api" },
@@ -231,6 +232,7 @@ dependencies = [
     { name = "livekit-plugins-xai" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
+    { name = "pyjwt" },
     { name = "uvicorn" },
 ]
 
@@ -243,6 +245,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = "==50.0.2" },
     { name = "fastapi", specifier = "==0.163.1" },
     { name = "livekit-agents", specifier = "==1.8.10" },
     { name = "livekit-api", specifier = "==1.2.2" },
@@ -253,6 +256,7 @@ requires-dist = [
     { name = "livekit-plugins-xai", specifier = "==1.8.10" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.11" },
     { name = "psycopg-pool", specifier = "==3.3.0" },
+    { name = "pyjwt", specifier = "==2.15.1" },
     { name = "uvicorn", specifier = "==0.54.0" },
 ]
 

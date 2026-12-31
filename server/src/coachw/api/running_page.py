@@ -35,7 +35,7 @@ from pydantic import (
     model_validator,
 )
 
-from coachw.api.invites import InviteBook
+from coachw.api.deps import Authenticator
 from coachw.session import parse_athlete_id
 from coachw.workouts.store import WorkoutStore, WrongInvite
 
@@ -118,8 +118,9 @@ class Workout(_Model):
 
 
 class UploadRequest(_Model):
-    invite_code: str
-    athlete_id: str
+    # the installed apps; ignored when the request carries a Bearer token (COCH-39)
+    invite_code: str = ""
+    athlete_id: str = ""
     workouts: list[Workout] = Field(max_length=MAX_WORKOUTS_PER_REQUEST)
     # History imports send several batches and ask for a sync only with the last one.
     trigger_sync: bool = True
@@ -249,7 +250,7 @@ class SyncTrigger:
 
 def running_page_router(
     settings: RunningPageSettings,
-    invites: InviteBook,
+    auth: Authenticator,
     store: WorkoutStore | None,
     dispatch: Dispatch | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -265,7 +266,7 @@ def running_page_router(
     # async on purpose (see app.py): the trigger state is only touched on the event loop; the
     # database work runs in a thread and is atomic per request.
     @router.post("/workouts")
-    async def upload(request: Request) -> Any:
+    async def upload(request: Request, authorization: Annotated[str, Header()] = "") -> Any:
         # Validated by hand so a 422 never echoes the input (routes) back, and NaN in the body
         # is a 422 rather than a response that cannot be serialized.
         try:
@@ -273,21 +274,15 @@ def running_page_router(
         except ValidationError as e:
             errors = e.errors(include_url=False, include_input=False, include_context=False)
             return JSONResponse({"detail": errors}, status_code=422)
-        try:
-            athlete_id = parse_athlete_id(req.athlete_id)
-        except ValueError:
-            raise HTTPException(422, "athlete_id must be a UUID") from None
-        invite = invites.find(req.invite_code)
-        if invite is None:
-            logger.info("running_page rejected: unknown invite code athlete_id=%s", athlete_id)
-            raise HTTPException(401, "unknown invite code")
+        who = await auth.principal(authorization, req.invite_code, req.athlete_id)
+        athlete_id = who.athlete_id
         if athlete_id not in settings.allowed_athlete_ids:
             logger.info("running_page rejected: athlete not allowed athlete_id=%s", athlete_id)
             raise HTTPException(403, "this athlete may not publish to running_page")
 
         workouts = [w.model_dump(mode="json", exclude_none=True) for w in req.workouts]
         try:
-            counts = await asyncio.to_thread(store.merge, athlete_id, invite.name, workouts)
+            counts = await asyncio.to_thread(store.merge, athlete_id, who.invite_name, workouts)
         except WrongInvite:
             logger.info(
                 "running_page rejected: athlete bound to another invite athlete_id=%s", athlete_id

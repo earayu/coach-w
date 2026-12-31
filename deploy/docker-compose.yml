@@ -95,6 +95,9 @@ services:
       LIVEKIT_URL: ws://127.0.0.1:7880
       LIVEKIT_PUBLIC_URL: wss://${COACHW_DOMAIN:?set COACHW_DOMAIN in deploy/.env}
       COACHW_DATABASE_URL: postgresql://coachw:${POSTGRES_PASSWORD:?}@127.0.0.1:${POSTGRES_PORT:-5432}/coachw
+      # Sign in with Apple (COCH-39): no default secret; unset turns sign-in off (503)
+      JWT_SECRET: ${JWT_SECRET:-}
+      APPLE_BUNDLE_ID: ${APPLE_BUNDLE_ID:-com.earayu.coachw}
       # the COCH-23 JSON files, read once by `python -m coachw.api.migrate_running_page`
       RUNNING_PAGE_DATA_DIR: ${RUNNING_PAGE_DATA_DIR-/data/running_page}
     volumes:
