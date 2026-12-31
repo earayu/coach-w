@@ -6,6 +6,8 @@ import { normalize } from "../src/lib/api";
 import { drawRunPoster, drawYearPoster, paintPoster, PAGE_H, PAGE_W, posterFileName, type PosterSpec } from "../src/lib/poster";
 import type { Run } from "../src/lib/types";
 import type { Dashboard } from "../src/lib/types";
+import { galleryCards } from "../src/lib/autoPoster";
+import { runBadge, runQuote, yearQuote } from "../src/lib/story";
 
 const PNG = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -26,6 +28,8 @@ describe("posters", () => {
     ["outdoor run", { kind: "run", run: runs.find((r) => !r.is_indoor)!, profile: all.profile }],
     ["indoor run", { kind: "run", run: runs.find((r) => r.is_indoor)!, profile: all.profile }],
     ["no runs", { kind: "year", dashboard: normalize({ year: 2026 }) }],
+    ["year with its quote", { kind: "year", dashboard: year, quote: yearQuote(year) }],
+    ["half marathon with badge and quote", { kind: "run", run: runs[0], profile: all.profile, quote: runQuote(runs[0]), badge: runBadge(runs[0])! }],
   ] as [string, PosterSpec][])("%s exports a non-empty 1080×1920 PNG", (_, spec) => {
     const { png, width, height } = render(spec);
     expect([...png.subarray(0, 8)]).toEqual(PNG);
@@ -106,6 +110,31 @@ describe("poster layout", () => {
     const drawn = layout((ctx) => drawRunPoster(ctx, halfMarathon, { handle: "x", display_name: longLatinName }, { shareUrl: "https://coach.example.com/u/x" }));
     expect(drawn.some((d) => d.text.startsWith("Alexandria") && d.text.includes("…"))).toBe(true);
     expectNoCollisions(drawn);
+  });
+
+  it("keeps the quote and the badge clear of every number", () => {
+    const opts = { shareUrl: "https://coach.example.com/u/a-very-long-handle-x" };
+    for (const name of [longName, longLatinName]) {
+      const profile = { handle: "x", display_name: name };
+      const run = layout((ctx) => drawRunPoster(ctx, halfMarathon, profile, { ...opts, quote: runQuote(halfMarathon), badge: runBadge(halfMarathon)! }));
+      expect(run.some((d) => d.text === "半马达成")).toBe(true);
+      expect(run.some((d) => d.text === runQuote(halfMarathon))).toBe(true);
+      expectNoCollisions(run);
+      const d = { ...all, profile };
+      const yearDrawn = layout((ctx) => drawYearPoster(ctx, d, { ...opts, quote: yearQuote(d) }));
+      expect(yearDrawn.some((t) => t.text === yearQuote(d))).toBe(true);
+      expectNoCollisions(yearDrawn);
+    }
+  });
+
+  it("draws every auto-generated gallery poster without collisions", () => {
+    for (const c of galleryCards(all, null, "https://coach.example.com/u/demo")) {
+      const s = c.spec;
+      const drawn = layout((ctx) =>
+        s.kind === "year" ? drawYearPoster(ctx, s.dashboard, s) : drawRunPoster(ctx, s.run, s.profile, s),
+      );
+      expectNoCollisions(drawn);
+    }
   });
 
   it("keeps the year poster numbers apart with a long nickname", () => {

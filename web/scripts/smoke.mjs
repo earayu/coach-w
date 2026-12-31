@@ -1,9 +1,11 @@
 // Headless browser smoke test of the built site (run `npm run build` first).
 // Serves dist/ the way deploy/Caddyfile does (/u/*, /app/* → index.html; /web-assets/* → files)
 // with a fake API answering a synthetic 112-run dashboard, then checks, on a 390×844 phone and a
-// 1280×800 desktop: no console error, no uncaught exception, no horizontal overflow, the empty /
-// 404 / no-credential states, the fragment credentials being cleared, and that both posters
-// export a valid PNG. Screenshots go to artifacts/ (not committed).
+// 1280×800 desktop: no console error, no uncaught exception, no horizontal overflow, no overlapping
+// text in the story / poster / KPI blocks, the empty / 404 / no-credential states, the fragment
+// credentials being cleared, and that the poster gallery is already painted — three valid
+// 1080×1920 PNGs on the page without touching any "generate" button (COCH-34) — and repaints on a
+// year switch or a picked run. Screenshots go to artifacts/ (not committed).
 
 import { createServer } from "node:http";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
@@ -67,25 +69,69 @@ const failures = [];
 const results = [];
 const fail = (msg) => failures.push(msg);
 
-async function pngInfo(page) {
-  await page.waitForSelector("[data-testid=poster-img]", { timeout: 15000 });
-  return page.evaluate(async () => {
-    const img = document.querySelector("[data-testid=poster-img]");
+const posterImg = (kind) => `[data-testid=auto-poster][data-kind=${kind}] img[data-testid=poster-img]`;
+
+/** Wait (without clicking anything) until the gallery shows all its painted posters. */
+async function waitGallery(page, count = 3) {
+  await page.waitForFunction((n) => document.querySelectorAll("[data-testid=auto-poster] img[data-testid=poster-img]").length >= n, count, { timeout: 20000 });
+}
+
+async function pngInfo(page, selector) {
+  await page.waitForSelector(selector, { timeout: 20000 });
+  return page.evaluate(async (sel) => {
+    const img = document.querySelector(sel);
     const buf = new Uint8Array(await (await fetch(img.src)).arrayBuffer());
     const sig = [137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => buf[i] === b);
     const view = new DataView(buf.buffer);
     return { bytes: buf.length, sig, width: view.getUint32(16), height: view.getUint32(20) };
-  });
+  }, selector);
 }
 
-async function savePoster(page, name) {
-  const b64 = await page.evaluate(async () => {
-    const img = document.querySelector("[data-testid=poster-img]");
+/** Pairs of text runs whose boxes overlap, and text sticking out of the viewport. */
+async function textProblems(page, selector) {
+  return page.evaluate((sel) => {
+    const boxes = [];
+    for (const rootEl of document.querySelectorAll(sel)) {
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (!n.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        // glyph boxes are taller than a tight line box (line-height 1.05 on big numbers): use the line box
+        const lh = parseFloat(getComputedStyle(n.parentElement).lineHeight);
+        // text in a horizontal strip (the poster gallery) may scroll out of view on purpose
+        const clipped = !!n.parentElement.closest(".gallery");
+        for (const g of range.getClientRects()) {
+          if (!(g.width > 0 && g.height > 0)) continue;
+          const inset = Number.isFinite(lh) && g.height > lh ? (g.height - lh) / 2 : 0;
+          const r = { left: g.left, right: g.right, top: g.top + inset, bottom: g.bottom - inset };
+          boxes.push({ t: n.textContent.trim().slice(0, 24), r, clipped });
+        }
+      }
+    }
+    const out = [];
+    for (const b of boxes) if (!b.clipped && (b.r.right > window.innerWidth + 1 || b.r.left < -1)) out.push(`"${b.t}" outside the viewport`);
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i].r;
+        const b = boxes[j].r;
+        const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (w > 1 && h > 1) out.push(`"${boxes[i].t}" overlaps "${boxes[j].t}"`);
+      }
+    }
+    return out;
+  }, selector);
+}
+
+async function savePoster(page, selector, name) {
+  const b64 = await page.evaluate(async (sel) => {
+    const img = document.querySelector(sel);
     const buf = new Uint8Array(await (await fetch(img.src)).arrayBuffer());
     let s = "";
     for (const x of buf) s += String.fromCharCode(x);
     return btoa(s);
-  });
+  }, selector);
   await writeFile(join(out, name), Buffer.from(b64, "base64"));
 }
 
@@ -118,23 +164,60 @@ try {
       results.push({ viewport: vp.name, step: label, overflow: ov });
     };
 
-    await step("public page", async () => {
+    const checkText = async (label) => {
+      for (const p of await textProblems(page, ".story, .gallery-card, .kpis")) fail(`${vp.name} ${label}: ${p}`);
+    };
+    const checkPosters = async (label, kinds = ["year", "run", "peak"]) => {
+      for (const kind of kinds) {
+        const info = await pngInfo(page, posterImg(kind));
+        checkPng(`${vp.name} ${label} ${kind} poster`, info);
+        results.push({ viewport: vp.name, poster: `${label}/${kind}`, ...info });
+      }
+    };
+    const srcOf = (kind) => page.locator(posterImg(kind)).getAttribute("src");
+
+    await step("public page paints the posters with no click", async () => {
       await page.goto(`${base}/u/demo`);
       await page.waitForSelector(".hero .num");
-      await page.waitForTimeout(300);
-      await page.screenshot({ path: join(out, `${vp.name}-public.png`), fullPage: true });
       await page.screenshot({ path: join(out, `${vp.name}-public-first-screen.png`) });
+      await waitGallery(page);
+      if (await page.getByRole("button", { name: /生成/ }).count()) fail(`${vp.name}: a "generate" button is still on the page`);
+      const story = await page.locator(".story-headline").textContent();
+      if (!/个全马|全程马拉松|千公里|重塑自己/.test(story ?? "")) fail(`${vp.name}: no distance story (${story})`);
+      if ((await page.locator(".badges .badge").count()) < 2) fail(`${vp.name}: fewer than two highlight capsules`);
+      await checkPosters("all");
+      for (const kind of ["year", "run", "peak"]) await savePoster(page, posterImg(kind), `poster-auto-${kind}-${vp.name}.png`);
+      await checkText("public page");
+      await page.locator(".gallery-card").screenshot({ path: join(out, `${vp.name}-gallery.png`) });
+      await page.screenshot({ path: join(out, `${vp.name}-public.png`), fullPage: true });
     });
 
-    await step("year switch", async () => {
+    if (vp.isMobile) {
+      await step("swipe the gallery", async () => {
+        await page.locator(".gallery").evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+        await page.waitForFunction(() => document.querySelectorAll(".dot")[2]?.classList.contains("on"));
+        await page.locator(".gallery-card").screenshot({ path: join(out, `${vp.name}-gallery-swiped.png`) });
+      });
+    }
+
+    await step("year switch repaints the year poster", async () => {
+      const before = await srcOf("year");
       await page.getByRole("button", { name: "2025", exact: true }).click();
       await page.waitForFunction(() => new URL(location.href).searchParams.get("year") === "2025");
       await page.waitForSelector(".page:not(.is-loading)");
+      await page.waitForSelector(`${posterImg("year")}[alt^="2025"]`, { timeout: 20000 });
+      if ((await srcOf("year")) === before) fail(`${vp.name}: year poster not repainted after the switch`);
+      await waitGallery(page);
+      await checkPosters("2025");
+      await savePoster(page, posterImg("year"), `poster-year-${vp.name}.png`);
+      await checkText("year 2025");
     });
 
     await step("pick a run on the list", async () => {
       await page.locator(".run").first().click();
       await page.waitForSelector(".detail");
+      await page.waitForSelector(`[data-testid=auto-poster][data-kind=run] figcaption:text("选中的这一次")`);
+      await page.waitForSelector(posterImg("run"), { timeout: 20000 });
       await page.waitForTimeout(400);
       await page.locator(".map-card").screenshot({ path: join(out, `${vp.name}-map-selected.png`) });
     });
@@ -146,32 +229,22 @@ try {
       await page.mouse.wheel(0, -200).catch(() => {});
     });
 
-    await step("run poster", async () => {
-      await page.locator(".thumb").first().click();
-      const info = await pngInfo(page);
-      checkPng(`${vp.name} run poster`, info);
-      results.push({ viewport: vp.name, poster: "run", ...info });
-      await page.screenshot({ path: join(out, `${vp.name}-poster-run-modal.png`) });
-      await savePoster(page, `poster-run-${vp.name}.png`);
-      await page.getByRole("button", { name: "关闭" }).click();
-    });
-
-    await step("year poster", async () => {
-      await page.getByRole("button", { name: /分享海报/ }).click();
-      const info = await pngInfo(page);
-      checkPng(`${vp.name} year poster`, info);
-      results.push({ viewport: vp.name, poster: "year", ...info });
-      await savePoster(page, `poster-year-${vp.name}.png`);
-      await page.keyboard.press("Escape");
+    await step("route card swaps in its run poster", async () => {
+      const thumb = page.locator(".thumb").nth(1);
+      await thumb.click();
+      await page.waitForSelector(`[data-testid=auto-poster][data-kind=run] figcaption:text("选中的这一次")`);
+      await checkPosters("picked", ["run"]);
+      await savePoster(page, posterImg("run"), `poster-run-${vp.name}.png`);
+      await page.waitForTimeout(500);
+      await page.screenshot({ path: join(out, `${vp.name}-gallery-picked.png`) });
     });
 
     await step("all-time poster", async () => {
       await page.getByRole("button", { name: "全部", exact: true }).click();
       await page.waitForSelector(".page:not(.is-loading)");
-      await page.getByRole("button", { name: /分享海报/ }).click();
-      checkPng(`${vp.name} all-time poster`, await pngInfo(page));
-      await savePoster(page, `poster-all-${vp.name}.png`);
-      await page.keyboard.press("Escape");
+      await page.waitForSelector(`${posterImg("year")}[alt^="总计"]`, { timeout: 20000 });
+      checkPng(`${vp.name} all-time poster`, await pngInfo(page, posterImg("year")));
+      await savePoster(page, posterImg("year"), `poster-all-${vp.name}.png`);
     });
 
     await step("indoor filter", async () => {
@@ -211,9 +284,8 @@ try {
       }, [INVITE, ATHLETE]);
       await p4.goto(`${base}/app/dashboard`);
       await p4.waitForSelector(".hero .num");
-      await p4.getByRole("button", { name: /分享海报/ }).click();
-      await p4.waitForSelector("[data-testid=poster-img]", { timeout: 15000 });
-      await p4.getByRole("button", { name: "保存 / 分享图片" }).click();
+      await waitGallery(p4);
+      await p4.getByRole("button", { name: "一键分享 / 保存海报" }).click();
       await p4.waitForFunction(() => window.__shared.length === 1);
       const msg = await p4.evaluate(() => {
         const m = window.__shared[0];
@@ -224,6 +296,86 @@ try {
       }
       results.push({ viewport: vp.name, bridge: msg });
       await p4.close();
+    });
+
+    await step("app page paints injected boot data before the API answers", async () => {
+      const p5 = await context.newPage();
+      p5.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      p5.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
+      const held = [];
+      await p5.route("**/v1/me/dashboard**", (route) => void held.push(route)); // never answered during the check
+      await p5.addInitScript(([i, a, boot]) => {
+        window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a };
+        window.__COACHW_BOOT_DATA__ = boot;
+      }, [INVITE, ATHLETE, dashboardOf(runs, "all", { handle: "demo", display_name: "" })]);
+      await p5.goto(`${base}/app/dashboard`);
+      await p5.waitForSelector(".hero .num", { timeout: 3000 });
+      if (!held.length) fail(`${vp.name}: boot data check did not hold the API request`);
+      await waitGallery(p5);
+      await p5.unrouteAll({ behavior: "ignoreErrors" });
+      for (const r of held) await r.abort().catch(() => {});
+      await p5.close();
+    });
+
+    await step("app reopens from the local copy and switches years with the API held", async () => {
+      const p6 = await context.newPage();
+      p6.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      await p6.addInitScript(([i, a]) => (window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a }), [INVITE, ATHLETE]);
+      await p6.goto(`${base}/app/dashboard`);
+      await p6.waitForSelector(".hero .num");
+      // the other years are filled in the background
+      await p6.waitForFunction(() => Object.keys(localStorage).filter((k) => k.startsWith("coachw.dash.v1.")).length >= 3, null, { timeout: 15000 });
+      const held = [];
+      await p6.route("**/v1/me/dashboard**", (route) => void held.push(route));
+      await p6.reload();
+      await p6.waitForSelector(".hero .num", { timeout: 3000 });
+      // measured in the page: from the tap to the 2025 numbers on screen, with the API not answering
+      const ms = await p6.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            const chip = [...document.querySelectorAll(".chip")].find((c) => c.textContent === "2025");
+            const t0 = performance.now();
+            const done = () => document.querySelector(".chip.on")?.textContent === "2025" && !document.querySelector(".page.is-loading") && /2025/.test(document.querySelector(".story-sub")?.textContent ?? "");
+            const obs = new MutationObserver(() => done() && (obs.disconnect(), resolve(Math.round(performance.now() - t0))));
+            obs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+            setTimeout(() => reject(new Error("2025 not shown from the local copy within 3 s")), 3000);
+            chip.click();
+          }),
+      );
+      results.push({ viewport: vp.name, cachedYearSwitchMs: ms, heldRequests: held.length });
+      if (ms > 300) fail(`${vp.name}: cached year switch took ${ms} ms`);
+      if (!held.length) fail(`${vp.name}: cached reopen did not hold the API request`);
+      await p6.screenshot({ path: join(out, `${vp.name}-app-cached-2025.png`) });
+      await p6.unrouteAll({ behavior: "ignoreErrors" });
+      for (const r of held) await r.abort().catch(() => {});
+      await p6.close();
+    });
+
+    await step("app page feels native: no zoom, no selection", async () => {
+      const p7 = await context.newPage();
+      await p7.addInitScript(([i, a]) => (window.__COACHW_AUTH__ = { inviteCode: i, athleteId: a }), [INVITE, ATHLETE]);
+      await p7.goto(`${base}/app/dashboard`);
+      await p7.waitForSelector(".hero .num");
+      const shell = await p7.evaluate(() => {
+        const cs = getComputedStyle(document.documentElement);
+        return {
+          inApp: document.documentElement.classList.contains("in-app"),
+          touch: cs.touchAction,
+          select: cs.userSelect || cs.webkitUserSelect,
+          viewport: document.querySelector("meta[name=viewport]")?.content ?? "",
+        };
+      });
+      if (!shell.inApp || shell.touch !== "pan-x pan-y" || shell.select !== "none") fail(`${vp.name}: app page not locked ${JSON.stringify(shell)}`);
+      for (const part of ["maximum-scale=1.0", "user-scalable=no", "viewport-fit=cover"]) if (!shell.viewport.includes(part)) fail(`${vp.name}: viewport lacks ${part}`);
+      const pub = await p7.evaluate(async (b) => {
+        const w = window.open(`${b}/u/demo`);
+        await new Promise((r) => setTimeout(r, 800));
+        const r = w ? w.document.documentElement.classList.contains("in-app") : null;
+        w?.close();
+        return r;
+      }, base);
+      if (pub) fail(`${vp.name}: the public page got the in-app lock`);
+      await p7.close();
     });
 
     await step("app page without credentials", async () => {
@@ -246,7 +398,9 @@ try {
 
     await step("empty dashboard", async () => {
       await page.goto(`${base}/u/empty`);
-      await page.getByText("还没有跑步记录").waitFor();
+      await page.getByText("你的第一条荧光轨迹正在路上").waitFor();
+      if (await page.locator("[data-testid=auto-poster]").count()) fail(`${vp.name}: posters on an empty page`);
+      await page.screenshot({ path: join(out, `${vp.name}-empty.png`) });
     });
 
     await context.close();
@@ -259,6 +413,7 @@ try {
 if (leaks.length) fail(`credentials in a query string: ${leaks.join(", ")}`);
 await writeFile(join(out, "smoke.json"), JSON.stringify({ results, failures }, null, 2));
 for (const r of results) if (r.poster) console.log(`  ${r.viewport} ${r.poster} poster: ${r.width}×${r.height}, ${r.bytes} bytes`);
+for (const r of results) if (r.cachedYearSwitchMs !== undefined) console.log(`  ${r.viewport} cached year switch with the API held: ${r.cachedYearSwitchMs} ms`);
 if (failures.length) {
   console.error(`smoke: ${failures.length} failure(s)`);
   for (const f of failures) console.error(`  - ${f}`);

@@ -139,6 +139,36 @@ function owner(profile: Profile): string {
 
 export interface PosterOptions {
   shareUrl?: string;
+  /** One warm line from lib/story.ts, drawn above the footer. */
+  quote?: string;
+  /** A milestone badge for a single run ("半马达成"), drawn right of the title. */
+  badge?: string;
+}
+
+/** The poster's one-line quote: a short lime bar, then the line, cut to the content width. */
+function quoteLine(ctx: Ctx, quote: string | undefined, y: number): void {
+  if (!quote) return;
+  ctx.fillStyle = COLORS.lime;
+  ctx.fillRect(24, y - 10, 3, 12);
+  font(ctx, 600, 12);
+  text(ctx, quote, 34, y, "rgba(243, 247, 250, 0.86)", "left", CONTENT_W - 10);
+}
+
+/** A rounded lime pill right-aligned at `right`, returning its left edge. */
+function badgePill(ctx: Ctx, label: string, right: number, y: number): number {
+  font(ctx, 700, 10);
+  const w = Math.min(ctx.measureText(label).width + 16, 140);
+  const x = right - w;
+  ctx.save();
+  roundRectPath(ctx, x, y - 13, w, 18, 9);
+  ctx.fillStyle = "rgba(198, 255, 61, 0.14)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(198, 255, 61, 0.55)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+  text(ctx, label, x + w / 2, y, COLORS.lime, "center", w - 12);
+  return x;
 }
 
 export function drawYearPoster(ctx: Ctx, d: Dashboard, opts: PosterOptions = {}): void {
@@ -154,7 +184,7 @@ export function drawYearPoster(ctx: Ctx, d: Dashboard, opts: PosterOptions = {})
 
   // routes of the main area
   const areas = areasOf(routesOf(d.runs));
-  const mapRect = { x: 24, y: 108, w: PAGE_W - 48, h: 236, pad: 18 };
+  const mapRect = { x: 24, y: 108, w: PAGE_W - 48, h: 212, pad: 18 };
   ctx.save();
   roundRectPath(ctx, mapRect.x, mapRect.y, mapRect.w, mapRect.h, 14);
   ctx.fillStyle = "rgba(13, 18, 25, 0.85)";
@@ -175,18 +205,19 @@ export function drawYearPoster(ctx: Ctx, d: Dashboard, opts: PosterOptions = {})
   const s = d.summary;
   font(ctx, 900, 64);
   const km = formatTotalKm(s.total_distance_km);
-  text(ctx, km, 22, 418, COLORS.lime, "left", CONTENT_W - 40);
+  text(ctx, km, 22, 392, COLORS.lime, "left", CONTENT_W - 40);
   const kmW = ctx.measureText(km).width;
   font(ctx, 800, 16);
-  text(ctx, "KM", 22 + kmW + 6, 418, COLORS.text);
+  text(ctx, "KM", 22 + kmW + 6, 392, COLORS.text);
 
   const col = CONTENT_W / 3;
-  stat(ctx, 24, 456, String(s.run_count), "跑步次数", "次", col);
-  stat(ctx, 24 + col, 456, formatHours(s.total_duration_s), "总时长", "h", col);
-  stat(ctx, 24 + col * 2, 456, formatPace(s.avg_pace_s_per_km), "平均配速", "/km", col);
-  stat(ctx, 24, 500, String(s.active_days), "活跃天数", "天", col);
-  stat(ctx, 24 + col, 500, formatHeartRate(s.avg_heart_rate), "平均心率", "bpm", col);
-  stat(ctx, 24 + col * 2, 500, s.longest_run ? (s.longest_run.distance_m / 1000).toFixed(1) : "--", "最长单次", "km", col);
+  stat(ctx, 24, 428, String(s.run_count), "跑步次数", "次", col);
+  stat(ctx, 24 + col, 428, formatHours(s.total_duration_s), "总时长", "h", col);
+  stat(ctx, 24 + col * 2, 428, formatPace(s.avg_pace_s_per_km), "平均配速", "/km", col);
+  stat(ctx, 24, 472, String(s.active_days), "活跃天数", "天", col);
+  stat(ctx, 24 + col, 472, formatHeartRate(s.avg_heart_rate), "平均心率", "bpm", col);
+  stat(ctx, 24 + col * 2, 472, s.longest_run ? (s.longest_run.distance_m / 1000).toFixed(1) : "--", "最长单次", "km", col);
+  quoteLine(ctx, opts.quote, 516);
 
   // heatmap for a year, monthly bars for all time
   const top = 536;
@@ -221,14 +252,15 @@ export function drawRunPoster(ctx: Ctx, run: Run, profile: Profile, opts: Poster
   font(ctx, 600, 11);
   text(ctx, formatDate(run.local_date), PAGE_W - 24, 40, COLORS.muted, "right");
 
+  const titleRight = opts.badge ? badgePill(ctx, opts.badge, PAGE_W - 24, 76) - 8 : PAGE_W - 24;
   font(ctx, 700, 15);
-  text(ctx, runTitle(run.start_local, run.is_indoor), 24, 76, COLORS.text);
+  text(ctx, runTitle(run.start_local, run.is_indoor), 24, 76, COLORS.text, "left", titleRight - 24);
   font(ctx, 500, 11);
   const weekday = ` · ${formatWeekday(run.local_date)}`;
   const nameW = CONTENT_W - ctx.measureText(weekday).width;
   text(ctx, ellipsize(ctx, owner(profile), nameW) + weekday, 24, 94, COLORS.muted, "left", CONTENT_W);
 
-  const rect = { x: 24, y: 108, w: CONTENT_W, h: 272, pad: 30 };
+  const rect = { x: 24, y: 108, w: CONTENT_W, h: 248, pad: 30 };
   const routes = routesOf([run]);
   if (routes.length) {
     drawRoutesInRect(ctx, routes, routes[0].box, rect, {
@@ -261,23 +293,24 @@ export function drawRunPoster(ctx: Ctx, run: Run, profile: Profile, opts: Poster
 
   font(ctx, 900, 72);
   const km = (run.distance_m / 1000).toFixed(2);
-  text(ctx, km, 22, 456, COLORS.lime);
+  text(ctx, km, 22, 432, COLORS.lime);
   const kmW = ctx.measureText(km).width;
   font(ctx, 800, 16);
-  text(ctx, "KM", 22 + kmW + 6, 456, COLORS.text);
+  text(ctx, "KM", 22 + kmW + 6, 432, COLORS.text);
 
   // 2×2: a 7-character H:MM:SS needs more than a quarter of the page (COCH-27 review)
   const col = CONTENT_W / 2;
-  stat(ctx, 24, 502, formatPace(run.avg_pace_s_per_km), "配速", "/km", col, 22);
-  stat(ctx, 24 + col, 502, formatDuration(run.duration_s), "时长", "", col, 22);
-  stat(ctx, 24, 548, formatHeartRate(run.avg_heart_rate), "平均心率", "bpm", col, 22);
-  stat(ctx, 24 + col, 548, formatElevation(run.elevation_gain_m), "爬升", "m", col, 22);
+  stat(ctx, 24, 476, formatPace(run.avg_pace_s_per_km), "配速", "/km", col, 22);
+  stat(ctx, 24 + col, 476, formatDuration(run.duration_s), "时长", "", col, 22);
+  stat(ctx, 24, 520, formatHeartRate(run.avg_heart_rate), "平均心率", "bpm", col, 22);
+  stat(ctx, 24 + col, 520, formatElevation(run.elevation_gain_m), "爬升", "m", col, 22);
+  quoteLine(ctx, opts.quote, 566);
   footer(ctx, opts.shareUrl);
 }
 
 export type PosterSpec =
-  | { kind: "year"; dashboard: Dashboard; shareUrl?: string }
-  | { kind: "run"; run: Run; profile: Profile; shareUrl?: string };
+  | ({ kind: "year"; dashboard: Dashboard } & PosterOptions)
+  | ({ kind: "run"; run: Run; profile: Profile } & PosterOptions);
 
 export interface CanvasLike {
   width: number;
@@ -291,8 +324,9 @@ export function paintPoster<C extends CanvasLike>(canvas: C, spec: PosterSpec, s
   canvas.height = PAGE_H * scale;
   const ctx = canvas.getContext("2d") as Ctx;
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  if (spec.kind === "year") drawYearPoster(ctx, spec.dashboard, { shareUrl: spec.shareUrl });
-  else drawRunPoster(ctx, spec.run, spec.profile, { shareUrl: spec.shareUrl });
+  const opts: PosterOptions = { shareUrl: spec.shareUrl, quote: spec.quote, badge: spec.badge };
+  if (spec.kind === "year") drawYearPoster(ctx, spec.dashboard, opts);
+  else drawRunPoster(ctx, spec.run, spec.profile, opts);
   return canvas;
 }
 
