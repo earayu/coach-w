@@ -109,6 +109,16 @@ extension MetricsFrame {
         return frame
     }
 
+    /// The frame as it goes to the cloud voice coach (COCH-54): the training metrics the consent
+    /// sheet names, without the exact position. Altitude stays (the coach reads climbing from
+    /// it); the phone keeps the full fix for the route map and nearby places.
+    public func withoutCoordinates() -> MetricsFrame {
+        var frame = self
+        frame.lat = nil
+        frame.lon = nil
+        return frame
+    }
+
     public func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

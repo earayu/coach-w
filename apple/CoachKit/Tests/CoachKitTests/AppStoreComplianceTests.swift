@@ -50,12 +50,21 @@ private func text(_ path: String) throws -> String {
 /// account forgets the answer.
 @Test func aiVoiceConsentIsWiredEverywhere() throws {
     let voice = try text("iOS/Voice/VoiceSession.swift")
-    #expect(voice.contains("AIConsentRecord.isGranted"), "VoiceSession.start must refuse without consent")
+    let content = try text("iOS/ContentView.swift")
+    #expect(voice.contains("VoiceAccountBinding.mayStart"), "VoiceSession.start must refuse without consent")
+    // every later step rechecks the account that started the session (COCH-54 review)
+    for step in ["\"token request\"", "\"token result\"", "\"room connection\"", "\"microphone\"",
+                 "\"offline recording\"", "\"microphone retry\""] {
+        #expect(voice.contains("stillAllowed(\(step))"), "VoiceSession does not recheck before \(step)")
+    }
+    #expect(voice.contains("frame.withoutCoordinates().encoded()"), "coach.metrics must not carry lat/lon")
+    let app = try text("iOS/CoachWApp.swift")
+    #expect(app.contains("watch.canStartWatch") && app.contains("offline.discard(releaseEngine: true)"))
+    #expect(content.contains("watch.canStartWatch"))
     let sheet = try text("iOS/Settings/AIConsentSheet.swift")
     for needle in ["LegalLinks.privacyPolicy", "AIConsentCopy.agree", "AIConsentCopy.decline", "ScrollView"] {
         #expect(sheet.contains(needle), "consent sheet lacks \(needle)")
     }
-    let content = try text("iOS/ContentView.swift")
     #expect(content.contains("AIConsentRecord.gate("))
     #expect(occurrences(of: "voice.start(", in: content) == 1, "ContentView must start the voice through the consent gate")
     let settings = try text("iOS/Settings/SettingsView.swift")
@@ -64,6 +73,10 @@ private func text(_ path: String) throws -> String {
     }
     let account = try text("iOS/Account/AccountService.swift")
     #expect(account.contains("AIConsentRecord.revoke(accountKey)"), "deleting the account must forget the consent")
+    #expect(occurrences(of: "VoiceSession.shared.stop(discardOfflineSpeech: true)", in: account) == 2,
+            "sign-out / deletion / binding Apple must stop the voice session")
+    #expect(try text("iOS/RootTabView.swift").contains("voice.stop(discardOfflineSpeech: true)"))
+    #expect(settings.contains("voice.stop(discardOfflineSpeech: true)"))
 }
 
 // MARK: Info.plist

@@ -69,6 +69,37 @@ public enum AIVoiceGate: Equatable, Sendable {
     }
 }
 
+/// Binds a voice session to the account that started it (COCH-54 review). Consent was given by
+/// one account; a sign-out, account deletion, binding Apple to an invite account or switching
+/// accounts must end that session, and no token request, room connection, microphone or offline
+/// recording may happen for anyone else afterwards, retries included.
+///
+/// Pure state: `VoiceSession` asks `allows` before each of those steps and stops when it says no.
+public struct VoiceAccountBinding: Equatable, Sendable {
+    /// The account the current session was started for; nil when no session is running.
+    public private(set) var startedAccountKey: String?
+
+    public init() {}
+
+    /// Whether a new session may start for the account signed in now.
+    public static func mayStart(isConfigured: Bool, accountKey: String, consents: AIConsentStore) -> Bool {
+        isConfigured && consents.isGranted(accountKey)
+    }
+
+    /// A session starts for this account.
+    public mutating func begin(accountKey: String) { startedAccountKey = accountKey }
+
+    /// The session is over.
+    public mutating func end() { startedAccountKey = nil }
+
+    /// Whether the running session may take its next step (token, room, microphone, offline
+    /// recording): the same account is still signed in and still agrees.
+    public func allows(isConfigured: Bool, accountKey: String, consents: AIConsentStore) -> Bool {
+        guard let startedAccountKey else { return false }
+        return isConfigured && accountKey == startedAccountKey && consents.isGranted(startedAccountKey)
+    }
+}
+
 /// The consent sheet's and Settings' words, kept here so they are checked with the rest of the
 /// release copy: no model or vendor name, nothing about test builds.
 public enum AIConsentCopy {

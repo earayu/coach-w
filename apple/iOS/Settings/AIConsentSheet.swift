@@ -21,6 +21,9 @@ enum AIConsentRecord {
         diag("consent", "ai voice consent revoked")
     }
 
+    /// Every account's answer, for checks that compare accounts (`VoiceAccountBinding`).
+    static func store() -> AIConsentStore { load() }
+
     static func gate(wantsVoice: Bool, settings: AppSettings) -> AIVoiceGate {
         AIVoiceGate.decide(
             wantsVoice: wantsVoice,

@@ -98,3 +98,79 @@ private let bob = "https://coach.apemind.ai|account:bob"
     for needle in ["免费", "跑步数据", "轨迹地图", "分享海报"] { #expect(AIConsentCopy.free.contains(needle)) }
     #expect(AIConsentCopy.all.allSatisfy { !$0.isEmpty })
 }
+
+// MARK: A voice session belongs to the account that started it (COCH-54 review)
+
+private func granted(_ keys: String...) -> AIConsentStore {
+    var store = AIConsentStore()
+    for key in keys { store.grant(key) }
+    return store
+}
+
+@Test func voiceStartsOnlyForAConfiguredAccountThatAgreed() {
+    #expect(VoiceAccountBinding.mayStart(isConfigured: true, accountKey: alice, consents: granted(alice)))
+    #expect(!VoiceAccountBinding.mayStart(isConfigured: true, accountKey: bob, consents: granted(alice)))
+    #expect(!VoiceAccountBinding.mayStart(isConfigured: false, accountKey: alice, consents: granted(alice)))
+}
+
+@Test func noSessionAllowsNothing() {
+    #expect(!VoiceAccountBinding().allows(isConfigured: true, accountKey: alice, consents: granted(alice)))
+}
+
+@Test func theSameAccountKeepsItsSession() {
+    var binding = VoiceAccountBinding()
+    binding.begin(accountKey: alice)
+    #expect(binding.startedAccountKey == alice)
+    #expect(binding.allows(isConfigured: true, accountKey: alice, consents: granted(alice)))
+}
+
+@Test func switchingAccountsRefusesTheRetry() {
+    var binding = VoiceAccountBinding()
+    binding.begin(accountKey: alice)
+    // another account signed in meanwhile, even one that agreed itself
+    #expect(!binding.allows(isConfigured: true, accountKey: bob, consents: granted(alice, bob)))
+    // an invite account bound to Apple is another key
+    var invite = VoiceAccountBinding()
+    let inviteKey = "https://coach.apemind.ai|invite:code"
+    invite.begin(accountKey: inviteKey)
+    #expect(!invite.allows(isConfigured: true, accountKey: alice, consents: granted(inviteKey, alice)))
+}
+
+@Test func signingOutRefusesTheRetry() {
+    var binding = VoiceAccountBinding()
+    binding.begin(accountKey: alice)
+    #expect(!binding.allows(isConfigured: false, accountKey: "https://coach.apemind.ai|invite:", consents: granted(alice)))
+}
+
+@Test func deletingTheAccountOrRevokingRefusesTheRetry() {
+    var binding = VoiceAccountBinding()
+    binding.begin(accountKey: alice)
+    var consents = granted(alice)
+    consents.revoke(alice)  // what deleteAccount and Settings do
+    #expect(!binding.allows(isConfigured: true, accountKey: alice, consents: consents))
+}
+
+@Test func anEndedSessionAllowsNothing() {
+    var binding = VoiceAccountBinding()
+    binding.begin(accountKey: alice)
+    binding.end()
+    #expect(binding.startedAccountKey == nil)
+    #expect(!binding.allows(isConfigured: true, accountKey: alice, consents: granted(alice)))
+}
+
+// MARK: No exact position goes to the voice coach (COCH-54 review)
+
+@Test func voiceFramesCarryNoCoordinates() throws {
+    let frame = MetricsFrame(
+        seq: 7, ts: 1_700_000_000_000, activity: "running", state: .running, elapsedS: 600,
+        hrBpm: 152, distanceM: 2100, speedMps: 3.2, lat: 31.2304, lon: 121.4737, altM: 42
+    )
+    let stripped = frame.withoutCoordinates()
+    #expect(stripped.lat == nil && stripped.lon == nil)
+    #expect(stripped.altM == 42 && stripped.hrBpm == 152 && stripped.distanceM == 2100 && stripped.speedMps == 3.2)
+    let json = try #require(String(data: stripped.encoded(), encoding: .utf8))
+    #expect(!json.contains("\"lat\"") && !json.contains("\"lon\""))
+    for key in ["\"alt_m\"", "\"hr_bpm\"", "\"distance_m\"", "\"speed_mps\""] { #expect(json.contains(key), "missing \(key)") }
+    // the phone's own copy keeps the fix
+    #expect(frame.lat == 31.2304 && frame.lon == 121.4737)
+}

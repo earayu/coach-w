@@ -61,6 +61,11 @@ struct RootTabView: View {
         }
         .onChange(of: accountKey) { old, _ in
             lastAccountKey = lastAccountKey ?? old
+            // another account (or none): the voice session belonged to the old one (COCH-54)
+            if voice.isActive {
+                diag("voice", "account changed during a voice session: stopping the coach")
+                Task { await voice.stop(discardOfflineSpeech: true) }
+            }
         }
         .task(id: accountKey) {
             // the debug invite code changes with every keystroke in Settings: settle first

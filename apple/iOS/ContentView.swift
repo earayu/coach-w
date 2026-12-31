@@ -109,7 +109,6 @@ struct ContentView: View {
                 return
             }
             #endif
-            watch.activate()
             if settings.autoConnect, AIConsentRecord.gate(wantsVoice: settings.isConfigured, settings: settings) == .proceed {
                 await connectVoice()
             }
@@ -200,7 +199,7 @@ struct ContentView: View {
                 if withVoice { await connectVoice() }
                 // an iPhone without a watch (an App Store reviewer's) keeps the coach on the line
                 // and says recording needs the watch, instead of failing to launch a missing app
-                guard !watch.isKnownUnpaired else {
+                guard watch.canStartWatch else {
                     diag("phone", "start run without a paired apple watch: voice only")
                     return
                 }

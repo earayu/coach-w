@@ -136,6 +136,14 @@ final class VoiceSession: NSObject {
     @ObservationIgnored private var room: Room?
     @ObservationIgnored private var roomGeneration: Int?
     @ObservationIgnored private var settings: AppSettings?
+    /// The account this session was started for (COCH-54): every later step checks it is still
+    /// the one signed in and still agrees.
+    @ObservationIgnored private var binding = VoiceAccountBinding()
+    /// While `stop(discardOfflineSpeech: true)` runs: `onStopped` throws away what was recorded
+    /// offline instead of transcribing it (consent revoked, account gone or switched).
+    @ObservationIgnored private(set) var stopDiscardsOfflineSpeech = false
+    /// LiveKit's local recording was started for offline capture and not stopped yet.
+    @ObservationIgnored private var offlineRecordingStarted = false
     @ObservationIgnored private var pendingGrant: (generation: Int, grant: SessionGrant)?
     /// Frames are published one after another, in the order they arrived (M3 trend windows).
     @ObservationIgnored private var sendTail: Task<Void, Never>?
@@ -154,10 +162,13 @@ final class VoiceSession: NSObject {
         }
         // Guideline 5.1.2(i) (COCH-54): no network and no microphone before this account agreed,
         // whoever asked (a tap, a workout started on the watch, a rejoin after the session cap)
-        guard AIConsentRecord.isGranted(settings.accountKey) else {
+        guard VoiceAccountBinding.mayStart(
+            isConfigured: settings.isConfigured, accountKey: settings.accountKey, consents: AIConsentRecord.store()
+        ) else {
             diag("voice", "start refused: this account has not agreed to AI voice coaching")
             return
         }
+        binding.begin(accountKey: settings.accountKey)
         micMeter.reset { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.recoverSilentMicrophone()
@@ -173,14 +184,36 @@ final class VoiceSession: NSObject {
         dispatch(.start)
     }
 
-    func stop() async {
-        diag("voice", "stop requested")
-        stopOfflineAudioCapture(releaseEngine: false)
+    /// `discardOfflineSpeech`: consent revoked, or the account signed out, deleted or switched.
+    /// The local recording engine is released and what was said offline is thrown away, never
+    /// transcribed.
+    func stop(discardOfflineSpeech: Bool = false) async {
+        diag("voice", "stop requested\(discardOfflineSpeech ? ", discarding offline speech" : "")")
+        stopOfflineAudioCapture(releaseEngine: discardOfflineSpeech)
         let roomToClose = self.room
+        binding.end()
+        stopDiscardsOfflineSpeech = discardOfflineSpeech
         dispatch(.stop)
+        stopDiscardsOfflineSpeech = false
         await disconnectTask?.value
         await roomToClose?.disconnect()
         await releaseAudioPreparation()
+    }
+
+    /// Whether the session may take its next step (`step` for the log). When the account that
+    /// started it is gone, switched or no longer agrees, the session stops at once and nothing
+    /// more is requested, connected or recorded.
+    private func stillAllowed(_ step: String) -> Bool {
+        if let settings, binding.allows(
+            isConfigured: settings.isConfigured, accountKey: settings.accountKey, consents: AIConsentRecord.store()
+        ) {
+            return true
+        }
+        diag("voice", "\(step) refused: the account that started the session is gone or no longer agrees")
+        if isActive {
+            Task { await self.stop(discardOfflineSpeech: true) }
+        }
+        return false
     }
 
     /// Keeps LiveKit's audio engine initialized in muted `.playAndRecord` mode across room swaps
@@ -211,12 +244,14 @@ final class VoiceSession: NSObject {
     func startOfflineAudioCapture(_ sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) async -> Bool {
         await disconnectTask?.value
         guard status == .offline || status == .reconnecting else { return false }
+        guard stillAllowed("offline recording") else { return false }
         stopOfflineAudioCapture(releaseEngine: false)
         let tap = OfflineAudioTap(sink: sink)
         AudioManager.shared.add(localAudioRenderer: tap)
         do {
             try AudioManager.shared.startLocalRecording()
             offlineAudioTap = tap
+            offlineRecordingStarted = true
             return true
         } catch {
             AudioManager.shared.remove(localAudioRenderer: tap)
@@ -225,11 +260,15 @@ final class VoiceSession: NSObject {
         }
     }
 
+    /// The engine is released whenever asked and local recording was started, even when the tap
+    /// already went (a stop that kept the engine, then the final release).
     func stopOfflineAudioCapture(releaseEngine: Bool) {
-        guard let tap = offlineAudioTap else { return }
-        offlineAudioTap = nil
-        AudioManager.shared.remove(localAudioRenderer: tap)
-        if releaseEngine {
+        if let tap = offlineAudioTap {
+            offlineAudioTap = nil
+            AudioManager.shared.remove(localAudioRenderer: tap)
+        }
+        if releaseEngine, offlineRecordingStarted {
+            offlineRecordingStarted = false
             try? AudioManager.shared.stopLocalRecording()
         }
     }
@@ -237,6 +276,7 @@ final class VoiceSession: NSObject {
     func toggleMute() async {
         guard status == .connected, let room, let gen = roomGeneration else { return }
         let targetMuted = !isMuted
+        if !targetMuted, !stillAllowed("unmute") { return }
         do {
             try await room.localParticipant.setMicrophone(enabled: !targetMuted)
             dispatch(.muteChanged(generation: gen, isMuted: targetMuted))
@@ -248,7 +288,8 @@ final class VoiceSession: NSObject {
     /// Forwards metrics frames to the coach agent on the `coach.metrics` topic (spec 6.4), in order.
     func send(_ frames: [MetricsFrame]) {
         guard status == .connected, let room else { return }
-        let payloads = frames.compactMap { frame in (try? frame.encoded()).map { (frame.seq, $0) } }
+        // the consent sheet names pace, heart rate and distance, not where the runner is (COCH-54)
+        let payloads = frames.compactMap { frame in (try? frame.withoutCoordinates().encoded()).map { (frame.seq, $0) } }
         guard !payloads.isEmpty else { return }
         let previous = sendTail
         sendTail = Task { [weak self] in
@@ -322,6 +363,7 @@ final class VoiceSession: NSObject {
         case .notifyLinkLost:
             onLinkLost?()
         case .notifyStopped:
+            binding.end()
             if case .failed(.error) = machine.phase {
                 Task { await self.releaseAudioPreparation() }
             }
@@ -332,7 +374,7 @@ final class VoiceSession: NSObject {
     // MARK: - Connecting
 
     private func requestToken(generation gen: Int) {
-        guard let settings else { return }
+        guard let settings, stillAllowed("token request") else { return }
         let cueWriter = settings.cueWriter
         let voiceProvider = settings.voiceProvider
         connectTask?.cancel()
@@ -345,6 +387,7 @@ final class VoiceSession: NSObject {
                 )
                 guard let self, !Task.isCancelled else { return }
                 if self.machine.generation == gen {
+                    guard self.stillAllowed("token result") else { return }
                     self.pendingGrant = (gen, grant)
                     self.dispatch(.tokenSucceeded(generation: gen))
                 }
@@ -361,6 +404,10 @@ final class VoiceSession: NSObject {
 
     private func connectRoom(generation gen: Int, micEnabled: Bool) {
         guard let pending = pendingGrant, pending.generation == gen else { return }
+        guard stillAllowed("room connection") else {
+            pendingGrant = nil
+            return
+        }
         pendingGrant = nil
         let grant = pending.grant
         let room = Room(delegate: self)
@@ -381,6 +428,10 @@ final class VoiceSession: NSObject {
                 await self.answerStart(in: room)
                 await self.answerControl(in: room)
                 await self.answerHistory(in: room)
+                guard self.machine.generation == gen, self.stillAllowed("microphone") else {
+                    await room.disconnect()
+                    return
+                }
                 if micEnabled { self.onWillEnableMicrophone?() }
                 do {
                     try await room.localParticipant.setMicrophone(enabled: micEnabled)
@@ -611,7 +662,7 @@ final class VoiceSession: NSObject {
     /// One-shot microphone reset when connected and unmuted, yet LiveKit captures pure digital
     /// silence (0.0000 peak) for several seconds (COCH-12 / iOS AVAudioSession stale mute).
     private func recoverSilentMicrophone() async {
-        guard status == .connected, !isMuted, let room else { return }
+        guard status == .connected, !isMuted, let room, stillAllowed("microphone reset") else { return }
         diag("voice", "digital silence detected while unmuted; resetting microphone")
         MicMeter.logAudioState("before mic reset")
         do {
@@ -633,6 +684,7 @@ final class VoiceSession: NSObject {
                 try? await Task.sleep(for: Self.microphoneRetry)
                 guard let self, self.isCurrent(id), self.machine.generation == gen else { return }
                 guard !self.isMuted else { continue }
+                guard self.stillAllowed("microphone retry") else { return }
                 do {
                     self.onWillEnableMicrophone?()
                     try await room.localParticipant.setMicrophone(enabled: true)

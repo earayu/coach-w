@@ -19,6 +19,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         diag("phone", "app launched, build \(build)")
         let mirror = MirrorReceiver.shared, voice = VoiceSession.shared, recorder = WorkoutRecorder.shared
         let settings = AppSettings.shared
+        // known before the first tap on 「开始跑步」, so an iPhone without a watch never tries to
+        // launch one (COCH-54)
+        let watch = WatchPairing.shared
+        watch.activate()
         mirror.install()
         // read the cached dashboard and refresh it in the background before the first frame
         // asks for it (COCH-35)
@@ -78,6 +82,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             guard let activity = WorkoutActivity(rawValue: wire) else { return #"{"ok":false,"reason":"unknown activity"}"# }
             if mirror.isActive { return #"{"ok":false,"reason":"a workout is already running"}"# }
             if mirror.isStartingWatch { return #"{"ok":true,"status":"already waking the watch"}"# }
+            guard watch.canStartWatch else {
+                diag("phone", "coach asked to start \(wire) without a paired apple watch")
+                return WatchPairing.noWatchToolReply
+            }
             diag("phone", "coach asked to start \(wire) on the watch")
             Task { await mirror.startOnWatch(activity) }
             return #"{"ok":true,"status":"waking the watch"}"#
@@ -132,6 +140,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             self?.presence.coachConnected(at: .now)
         }
         voice.onStopped = { [weak self] in
+            // consent revoked, or the account went: nothing recorded offline is kept or transcribed
+            if voice.stopDiscardsOfflineSpeech {
+                offline.discard(releaseEngine: true)
+                self?.presence.coachStopped()
+                return
+            }
             guard let self else {
                 keepOfflineSpeech(false, true)
                 return

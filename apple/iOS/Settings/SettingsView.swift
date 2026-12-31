@@ -220,9 +220,13 @@ struct SettingsView: View {
     private func revokeConsent() {
         AIConsentRecord.revoke(settings.accountKey)
         refreshConsent()
-        guard voice.isActive else { return }
+        guard voice.isActive else {
+            // nothing said offline before the revoke is transcribed later
+            OfflineVoiceRecorder.shared.discard(releaseEngine: true)
+            return
+        }
         diag("phone-ui", "ai voice consent revoked during a voice session: stopping the coach")
-        Task { await voice.stop() }
+        Task { await voice.stop(discardOfflineSpeech: true) }
     }
 
     // MARK: Membership
