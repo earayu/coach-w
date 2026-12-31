@@ -1,7 +1,9 @@
-"""Daily voice-minute ledger, in memory (docs/spec.md 3.1).
+"""Daily voice-minute ledger (docs/spec.md 3.1).
 
-A process restart forgets today's usage. Accepted while there are a handful of users; moves to
-the account database when sign-up opens.
+Settled time is kept in PostgreSQL (`voice_usage_daily`, COCH-45): the API restores today's
+totals when it starts and hands every settlement to `on_settle`, so a restart or a deploy no
+longer resets anyone's day. Reservations and live sessions stay in memory: they are only promises
+until LiveKit says how long the athlete actually stayed.
 
 Each issued token reserves its session cap until the athlete actually leaves, so parallel tokens
 cannot overspend. LiveKit webhooks settle reservations to the real time spent in the room; a token
@@ -16,6 +18,7 @@ Each room reservation follows an explicit five-state lifecycle:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -44,6 +47,8 @@ class _Session:
     """Connections in the room: a rejoin can arrive before LiveKit lets go of the dropped one."""
     superseded: bool = False
     """The same athlete asked for a newer session: the phone holds one voice session at a time."""
+    persisted_s: float = 0.0
+    """The part of `used_s` already handed to `on_settle` (and counted in the restored base)."""
 
     def counted_s(self, now: float) -> float:
         match self.state:
@@ -109,10 +114,32 @@ class _Session:
         self.state = SessionState.CLOSED
 
 
+Settle = Callable[[str, date, float], None]
+"""(quota key, day, seconds to add): called on the event loop, must not block."""
+
+
 class MinuteLedger:
-    def __init__(self, tz: ZoneInfo) -> None:
+    def __init__(self, tz: ZoneInfo, on_settle: Settle | None = None) -> None:
         self._tz = tz
         self._rooms: dict[str, _Session] = {}
+        self._on_settle = on_settle
+        self._settled: dict[tuple[str, date], float] = {}
+        """Settled seconds per (key, day): restored at start plus what settled since."""
+
+    def restore(self, settled: Mapping[tuple[str, date], float]) -> None:
+        """Totals read back from the database when the process starts."""
+        for k, seconds in settled.items():
+            self._settled[k] = self._settled.get(k, 0.0) + max(0.0, float(seconds))
+
+    def _settle(self, s: _Session) -> None:
+        delta = s.used_s - s.persisted_s
+        if delta <= 0:
+            return
+        s.persisted_s = s.used_s
+        k = (s.key, s.day)
+        self._settled[k] = self._settled.get(k, 0.0) + delta
+        if self._on_settle is not None:
+            self._on_settle(s.key, s.day, delta)
 
     def day(self, now: float) -> date:
         return datetime.fromtimestamp(now, self._tz).date()
@@ -128,9 +155,13 @@ class MinuteLedger:
             for room, s in self._rooms.items()
             if s.day == today or s.state is SessionState.ACTIVE
         }
-        return sum(
-            s.counted_s(now) for s in self._rooms.values() if s.key == key and s.day == today
+        self._settled = {k: v for k, v in self._settled.items() if k[1] >= today}
+        live = sum(
+            s.counted_s(now) - s.persisted_s
+            for s in self._rooms.values()
+            if s.key == key and s.day == today
         )
+        return self._settled.get((key, today), 0.0) + max(0.0, live)
 
     def supersede(self, key: str, identity: str) -> None:
         """The athlete asks for a new session; earlier ones count only the time actually spent.
@@ -171,9 +202,11 @@ class MinuteLedger:
         s = self._rooms.get(room)
         if s and s.identity == identity:
             s.leave(at)
+            self._settle(s)
 
     def room_finished(self, room: str, at: float) -> None:
         """LiveKit finished the room: settle any active participant and prevent future reuse."""
         s = self._rooms.get(room)
         if s is not None:
             s.finish(at)
+            self._settle(s)

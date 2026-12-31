@@ -462,10 +462,13 @@ def test_bearer_uploads_runs_to_the_account_only(client, database):
     assert runs_in_dashboard(client, bearer(session)) == 2
     assert count(database, "users", "athlete_id = %s", (NEIGHBOUR,)) == 0
 
-    # an account outside the running_page allowlist still cannot publish
+    # an account outside the running_page allowlist stores its runs but never publishes them
     other = sign_in(client, "000555.another")
     r = client.post("/v1/running-page/workouts", headers=bearer(other), json={"workouts": [run(3)]})
-    assert r.status_code == 403
+    assert r.status_code == 200, r.text
+    assert r.json()["created"] == 1 and r.json()["sync_requested"] is False
+    assert runs_in_dashboard(client, bearer(other)) == 1
+    assert runs_in_dashboard(client, bearer(session)) == 2
 
 
 def verify(token: str) -> api.access_token.Claims:
