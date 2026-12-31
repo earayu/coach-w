@@ -11,11 +11,11 @@
 ## 1. 提审前必须完成
 
 - [ ] 客服邮箱 `support@apemind.ai` 已开通并有人收信（技术支持页、服务条款、Review Notes 都写了它）。如果换邮箱，改 `web/src/lib/site.ts` 的 `SUPPORT_EMAIL` 后重新部署。
-- [x] `https://coach.apemind.ai/privacy`、`/terms`、`/support`、`/download` 在公网打开正常（2027-01-01 用 `./deploy/ops-check.sh --domain coach.apemind.ai` 核对全部 200，`/healthz` 未暴露）。每次部署后在服务器上跑 `./deploy/ops-check.sh`（容器、数据库、备份、公网页面一起查），改 Caddyfile 时跑 `./deploy/check-caddy.sh`。
+- [ ] `https://coach.apemind.ai/privacy`、`/terms`、`/support`、`/download` 在公网打开正常：2027-01-01 用 `./deploy/ops-check.sh --public-only --domain coach.apemind.ai` 核对当时线上版本全部 200、`/healthz` 未暴露；COCH-53 合入并部署后，在服务器上跑一次完整的 `./deploy/ops-check.sh`（容器、数据库、备份、公网页面一起查）全绿再勾选。改 Caddyfile 时跑 `./deploy/check-caddy.sh`。
 - [x] App 内法律链接（COCH-50 已上线）：付费墙底部「隐私政策」「服务条款」与「恢复购买」并排，设置页「关于与帮助」分组有隐私政策、服务条款、帮助与支持，分别打开 `/privacy`、`/terms`、`/support`（`apple/CoachKit/Sources/CoachKit/Entitlement.swift` 的 `LegalLinks`，有单测）。App Store Connect 的「许可协议」保持 Apple 标准 EULA 即可，`/terms` 已写明同时适用。
 - [ ] 两个订阅商品在 App Store Connect 建好、填好本地化名称和审核截图，并和 App 版本**一起**提交审核（第一次提交订阅必须随版本一起审）。
 - [ ] 准备审核测试账号与合成数据，凭据只填 App Store Connect 专用栏（见第 6 节）。
-- [ ] 第三方 AI 处理（Guideline 5.1.2(i)，见第 4 节）：隐私政策披露已上线（COCH-53）；App 内首次语音陪跑前的同意弹窗与设置页撤回由 P3.2b（COCH-54）交付，**提审的构建必须包含它**，提审前在真机上确认：全新安装后第一次开语音陪跑会先弹窗，不同意不连语音；设置里能撤回。
+- [ ] 第三方 AI 处理（Guideline 5.1.2(i)，见第 4 节）：隐私政策披露已写好（COCH-53），随 COCH-53 合入并部署后，在公网 `/privacy?lang=zh` 与 `?lang=en` 核对「AI 语音陪跑与第三方 AI 服务」一节正文，并在服务器上跑 `./deploy/ops-check.sh` 全绿后才算上线；App 内首次语音陪跑前的同意弹窗与设置页撤回由 P3.2b（COCH-54）交付，**提审的构建必须包含它**，提审前在真机上确认：全新安装后第一次开语音陪跑会先弹窗，不同意不连语音；设置里能撤回。
 - [ ] 如实填写年龄分级问卷（含健康 / 健身相关题目），由 App Store Connect 计算分级。
 - [ ] TestFlight 外部测试通过 Beta 审核后，把公开链接写进 `web/src/lib/site.ts` 的 `TESTFLIGHT_URL`；上架后把 App Store 链接写进 `APP_STORE_URL`，`/download` 的按钮会自动切换。
 
@@ -155,7 +155,7 @@ The AI coach's advice is for everyday training only and is not medical advice.
 
 **第三方 AI 处理（Guideline 5.1.2(i)，不能写成「从不与第三方共享」）：** 跑者使用 AI 语音陪跑时，说话的语音、对话文字，以及教练需要的训练摘要（心率、配速、距离等）会发送给我们的云端语音识别 / 大模型服务商，仅用于实时生成教练回答，不用于广告、追踪或出售。核对状态：
 
-- [x] ① 隐私政策写明（COCH-53，`/privacy` 中英「AI 语音陪跑与第三方 AI 服务」一节）：只有用户主动开启并明确同意后才发送；发什么（语音、对话文字、配速 / 心率 / 距离 / 时长等训练摘要）、发给哪类服务商（第三方云端语音识别、语音合成和大语言模型服务商，不写具体模型或厂商名）、只用于实时生成回答、不出售、不用于广告或跨应用追踪、不用于第三方训练模型；首次使用前弹窗征得同意，可随时在设置里撤回，撤回后跑步记录、轨迹地图、分享海报照常免费。`web/test/app.test.tsx` 锁住这些要点，并检查页面不出现底层模型 / 厂商名。
+- [ ] ① 隐私政策写明（COCH-53 已写好，合入部署后在公网中英文正文复核、并跑 `./deploy/ops-check.sh` 后勾选；`/privacy` 中英「AI 语音陪跑与第三方 AI 服务」一节）：只有用户主动开启并明确同意后才发送；发什么（语音、对话文字、配速 / 心率 / 距离 / 时长等训练摘要）、发给哪类服务商（第三方云端语音识别、语音合成和大语言模型服务商，不写具体模型或厂商名）、第三方服务商仅将这些数据用于实时生成教练回答、不出售、不用于广告或跨应用追踪、不用于第三方训练模型；首次使用前弹窗征得同意，可随时在设置里撤回，撤回后跑步记录、轨迹地图、分享海报照常免费。`web/test/app.test.tsx` 锁住这些要点，并检查页面不出现底层模型 / 厂商名。
 - [ ] ② App 首次语音陪跑前的明确同意弹窗与设置页撤回：P3.2b（COCH-54）交付，见第 1 节，提审构建必须包含。
 - [ ] ③ 服务商条款：隐私政策承诺了「不允许服务商用这些数据训练模型」，提审前对照当前所用语音 / 大模型服务的数据使用条款确认属实（如有「默认可用于改进服务」的开关，关掉并留存截图）。
 

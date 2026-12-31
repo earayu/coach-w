@@ -13,7 +13,7 @@ from test_api import ALICE, ATHLETE, ENV, Clock, Coaches, start, webhook
 from coachw.api import app as app_module
 from coachw.api.app import create_app
 from coachw.api.config import ApiSettings
-from coachw.db.database import migration_files
+from coachw.db.database import Database, migration_files
 from coachw.workouts.store import WorkoutStore
 
 KEYS = {
@@ -95,6 +95,57 @@ def test_a_failing_database_answers_503(failure, database, monkeypatch):
     assert_no_personal_data(body)
     assert body["ok"] is False and body["db_ok"] is False
     assert "secret" not in r.text  # the driver's message never reaches the body
+
+
+@pytest.fixture
+def tiny(databases):
+    """A migrated database behind a one-connection pool: any connection /healthz keeps is one the
+    rest of the API cannot get."""
+    url = databases.create()
+    db = Database(url, min_size=1, max_size=1).open()
+    db.migrate()
+    yield url, db
+    db.close()
+
+
+def test_a_locked_table_gives_the_connection_back_to_the_pool(tiny, monkeypatch):
+    url, db = tiny
+    monkeypatch.setattr(app_module, "HEALTH_DB_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(app_module, "HEALTH_STATEMENT_TIMEOUT_MS", 300)
+    client = TestClient(
+        create_app(ApiSettings.from_env(ENV), clock=Clock(), has_coach=Coaches(), database=db)
+    )
+    with psycopg.connect(url) as locker:
+        # a migration or a manual VACUUM FULL: count(*) on users waits for this lock
+        locker.execute("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+        r = client.get("/healthz")
+        assert r.status_code == 503 and r.json()["db_ok"] is False
+        # the lock is still held, yet PostgreSQL cancelled the probe: the only pooled connection
+        # is free again well before the pool's own 30 s wait
+        t0 = time.monotonic()
+        with db.connection(timeout=2.0) as conn:
+            assert conn.execute("SELECT 1 AS one").fetchone()["one"] == 1
+            # SET LOCAL ended with the probe's transaction: business queries keep no timeout
+            assert conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == "0"
+            assert conn.execute("SHOW lock_timeout").fetchone()["lock_timeout"] == "0"
+        assert time.monotonic() - t0 < 1.5
+        locker.rollback()
+    r = client.get("/healthz")
+    assert r.status_code == 200 and r.json()["db_ok"] is True
+
+
+def test_a_busy_pool_answers_503_quickly(tiny, monkeypatch):
+    _, db = tiny
+    monkeypatch.setattr(app_module, "HEALTH_POOL_WAIT_S", 0.1)
+    client = TestClient(
+        create_app(ApiSettings.from_env(ENV), clock=Clock(), has_coach=Coaches(), database=db)
+    )
+    with db.connection():  # every connection is lent out
+        t0 = time.monotonic()
+        r = client.get("/healthz")
+        assert r.status_code == 503
+        assert time.monotonic() - t0 < 1.0
+    assert client.get("/healthz").status_code == 200
 
 
 def test_caddy_never_proxies_healthz_to_the_token_api():

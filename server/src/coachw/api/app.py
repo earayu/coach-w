@@ -56,19 +56,33 @@ Authorization = Annotated[str, Header()]
 
 RUNNER_USER_TIMEOUT_S = 2.0
 HEALTH_DB_TIMEOUT_S = 3.0
+# Under HEALTH_DB_TIMEOUT_S, so PostgreSQL cancels a stalled probe itself and the connection goes
+# back to the pool; `asyncio.wait_for` alone would leave the thread holding it (COCH-53 review).
+HEALTH_POOL_WAIT_S = 1.0
+HEALTH_STATEMENT_TIMEOUT_MS = 2000
 
 
 def database_health(database: Database) -> dict[str, int | None]:
     """The schema version and row counts `/healthz` reports; raises when the database cannot
     answer. Counts only: nothing here can name a person."""
-    with database.connection() as conn:
-        version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()
-        users = conn.execute("SELECT count(*) AS n FROM users").fetchone()
-        workouts = conn.execute("SELECT count(*) AS n FROM workouts").fetchone()
+    timeout = f"{int(HEALTH_STATEMENT_TIMEOUT_MS)}ms"
+    with database.connection(timeout=HEALTH_POOL_WAIT_S) as conn, conn.transaction():
+        # transaction-local (is_local=true): the pooled connection keeps its usual settings
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))
+        conn.execute("SELECT set_config('lock_timeout', %s, true)", (timeout,))
+        # one statement, so one statement_timeout bounds the whole probe
+        row = conn.execute(
+            """
+            SELECT (SELECT max(version) FROM schema_migrations) AS schema_version,
+                   (SELECT count(*) FROM users) AS users_count,
+                   (SELECT count(*) FROM workouts) AS workouts_count
+            """
+        ).fetchone()
+    assert row is not None
     return {
-        "schema_version": version["v"] if version else None,
-        "users_count": users["n"] if users else 0,
-        "workouts_count": workouts["n"] if workouts else 0,
+        "schema_version": row["schema_version"],
+        "users_count": row["users_count"],
+        "workouts_count": row["workouts_count"],
     }
 
 

@@ -473,9 +473,9 @@ describe("privacy policy: third-party AI (App Store 5.1.2(i), COCH-53)", () => {
     const { PRIVACY } = await import("../src/components/PrivacyPage");
     const zh = PRIVACY.zh.sections.map((s) => [s.title, ...s.points].join("\n")).join("\n");
     const en = PRIVACY.en.sections.map((s) => [s.title, ...s.points].join("\n")).join("\n");
-    for (const words of ["第三方", "语音识别", "语音合成", "大语言模型", "明确同意", "配速、心率、距离", "实时生成教练", "不出售", "不用于广告或跨应用追踪", "训练模型", "「设置」里撤回同意", "免费使用"])
+    for (const words of ["第三方", "语音识别", "语音合成", "大语言模型", "明确同意", "配速、心率、距离", "第三方服务商仅将这些数据用于实时生成教练的语音回答", "不出售", "不用于广告或跨应用追踪", "训练模型", "「设置」里撤回同意", "免费使用"])
       expect(zh).toContain(words);
-    for (const words of ["third-party", "speech recognition", "speech synthesis", "large language model", "explicitly agree", "pace, heart rate, distance", "only to produce the coach", "never sell", "cross-app tracking", "train their models", "withdraw consent at any time in the app's Settings", "stay free"])
+    for (const words of ["third-party", "speech recognition", "speech synthesis", "large language model", "explicitly agree", "pace, heart rate, distance", "third-party providers process this data only to produce the coach's live spoken replies", "never sell", "cross-app tracking", "train their models", "withdraw consent at any time in the app's Settings", "stay free"])
       expect(en).toContain(words);
     // product names, never the model or vendor underneath (App Store copy and spec 4.2.1)
     for (const text of [zh, en])

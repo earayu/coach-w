@@ -46,7 +46,7 @@ export const PRIVACY: Record<Lang, Copy> = {
         title: "AI 语音陪跑与第三方 AI 服务",
         points: [
           "AI 语音陪跑是可选功能。只有在你主动开启并明确同意后，才会把以下数据发送给我们使用的第三方云端语音识别、语音合成和大语言模型服务商：你说话的语音、与教练的对话文字，以及教练需要的训练摘要（如配速、心率、距离、时长）。",
-          "这些数据只用于实时生成教练的语音回答。我们不出售这些数据，不用于广告或跨应用追踪，也不允许服务商用它们训练模型。",
+          "这些第三方服务商仅将这些数据用于实时生成教练的语音回答，不得用于训练它们的模型或其他任何用途。我们不出售这些数据，也不用于广告或跨应用追踪。",
           "第一次使用语音陪跑前，App 会弹窗说明并征求你的明确同意；不同意就不会发送任何语音或对话。你可以随时在 App 的「设置」里撤回同意，撤回后不再使用 AI 语音，跑步记录、轨迹地图和分享海报等功能照常免费使用。",
           "服务器不保存录音。对话的文字记录保存在我们的服务器上，用来让教练接上之前的话题、记住你交代的偏好，并帮助我们改进教练。",
           "服务器日志不记录心率、坐标和对话内容。",
@@ -99,7 +99,7 @@ export const PRIVACY: Record<Lang, Copy> = {
         title: "AI voice coaching and third-party AI services",
         points: [
           "AI voice coaching is optional. Only after you turn it on and explicitly agree do we send the following to the third-party cloud speech recognition, speech synthesis and large language model providers we use: your voice, the text of your conversation with the coach, and the training summary the coach needs (such as pace, heart rate, distance and duration).",
-          "This data is used only to produce the coach's live spoken replies. We never sell it or use it for advertising or cross-app tracking, and our providers may not use it to train their models.",
+          "These third-party providers process this data only to produce the coach's live spoken replies, and may not use it to train their models or for any other purpose. We never sell it or use it for advertising or cross-app tracking.",
           "Before your first voice-coached run, the app explains this and asks for your explicit consent; if you decline, no voice or conversation is sent. You can withdraw consent at any time in the app's Settings: AI voice stops, and your run history, route maps and share posters stay free to use.",
           "The server does not keep recordings. Text transcripts of your conversations are kept on our server so the coach can pick up where you left off, remember the preferences you asked it to, and so we can improve it.",
           "Server logs never contain your heart rate, coordinates or conversations.",
