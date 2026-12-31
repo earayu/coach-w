@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var showInviteCode = false
     @State private var copiedAthleteID = false
     @State private var providerCatalog: ProviderCatalog?
+    private let runningPage = RunningPageSync.shared
 
     var body: some View {
         NavigationStack {
@@ -55,6 +56,33 @@ struct SettingsView: View {
                     Toggle("运动开始时接通教练", isOn: $settings.coachJoinsWorkouts)
                 } footer: {
                     Text("在手机或手表上开始运动，教练就自动接通；运动结束后陪你复盘，安静 2 分钟后自己挂断。关掉后只由手表记录和震动，需要时在首页点「和教练聊聊」。")
+                }
+
+                Section {
+                    Toggle("自动同步跑步", isOn: Binding(
+                        get: { runningPage.isEnabled },
+                        set: { runningPage.setEnabled($0) }
+                    ))
+                    .disabled(!settings.isConfigured)
+                    LabeledContent("上次同步", value: runningPage.lastSyncAt.map {
+                        $0.formatted(date: .abbreviated, time: .shortened)
+                    } ?? "还没有")
+                    LabeledContent("已同步", value: "\(runningPage.syncedCount) 次跑步")
+                    Button {
+                        Task { await runningPage.syncAllHistory() }
+                    } label: {
+                        HStack {
+                            Label(runningPage.historyStatus ?? "同步全部历史跑步", systemImage: "clock.arrow.circlepath")
+                            Spacer()
+                            if runningPage.isSyncing { ProgressView() }
+                        }
+                    }
+                    .disabled(!settings.isConfigured || runningPage.isSyncing)
+                } header: {
+                    Text("running_page 同步")
+                } footer: {
+                    Text(runningPageFooter)
+                        .foregroundStyle(runningPage.lastError == nil ? Theme.secondaryText : Theme.red)
                 }
 
                 Section {
@@ -202,6 +230,12 @@ struct SettingsView: View {
         return AppSettings.voiceProviders.map { p in
             DisplayedProvider(id: p.id, title: p.title, detail: p.detail, configured: nil, statusBadge: nil)
         }
+    }
+
+    private var runningPageFooter: String {
+        if let error = runningPage.lastError { return "同步失败：\(error)" }
+        if !settings.isConfigured { return "先填好服务器和邀请码。" }
+        return "把 Apple 健康里的全部跑步（包括手表自带「体能训练」记录的）发到 coach-w 服务器，再由服务器通知你的 running_page 更新；跑完几分钟后主页就有，不用开着 App。路线先留在服务器上，running_page 去掉起点和终点 200 米后再公开。服务器要把下面的运动者 ID 加进白名单才会收。「同步全部历史跑步」可以重复点，已同步的不会重复。"
     }
 
     private var serverFooterIsError: Bool {

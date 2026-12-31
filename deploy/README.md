@@ -72,6 +72,38 @@ To exercise the 7881/TCP fallback, drop UDP from your own address on the host fo
 - **Transcripts:** the agent keeps every conversation, one JSON Lines file per session, in the `transcripts` volume (`/data/transcripts/<YYYY-MM-DD>/<room>.jsonl`; types `user`, `coach`, `cue`). Read them with `docker compose exec agent sh -c 'tail -n +1 /data/transcripts/$(date -u +%F)/*.jsonl'`. They are conversation text and may contain spoken numbers such as heart rate: they stay on the host, never in the repo. Set `COACHW_TRANSCRIPT_DIR=` (empty) in `.env` to turn them off.
 - **Feedback and requests:** product feedback the athlete gives by voice goes to `/data/transcripts/feedback/<YYYY-MM-DD>.jsonl` (`docker compose exec agent sh -c 'cat /data/transcripts/feedback/*.jsonl'`); what they asked the coach to keep doing is in `/data/transcripts/memory/<athlete_id>.json` (spec 4.2.2). Both hold only the athlete's words. `COACHW_CHECK_IN_S` (default 75, 0 = off) sets how often the coach is woken to decide whether to speak when a cue writer is on.
 - **Secrets** live only in `deploy/.env` on the host. Never commit it.
+- **running_page runs:** one JSON per run in the `running_page` volume (`/data/running_page/workouts/`), raw routes included; they stay on the host. See below.
+
+## running_page sync
+
+The owner's runs can go to a public [running_page](https://github.com/yihong0618/running_page) site (spec 11.1). The phone uploads them; the raw routes stay in the `running_page` volume here, and the running_page workflow pulls them and trims each route's first and last 200 m (`IGNORE_START_END_RANGE: 200`) before it publishes anything.
+
+1. In `deploy/.env`: `RUNNING_PAGE_READ_TOKEN` (`openssl rand -hex 32`), `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` (the athlete ID from the app's settings), and to start the workflow right after an upload `RUNNING_PAGE_GITHUB_TOKEN` (fine-grained, only the running_page repo, Actions: read and write) with `RUNNING_PAGE_GITHUB_REPO`. Then `docker compose up -d api`.
+2. In the running_page repo: secret `COACHW_RUNNING_PAGE_TOKEN` = the read token, variable `RUN_TYPE` = `coach_w`, and this step in `.github/workflows/run_data_sync.yml` next to the other importers:
+
+```yaml
+      - name: Import runs from coach-w
+        if: env.RUN_TYPE == 'coach_w'
+        env:
+          COACHW_URL: ${{ vars.COACHW_RUNNING_PAGE_URL || 'https://coach.apemind.ai/v1/running-page/workouts' }}
+          COACHW_TOKEN: ${{ secrets.COACHW_RUNNING_PAGE_TOKEN }}
+        run: |
+          work_dir="$(mktemp -d "$RUNNER_TEMP/coachw.XXXXXXXX")"
+          trap 'rm -rf -- "$work_dir"' EXIT
+          mkdir "$work_dir/exports"
+          curl --fail --silent --show-error --retry 3 \
+            -H "Authorization: Bearer $COACHW_TOKEN" "$COACHW_URL" -o "$work_dir/exports/coach-w.json"
+          unset COACHW_TOKEN
+          if [ ! -f run_page/data.db ]; then
+            rm -f assets/year_*.svg assets/github*.svg assets/grid.svg assets/mol*.svg
+          fi
+          python run_page/health_auto_export_sync.py "$work_dir/exports"
+```
+
+   The raw export only lives in the runner's temp directory; `health_auto_export_sync.py` writes the trimmed routes to `run_page/data.db` and `activities.json`.
+3. On the phone: Settings → running_page 同步 → turn on, allow Health access, then "同步全部历史跑步" once.
+
+Check: `curl -H "Authorization: Bearer <read token>" https://<domain>/v1/running-page/workouts | head -c 300` (keep the output to yourself: it contains raw routes). The api log shows `running_page upload athlete_id=... created=N` and `running_page workflow dispatched`; never coordinates or tokens. Leaving `RUNNING_PAGE_ALLOWED_ATHLETE_IDS` empty stops all uploads; `RUNNING_PAGE_DATA_DIR=` (empty) turns both endpoints off.
 
 ## Not done yet
 

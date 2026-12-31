@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let mirror = MirrorReceiver.shared, voice = VoiceSession.shared, recorder = WorkoutRecorder.shared
         let settings = AppSettings.shared
         mirror.install()
+        // HealthKit may have launched us in the background for a new run (spec 11.1)
+        RunningPageSync.shared.install(settings: settings)
         // the coach dot on the watch (spec 7.6): on every change, at each workout start, and on
         // each presence check so it never goes stale on the wrist
         let showCoachOnWatch: @MainActor () -> Void = {

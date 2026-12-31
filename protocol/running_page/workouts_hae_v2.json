@@ -1,0 +1,30 @@
+{
+  "data": {
+    "workouts": [
+      {
+        "id": "6F1C2B9E-0000-4000-8000-000000000001",
+        "name": "Outdoor Run",
+        "start": "2026-12-30 07:30:00 +0800",
+        "end": "2026-12-30 08:05:12 +0800",
+        "duration": 2112,
+        "distance": { "qty": 6520.5, "units": "m" },
+        "isIndoor": false,
+        "avgHeartRate": { "qty": 154, "units": "bpm" },
+        "elevationUp": { "qty": 42, "units": "m" },
+        "route": [
+          { "latitude": 10, "longitude": 20 },
+          { "latitude": 10.001, "longitude": 20.001 }
+        ]
+      },
+      {
+        "id": "6F1C2B9E-0000-4000-8000-000000000002",
+        "name": "Indoor Run",
+        "start": "2026-12-31 07:30:00 +0800",
+        "end": "2026-12-31 08:00:00 +0800",
+        "duration": 1800,
+        "distance": { "qty": 5000, "units": "m" },
+        "isIndoor": true
+      }
+    ]
+  }
+}

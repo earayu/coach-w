@@ -29,6 +29,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - `apple/iOS/Places/PlaceFinder.swift`：教练 `look_around` 工具的手机端（RPC `coach.places`），Apple 地图查所在街道和附近地点
 - `apple/iOS/Voice/OfflineVoiceRecorder.swift`：断网时录麦克风，连回后在手机上转写并发给教练（`lk.chat`）
 - `apple/iOS/Records/`：`WorkoutRecorder`（跟踪当前运动、本地兜底 cue、续接摘要、结束时存记录）、`WorkoutStore`（本机 JSON 记录）、`RecordsView`（记录列表、分段柱状图与教练对话时间线详情）；接线在 `CoachWApp.swift`
+- `apple/iOS/RunningPage/RunningPageSync.swift`：running_page 同步（spec 11.1）：HealthKit 后台推送、锚点增量 + 最近 48 小时重读、历史导入、分批上传；`CoachKit/RunningPage.swift` 是 HAE v2 格式、分批和去重账本
 - `apple/iOS/Settings/`：`AppSettings.swift`（`athlete_id`、邀请码钥匙串、token API 地址）与 `SettingsView.swift`（暗色分组设置页、服务器校验状态、邀请码显隐切换与运动者 ID 复制）
 - `apple/CoachKit`：`MetricsFrame`、`CoachCue`、`CoachResume`（线协议）、`FrameBuilder`（合并读数、节流、推算步频、GPS）、`FrameStats`（收端统计）、`ServerAddress`（设置里的服务器地址校验）、`WorkoutTracker`（手机端跟踪运动：公里时刻、均值）、`LocalCoach`（断网兜底规则）、`ReconnectPolicy`、`CoachPresence`（教练随运动接通、空闲挂断、时长上限后续上，spec 7.6）、`CoachStatus`（手机告诉手表教练在不在）、`WorkoutRecord`
 - `server/src/coachw/session.py`：token API 与 Agent 的约定（Agent 名 `coach-w`、签进 token 的 `SessionMeta`）
@@ -38,7 +39,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 - `server/src/coachw/coach/`：通用教练内核，不出现运动类型（spec 4.8）。`metrics_state.py`（窗口、连续时长、分段、基线）、`events.py`（`CoachEvent`、通用规则、`EventEngine`）、`director.py`（阶段、节点、陪伴）、`cue_queue.py`（优先级 / 冷却 / 过期 / 不插话 / 静音 / 密度）、`brain.py`（每会话编排与工具结果）、`format.py`
 - `server/src/coachw/profiles/`：运动档案（spec 5.3、5.4）。`base.py`（`ActivityProfile`）、`registry.py`（`activity` → 档案）、`running.py`（P0 跑步）、`cycling.py`（骑行）、`fallback.py`（通用兜底，接住其他运动名）
 - `server/src/coachw/providers/`：实时模型注册表；`qwen.py` 含 `livekit-plugins-aliyun` 工具调用缺陷的绕行（spec 4.7），升级插件前先跑冒烟
-- `server/src/coachw/api/`：`app.py`（`POST /v1/session`、LiveKit webhook）、`invites.py`、`quota.py`（每日分钟账本）、`tokens.py`、`config.py`（环境变量）
+- `server/src/coachw/api/`：`app.py`（`POST /v1/session`、LiveKit webhook）、`running_page.py`（`/v1/running-page/workouts` 写入 / 只读导出、按 id 落盘、触发 running_page workflow，spec 11.1）、`invites.py`、`quota.py`（每日分钟账本）、`tokens.py`、`config.py`（环境变量）
 - `deploy/`：docker compose、Caddyfile、`livekit.yaml`（生产）/ `livekit.dev.yaml`（本机）、`.env.example`；`server/Dockerfile`
 
 ## 不可违背的产品约束
@@ -48,7 +49,7 @@ coach-w 是一个实时语音运动教练：Apple Watch 采集运动指标，iPh
 3. **时机由确定性代码决定，表达交给模型。** 主动说话由 Director / EventEngine / CueQueue 决定，不让模型自己决定什么时候开口（spec 4.2）。唯一的例外（维护者 2026-11-25 同意）：开着写稿模型时程序定时唤醒教练，由写稿模型决定这次说不说（spec 4.2.2）；安全提醒仍由程序直接触发。
 4. **通用内核不出现运动类型分支。** 跑步、骑行等差异只写在运动档案里（spec 第 5 节）。
 5. **客户端不持有模型 Key。** iOS / watchOS 只拿服务端签发的短期 LiveKit token。
-6. **健康数据最小化。** 心率、位置只在会话内存中使用；日志不打指标原值和坐标；仓库不提交真实运动记录。例外（维护者 2026-11-22 要求）：对话全文记录在服务端 `COACHW_TRANSCRIPT_DIR` 和手机本地（spec 11），不进日志、不入库。断网时的录音只存在手机本地，转写后删除（spec 7.4）；周边地点在手机上用 Apple 地图查，只把地名、距离、方向给教练（spec 7.5）。
+6. **健康数据最小化。** 心率、位置只在会话内存中使用；日志不打指标原值和坐标；仓库不提交真实运动记录。例外（维护者 2026-12-30 要求，COCH-23）：主人打开 running_page 同步后，跑步记录和原始路线存在服务端 `RUNNING_PAGE_DATA_DIR`，供 running_page 裁剪起终点后发布（spec 11.1）。例外（维护者 2026-11-22 要求）：对话全文记录在服务端 `COACHW_TRANSCRIPT_DIR` 和手机本地（spec 11），不进日志、不入库。断网时的录音只存在手机本地，转写后删除（spec 7.4）；周边地点在手机上用 Apple 地图查，只把地名、距离、方向给教练（spec 7.5）。
 
 改动会触及这些约束时，停下来先和维护者确认。
 
@@ -76,7 +77,7 @@ docs/                文档
 
 ## 架构规则
 
-- **HealthKit 只在 watchOS 的 workout 模块和 iOS 的镜像接收模块里被引用。** 其他代码依赖 `CoachKit` 的类型。
+- **HealthKit 只在 watchOS 的 workout 模块、iOS 的镜像接收模块和 iOS 的 running_page 同步模块（`apple/iOS/RunningPage/`，COCH-23）里被引用。** 其他代码依赖 `CoachKit` 的类型。
 - **LiveKit Swift SDK 只在 iOS 的语音模块里被引用。**
 - **实时模型厂商的 SDK / 插件只在 `server/src/coachw/providers/` 内被引用。** 换模型不改教练代码。
 - **运动档案之外不写运动类型的 `if/switch`。** 新增运动先加档案。

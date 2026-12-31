@@ -12,7 +12,8 @@ RUN uv sync --locked --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
 RUN useradd --system --uid 10001 coachw \
-    && mkdir -p /data/transcripts && chown coachw /data/transcripts
+    && mkdir -p /data/transcripts /data/running_page \
+    && chown coachw /data/transcripts /data/running_page
 USER coachw
 
 CMD ["python", "-m", "coachw.api"]
