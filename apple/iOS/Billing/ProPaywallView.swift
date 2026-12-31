@@ -329,26 +329,62 @@ struct ProPaywallView: View {
         }
     }
 
+    /// Guideline 3.1.2: 「恢复购买」, the privacy policy and the terms of service (the EULA) side by
+    /// side, each a real tap target; stacked instead when large text would not fit one line.
     private var legal: some View {
-        VStack(spacing: 12) {
-            Button {
-                Task { await billing.restore() }
-            } label: {
-                HStack(spacing: 6) {
-                    if billing.machine.phase == .restoring { ProgressView().controlSize(.small) }
-                    Text("恢复购买")
-                }
-                .font(.subheadline.weight(.semibold))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                restoreButton.frame(maxWidth: .infinity)
+                legalDivider
+                privacyLink.frame(maxWidth: .infinity)
+                legalDivider
+                termsLink.frame(maxWidth: .infinity)
             }
-            .disabled(billing.machine.isBusy)
-            HStack(spacing: 18) {
-                Link("隐私政策", destination: LegalLinks.privacyPolicy)
-                Text("·").foregroundStyle(Theme.tertiaryText)
-                Link("使用条款", destination: LegalLinks.termsOfUse)
+            VStack(spacing: 14) {
+                restoreButton
+                privacyLink
+                termsLink
             }
-            .font(.footnote)
         }
-        .padding(.top, 4)
+        .font(.footnote.weight(.semibold))
+        .lineLimit(1)
+        .padding(.vertical, 6)
+        .padding(.top, 2)
+    }
+
+    private var restoreButton: some View {
+        Button {
+            Task { await billing.restore() }
+        } label: {
+            HStack(spacing: 6) {
+                if billing.machine.phase == .restoring { ProgressView().controlSize(.small) }
+                Text("恢复购买")
+            }
+            .fixedSize()
+            .frame(minHeight: 44)
+        }
+        .disabled(billing.machine.isBusy)
+    }
+
+    private var privacyLink: some View {
+        Link(destination: LegalLinks.privacyPolicy) {
+            Text("隐私政策").fixedSize().frame(minHeight: 44)
+        }
+        .accessibilityHint("在浏览器中打开")
+    }
+
+    private var termsLink: some View {
+        Link(destination: LegalLinks.termsOfUse) {
+            Text("服务条款（EULA）").fixedSize().frame(minHeight: 44)
+        }
+        .accessibilityLabel("服务条款")
+        .accessibilityHint("在浏览器中打开")
+    }
+
+    private var legalDivider: some View {
+        Rectangle()
+            .fill(Theme.tertiaryText.opacity(0.5))
+            .frame(width: 1, height: 14)
     }
 
     // MARK: Text

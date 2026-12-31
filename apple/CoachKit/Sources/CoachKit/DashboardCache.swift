@@ -102,6 +102,18 @@ public struct DashboardCache: Sendable {
         /// A JSON object, ready for `DashboardBridge.bootDataScript`.
         public let json: Data
         public let savedAt: Date
+
+        /// The dashboard lists at least one run (its `runs` array, spec 11.2): a returning
+        /// runner, whom the first-run guide leaves alone (COCH-50). An account that only ever
+        /// fetched its empty dashboard does not count.
+        public var hasRuns: Bool { Self.hasRuns(json) }
+
+        public static func hasRuns(_ json: Data) -> Bool {
+            guard let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+                  let runs = object["runs"] as? [Any]
+            else { return false }
+            return !runs.isEmpty
+        }
     }
 
     public enum Problem: Error, Equatable, Sendable {

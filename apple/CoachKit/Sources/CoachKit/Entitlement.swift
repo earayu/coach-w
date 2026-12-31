@@ -306,10 +306,18 @@ public enum PaywallTerms {
 }
 
 /// Links every paywall, the welcome screen and Settings show (App Store Guideline 3.1.2, 5.1.1).
+///
+/// Always the official site, also in developer builds pointed at another server, because that is
+/// what App Review reads.
 public enum LegalLinks {
-    /// The bilingual policy page the site serves (COCH-42); always the official site, also in
-    /// developer builds pointed at another server, because that is what App Review reads.
-    public static let privacyPolicy = URL(string: "https://coach.apemind.ai/privacy")!
-    /// Apple's standard licensed application end user license agreement.
-    public static let termsOfUse = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
+    public static let site = URL(string: "https://coach.apemind.ai")!
+    /// The bilingual policy page the site serves (COCH-42).
+    public static let privacyPolicy = site.appending(path: "privacy")
+    /// The terms of service, which are the app's end user license agreement (COCH-50).
+    public static let termsOfUse = site.appending(path: "terms")
+    /// Help and contact (COCH-50); App Store Connect's support URL points here too.
+    public static let support = site.appending(path: "support")
+
+    /// Every link above, for the checks that keep them on the official site.
+    public static let all: [URL] = [privacyPolicy, termsOfUse, support]
 }
