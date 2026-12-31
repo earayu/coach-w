@@ -9,7 +9,13 @@ from coachw.api.invites import InviteBook
 from coachw.api.running_page import RunningPageSettings
 from coachw.auth.apple import DEFAULT_BUNDLE_ID
 from coachw.auth.session_tokens import MIN_SECRET_BYTES
-from coachw.providers import FAST, ProviderStatus, default_provider, provider_catalog
+from coachw.providers import (
+    DEFAULT_COACH,
+    ProviderStatus,
+    default_provider,
+    provider_catalog,
+    show_experimental,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,12 +68,16 @@ class ApiSettings:
     min_session_s: int
     token_ttl_s: int
     quota_tz: ZoneInfo
-    default_provider: str = FAST
+    default_provider: str = DEFAULT_COACH
     providers: tuple[ProviderStatus, ...] = ()
+    # list the engines and development comparisons in /v1/providers (COCH-42)
+    show_experimental: bool = False
     running_page: RunningPageSettings = RunningPageSettings()
     # PostgreSQL for runs and profiles (COCH-25); empty turns those endpoints off (404)
     database_url: str = ""
     auth: AuthSettings = AuthSettings()
+    # the agent's transcripts, when this API can see them: account deletion erases them too
+    transcript_dir: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ApiSettings:
@@ -91,7 +101,9 @@ class ApiSettings:
             quota_tz=ZoneInfo(env.get("COACHW_QUOTA_TZ", "Asia/Shanghai")),
             default_provider=default_provider(env),
             providers=provider_catalog(env),
+            show_experimental=show_experimental(env),
             running_page=RunningPageSettings.from_env(env),
             database_url=env.get("COACHW_DATABASE_URL", "").strip(),
             auth=AuthSettings.from_env(env),
+            transcript_dir=env.get("COACHW_TRANSCRIPT_DIR", "").strip(),
         )

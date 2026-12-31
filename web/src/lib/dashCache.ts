@@ -3,8 +3,10 @@
 // background (stale-while-revalidate). The iOS app may also inject the all-years dashboard as
 // window.__COACHW_BOOT_DATA__ (same JSON as /v1/me/dashboard?year=all) for the very first paint.
 //
-// Only the owner's own data on the owner's own phone: keys carry the athlete id, other
-// athletes' entries are removed when someone else signs in, and an auth error drops the entry.
+// Only the owner's own data on the owner's own phone: keys carry who it belongs to (the account
+// for a signed-in person, else the athlete id; `identityOf` in auth.ts, never a token), anyone
+// else's entries are removed when another person opens the page, everything is removed on
+// sign-out (`clearDashCache`), and an auth error drops the entry.
 
 import { normalize } from "./api";
 import type { Dashboard, Year } from "./types";
@@ -62,9 +64,20 @@ function keysWith(store: Storage, prefix: string): string[] {
   return out;
 }
 
-/** The cache for one athlete; drops every other athlete's entries on this device. */
-export function dashCache(athleteId: string, win: Window = window, now: () => number = Date.now): DashCache {
-  const scope = `${PREFIX}${athleteId}.`;
+/** Remove every cached dashboard on this device (sign-out). */
+export function clearDashCache(win: Window = window): void {
+  const store = storage(win);
+  if (!store) return;
+  try {
+    for (const k of keysWith(store, PREFIX)) store.removeItem(k);
+  } catch {
+    // storage disabled
+  }
+}
+
+/** The cache for one person; drops everyone else's entries on this device. */
+export function dashCache(identity: string, win: Window = window, now: () => number = Date.now): DashCache {
+  const scope = `${PREFIX}${identity}.`;
   const store = storage(win);
   if (store) for (const k of keysWith(store, PREFIX)) if (!k.startsWith(scope)) store.removeItem(k);
   const key = (year: Year) => `${scope}${year}`;

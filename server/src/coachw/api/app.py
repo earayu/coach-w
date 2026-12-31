@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 
 import psycopg
@@ -33,7 +34,7 @@ from coachw.auth.accounts import AccountStore
 from coachw.auth.apple import AppleKeys, AppleVerifier
 from coachw.auth.session_tokens import SessionTokens
 from coachw.db.database import Database
-from coachw.providers import PROVIDER_BY_ID
+from coachw.providers import PROVIDER_BY_ID, listed_providers
 from coachw.session import SessionMeta
 from coachw.workouts.store import WorkoutStore, WrongInvite
 
@@ -50,12 +51,15 @@ class SessionRequest(BaseModel):
     # the installed apps; ignored when the request carries a Bearer token (COCH-39)
     invite_code: str = ""
     athlete_id: str = ""
-    # voice provider chosen in the app (GET /v1/providers ids); "" = server default
+    # the coach chosen in the app (POST /v1/providers ids), or an engine id the shipped builds
+    # send (`v2_pipeline_sol`, `qwen`, ...); "" = server default
     voice_provider: str = ""
 
 
 class ProvidersRequest(BaseModel):
     invite_code: str = ""
+    # also list the engines and development comparisons (COCH-42); off for every app build
+    experimental: bool = False
 
 
 class SessionResponse(BaseModel):
@@ -128,7 +132,8 @@ def create_app(
     elif not settings.auth.enabled:
         logger.info("JWT_SECRET unset: Sign in with Apple is off, invite codes only")
     auth = Authenticator(settings.invites, tokens, accounts if tokens else None)
-    app.include_router(auth_router(auth, accounts if tokens else None, tokens, apple))
+    transcripts = Path(settings.transcript_dir) if settings.transcript_dir else None
+    app.include_router(auth_router(auth, accounts if tokens else None, tokens, apple, transcripts))
     running_page, app.state.running_page_sync = running_page_router(
         settings.running_page, auth, store, running_page_dispatch
     )
@@ -174,15 +179,21 @@ def create_app(
         return {"ok": True}
 
     @app.post("/v1/providers")
-    async def list_providers(req: ProvidersRequest, authorization: Authorization = "") -> dict:
+    async def list_providers(
+        req: ProvidersRequest, authorization: Authorization = "", experimental: bool = False
+    ) -> dict:
+        """The coaches the runner picks from (COCH-42); the engines and development comparisons
+        only with `COACHW_SHOW_EXPERIMENTAL_PROVIDERS=1` or `experimental` in the body or query."""
         if await auth.from_bearer(authorization) is None and (
             settings.invites.find(req.invite_code) is None
         ):
             raise HTTPException(401, "unknown invite code")
-        return {
-            "default_provider": settings.default_provider,
-            "providers": [p.as_json() for p in settings.providers],
-        }
+        default, shown = listed_providers(
+            settings.providers,
+            settings.default_provider,
+            experimental=settings.show_experimental or req.experimental or experimental,
+        )
+        return {"default_provider": default, "providers": [p.as_json() for p in shown]}
 
     # async on purpose: FastAPI runs plain `def` handlers in a thread pool, where parallel requests
     # and the webhook would read and replace the ledger at the same time. Nothing here blocks.
@@ -245,7 +256,13 @@ def create_app(
 
         # a live room's coach keeps the cap it started with; this one applies if it restarts
         max_session_s = max(0, int(min(remaining, settings.session_max_s)))
-        meta = SessionMeta(athlete_id, max_session_s, provider, user_id)
+        # A coach rides as its engine plus `coach_id`: an agent older than coaches still runs
+        # the engine; a shipped build's engine id goes through unchanged (COCH-42).
+        spec = PROVIDER_BY_ID.get(provider)
+        if spec is not None and spec.persona is not None:
+            meta = SessionMeta(athlete_id, max_session_s, spec.engine_id, user_id, provider)
+        else:
+            meta = SessionMeta(athlete_id, max_session_s, provider, user_id)
         issued = issue_token(
             api_key=settings.livekit_api_key,
             api_secret=settings.livekit_api_secret,

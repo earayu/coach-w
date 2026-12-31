@@ -9,7 +9,9 @@
 - `POST /v1/auth/refresh` `{refresh_token}`: a new pair; the old refresh token stops working.
 - `POST /v1/auth/logout` `{refresh_token}`: ends that session (204, also when already ended).
 - `DELETE /v1/me` (Bearer only): deletes the account and everything stored for it (runs, coach
-  memories, sessions); its public page is gone at once. 204, also when already deleted.
+  memories, sessions); its public page is gone at once. 204, also when already deleted. Where
+  the API sees `COACHW_TRANSCRIPT_DIR`, the athlete's voice transcripts, kept requests and
+  feedback lines go too (`erase.py`, COCH-42).
 
 Without `JWT_SECRET` or the database these answer 503; invite codes keep working regardless.
 Logs carry the user id only: never a token, apple_sub, e-mail or invite.
@@ -20,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
@@ -27,6 +30,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from coachw.api.deps import Authenticator, bearer_token
+from coachw.api.erase import erase_voice_files
 from coachw.auth.accounts import (
     Account,
     AccountStore,
@@ -78,6 +82,7 @@ def auth_router(
     accounts: AccountStore | None,
     tokens: SessionTokens | None,
     apple: AppleVerifier | None,
+    transcript_dir: Path | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -204,8 +209,17 @@ def auth_router(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         user_id = await authenticator.user_id_of(token)
+        account = await asyncio.to_thread(store.by_id, user_id)
         deleted = await asyncio.to_thread(store.delete, user_id)
-        logger.info("account deleted user_id=%s was_present=%s", user_id, deleted)
+        erased = 0
+        if account is not None and transcript_dir is not None:
+            erased = await asyncio.to_thread(erase_voice_files, transcript_dir, account.athlete_id)
+        logger.info(
+            "account deleted user_id=%s was_present=%s voice_items_erased=%d",
+            user_id,
+            deleted,
+            erased,
+        )
         return Response(status_code=204)
 
     return router

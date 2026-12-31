@@ -339,20 +339,38 @@ def test_providers_endpoint_requires_invite_and_reports_configured(clock: Clock,
     r = c.post("/v1/providers", json={"invite_code": ALICE})
     assert r.status_code == 200
     body = r.json()
-    # no Magpie key: the fast Route A coach is the default and listed first (COCH-28)
-    assert body["default_provider"] == "v2_pipeline_fast"
-    assert body["providers"][0]["id"] == "v2_pipeline_fast"
-    by_id = {p["id"]: p for p in body["providers"]}
-    assert by_id["v2_pipeline_sol"]["label"] == "深度教练"
-    assert by_id["v2_pipeline_fast"]["label"] == "极速教练"
-    assert by_id["qwen"]["configured"] is True
-    assert by_id["openrouter"]["configured"] is True
-    assert by_id["openai"]["configured"] is False
-    # the phone never learns which key is missing: keys are the server's business
-    assert by_id["openai"]["missing_env"] == ""
-    assert "API_KEY" not in json.dumps(body)
-    # Never leak actual key values
-    assert "d-key" not in json.dumps(body) and "or-key" not in json.dumps(body)
+    # the app sees only the four coaches, the warm one the default (COCH-42)
+    assert body["default_provider"] == "warm"
+    assert [p["id"] for p in body["providers"]] == ["warm", "strict", "buddy", "pacer"]
+    assert [p["is_default"] for p in body["providers"]] == [True, False, False, False]
+    assert all(p["configured"] for p in body["providers"])
+
+    # engines and development comparisons only when asked for
+    for asked in (
+        c.post("/v1/providers", json={"invite_code": ALICE, "experimental": True}),
+        c.post("/v1/providers?experimental=1", json={"invite_code": ALICE}),
+    ):
+        body = asked.json()
+        by_id = {p["id"]: p for p in body["providers"]}
+        assert by_id["v2_pipeline_sol"]["label"] == "深度教练"
+        assert by_id["v2_pipeline_fast"]["label"] == "极速教练"
+        assert by_id["qwen"]["configured"] is True
+        assert by_id["openrouter"]["configured"] is True
+        assert by_id["openai"]["configured"] is False
+        # the phone never learns which key is missing: keys are the server's business
+        assert by_id["openai"]["missing_env"] == ""
+        assert "API_KEY" not in json.dumps(body)
+        # Never leak actual key values
+        assert "d-key" not in json.dumps(body) and "or-key" not in json.dumps(body)
+
+    shown = TestClient(
+        create_app(
+            ApiSettings.from_env(env | {"COACHW_SHOW_EXPERIMENTAL_PROVIDERS": "1"}),
+            clock=clock,
+            has_coach=coaches,
+        )
+    ).post("/v1/providers", json={"invite_code": ALICE})
+    assert "openai" in {p["id"] for p in shown.json()["providers"]}
 
 
 def test_phone_switches_voice_provider_and_gets_fresh_room(clock: Clock, coaches: Coaches):

@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from coachw.coach.requests import Request
+from coachw.filelock import locked
 
 logger = logging.getLogger("coachw.agent")
 
@@ -120,7 +121,14 @@ class AthleteMemory:
             return True
         path = self.directory / "feedback" / f"{now:%Y-%m-%d}.jsonl"
         record = {"ts": now.isoformat(), "athlete_id": self.athlete_id, "text": cleaned}
-        ok = self._write(path, json.dumps(record, ensure_ascii=False) + "\n", "a")
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        try:
+            # account deletion rewrites this file from another process (api/erase.py)
+            with locked(path):
+                ok = self._write(path, line, "a")
+        except OSError as e:
+            logger.warning("feedback lock failed: %s", type(e).__name__)
+            ok = False
         if ok:
             self._recent_feedback.append((now, cleaned))
         return ok

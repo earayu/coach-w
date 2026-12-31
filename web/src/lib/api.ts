@@ -1,4 +1,4 @@
-import type { Credentials } from "./auth";
+import { authHeaders, type Credentials } from "./auth";
 import type { Dashboard, Year } from "./types";
 
 // Same origin in production (Caddy: /v1/* → API). Dev proxies /v1 (vite.config.ts).
@@ -60,10 +60,7 @@ export function publicDashboard(handle: string, year: Year, signal?: AbortSignal
   return get(`/v1/u/${encodeURIComponent(handle)}/dashboard?year=${year}`, {}, signal);
 }
 
+/** The signed-in person's own dashboard: Bearer for an account, invite headers otherwise. */
 export function myDashboard(creds: Credentials, year: Year, signal?: AbortSignal): Promise<Dashboard> {
-  return get(
-    `/v1/me/dashboard?year=${year}`,
-    { "X-Invite-Code": creds.inviteCode, "X-Athlete-Id": creds.athleteId },
-    signal,
-  );
+  return get(`/v1/me/dashboard?year=${year}`, authHeaders(creds), signal);
 }

@@ -4,7 +4,8 @@
 	handle /v1/* {
 		reverse_proxy 127.0.0.1:8000
 	}
-	# Running pages (COCH-27): web/ is built into this Caddy image at /srv/web (web/Dockerfile).
+	# Running pages (COCH-27) and the privacy policy (/privacy, COCH-42): web/ is built into this
+	# Caddy image at /srv/web (web/Dockerfile).
 	# Only these exact prefixes are taken; everything else stays with LiveKit below.
 	handle /web-assets/* {
 		# Vite puts content-hashed names under assets/: cache them for good
@@ -14,7 +15,7 @@
 		encode zstd gzip
 		file_server
 	}
-	@pages path /u/* /app/*
+	@pages path /u/* /app/* /privacy
 	handle @pages {
 		header Cache-Control "no-cache"
 		header Referrer-Policy "no-referrer"

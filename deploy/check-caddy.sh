@@ -38,6 +38,7 @@ check() { # path, expected status, [text the body or headers must contain]
 check /u/demo 200 '<div id="app">'
 check /u/demo?year=2025 200 'cache-control: no-cache'
 check /app/dashboard 200 '<div id="app">'
+check /privacy 200 '<div id="app">'   # App Store privacy policy (COCH-42)
 asset="$(curl -s "$base/u/demo" | grep -o '/web-assets/assets/[^"]*\.js' | head -1)"
 check "$asset" 200 'immutable'
 check /web-assets/assets/missing.js 404
@@ -46,4 +47,5 @@ check / 502                  # → LiveKit (127.0.0.1:7880)
 check /rtc 502
 check /twirp/livekit.RoomService/ListRooms 502
 check /u 502                 # only /u/* is the web; the bare path stays with LiveKit
+check /privacy/x 502         # only the exact /privacy page
 exit "$fail"

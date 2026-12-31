@@ -25,9 +25,12 @@ interface Props {
   cache?: DashCache;
   /** A dashboard the app injected for `initialYear` ("all"), shown before any request returns. */
   boot?: Dashboard | null;
+  /** Bumped by the app page whenever the credentials change (e.g. a refreshed access token).
+   * A page stuck on "unauthorized" retries once; a healthy page ignores it. */
+  authTick?: number;
 }
 
-export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }: Props) {
+export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot, authTick = 0 }: Props) {
   const [year, setYear] = useState<Year>(initialYear);
   // first paint: the app's injected data, else the local copy, else the skeleton
   const [first] = useState(() => {
@@ -41,6 +44,10 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
   const firstLoad = useRef(true);
   const prefetched = useRef(false);
   const [attempt, setAttempt] = useState(0);
+  // the newest credential generation, and the one whose request last answered 401
+  const latestTick = useRef(authTick);
+  latestTick.current = authTick;
+  const unauthorizedTick = useRef<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [active, setActive] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
@@ -89,6 +96,7 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
     preread.current = null;
     setLoading(!shownRaw);
     setError(null);
+    const reqTick = latestTick.current;
     load(year, ctrl.signal)
       .then((d) => {
         const raw = cache ? cache.write(year, d) : JSON.stringify(d);
@@ -107,6 +115,14 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
       .catch((e: unknown) => {
         if ((e as Error).name === "AbortError") return;
         const kind = e instanceof DashboardError ? e.kind : "server";
+        if (kind === "unauthorized") {
+          // sent with credentials the app has replaced since: ask again with the new ones
+          if (latestTick.current > reqTick) {
+            setAttempt((n) => n + 1);
+            return;
+          }
+          unauthorizedTick.current = reqTick;
+        }
         // offline or a server hiccup: keep showing the local copy, quietly
         if (shownRaw && (kind === "network" || kind === "server")) return;
         if (kind !== "network" && kind !== "server") cache?.remove(year);
@@ -118,6 +134,16 @@ export function DashboardPage({ mode, initialYear, load, shareUrl, cache, boot }
     return () => ctrl.abort();
     // `load` is a fresh closure on every render of the parent; the page is keyed by who it loads
   }, [year, attempt]);
+
+  // a 401 from an expired token, healed by a fresh one from the app: if the fresh one arrived while
+  // that request was in flight, retry at once; otherwise retry when it arrives. A page that never
+  // got a 401 ignores new tokens (no remount, no refetch).
+  useEffect(() => {
+    const failed = unauthorizedTick.current;
+    if (failed === null || authTick <= failed) return;
+    unauthorizedTick.current = null;
+    setAttempt((n) => n + 1);
+  }, [authTick]);
 
   // after the first fresh answer, fill the other years in idle time so the first switch is instant too
   // (a year the foreground took over is skipped, and its in-flight answer is dropped, not written)

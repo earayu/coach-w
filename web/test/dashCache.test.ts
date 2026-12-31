@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { dashboardOf, makeRuns } from "../scripts/fixture.mjs";
-import { bootData, dashCache } from "../src/lib/dashCache";
+import { bootData, clearDashCache, dashCache } from "../src/lib/dashCache";
 import type { Dashboard } from "../src/lib/types";
 
 const A = "3f2b8c1e-9a4d-4e7f-b6a1-0c5d2e8f9a7b";
@@ -33,6 +33,24 @@ describe("dashboard cache", () => {
     const b = dashCache(B);
     expect(b.read("all")).toBeNull();
     expect(Object.keys(window.localStorage).some((k) => k.includes(A))).toBe(false);
+  });
+
+  it("keeps a signed-in account apart from the athlete and from another account", () => {
+    dashCache("u:user-a").write("all", all);
+    expect(dashCache("u:user-a").read("all")!.data).toEqual(all);
+    expect(dashCache("u:user-b").read("all")).toBeNull();
+    expect(Object.keys(window.localStorage).some((k) => k.includes("user-a"))).toBe(false);
+    dashCache(A).write("all", all);
+    expect(dashCache("u:user-a").read("all")).toBeNull();
+  });
+
+  it("forgets every copy on sign-out", () => {
+    dashCache(A).write("all", all);
+    dashCache(A).write(2026, y2026);
+    window.localStorage.setItem("unrelated", "1");
+    clearDashCache();
+    expect(dashCache(A).read("all")).toBeNull();
+    expect(window.localStorage.getItem("unrelated")).toBe("1");
   });
 
   it("drops entries that are too old or broken", () => {

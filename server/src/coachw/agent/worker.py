@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -49,8 +50,11 @@ from coachw.protocol import (
 )
 from coachw.providers import (
     attach_workarounds,
+    coach_voice,
     create_agent_session,
     default_provider,
+    engine_of,
+    persona_of,
     set_delegate,
     status_in_instructions,
     uses_advisor,
@@ -97,6 +101,15 @@ def read_session_meta(participant: rtc.RemoteParticipant) -> SessionMeta:
         fallback = session_max_s()
         logger.warning("participant has no valid session metadata; using %ds cap", fallback)
         return SessionMeta(athlete_id="unknown", max_session_s=fallback)
+
+
+def resolve_coach(meta: SessionMeta, env: Mapping[str, str]) -> tuple[str, str]:
+    """(coach id or "", engine id) for this session (COCH-42).
+
+    The coach the phone picked, else the engine id an older build sent (no persona: exactly the
+    coach it had before), else the server default, which may itself be a coach."""
+    requested = meta.requested or default_provider(env)
+    return (requested if persona_of(requested) is not None else ""), engine_of(requested)
 
 
 # A new coach continues what was said this recently (COCH-15), up to this many lines.
@@ -321,10 +334,10 @@ async def entrypoint(ctx: JobContext) -> None:
     brain = CoachBrain(Athlete(athlete_id=meta.athlete_id), tz=tz)
     inbox.attach(brain, participant.identity)
 
-    provider = meta.voice_provider or default_provider(os.environ)
+    coach, provider = resolve_coach(meta, os.environ)
     legacy = not uses_v2_core(provider)
-    logger.info("using voice provider=%s v2_core=%s", provider, not legacy)
-    session = create_agent_session(provider, os.environ)
+    logger.info("using coach=%s voice provider=%s v2_core=%s", coach, provider, not legacy)
+    session = create_agent_session(provider, os.environ, voice=coach_voice(coach, os.environ))
     database_url = os.environ.get("COACHW_DATABASE_URL", "").strip()
     runner = (
         await RunnerContext.open(database_url, meta.user_id, tz)
@@ -369,6 +382,7 @@ async def entrypoint(ctx: JobContext) -> None:
         remember=runner.remember if runner is not None else None,
         forget=runner.forget if runner is not None else None,
         legacy=legacy,
+        persona=persona_of(coach),
     )
     turns = TurnLog()
     turns.attach(session)

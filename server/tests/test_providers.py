@@ -169,5 +169,8 @@ def test_provider_catalog_reflects_configured_keys_and_allowlist():
     # the phone never learns key names (COCH-28)
     assert catalog["openai"].missing_env == ""
 
+    # the allowlist limits the experimental entries; the coaches stay unless it names one
     filtered = provider_catalog(env | {"COACHW_PROVIDERS": "openrouter, qwen, bogus"})
-    assert [p.id for p in filtered] == ["openrouter", "qwen"]
+    assert [p.id for p in filtered] == ["warm", "strict", "buddy", "pacer", "openrouter", "qwen"]
+    only = provider_catalog(env | {"COACHW_PROVIDERS": "pacer,warm,v2_pipeline_sol"})
+    assert [p.id for p in only] == ["warm", "pacer", "v2_pipeline_sol"]

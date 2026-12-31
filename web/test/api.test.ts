@@ -25,6 +25,17 @@ describe("dashboard API", () => {
     expect(init.credentials).toBe("omit");
   });
 
+  it("sends a Bearer token instead of the invite headers for a signed-in account", async () => {
+    const fn = stubFetch(200, { runs: [] });
+    await myDashboard({ accessToken: "h.p.s", athleteId: "a-b" }, "all");
+    const [url, init] = fn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/v1/me/dashboard?year=all");
+    expect(url).not.toContain("h.p.s");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer h.p.s" });
+    expect(init.headers).not.toHaveProperty("X-Invite-Code");
+    expect(init.headers).not.toHaveProperty("X-Athlete-Id");
+  });
+
   it("maps auth and server errors", async () => {
     stubFetch(401);
     await expect(myDashboard({ inviteCode: "x", athleteId: "y" }, "all")).rejects.toMatchObject({ kind: "unauthorized" });

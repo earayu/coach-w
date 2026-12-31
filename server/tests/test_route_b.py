@@ -35,6 +35,7 @@ from coachw.providers import (
     get_realtime_model,
     provider_catalog,
     qwen_live,
+    route_a_default,
     set_delegate,
     status_in_instructions,
     uses_advisor,
@@ -508,8 +509,9 @@ def test_route_b_shows_runner_facing_names_only():
     assert not provider_catalog({})[0].configured
 
 
-def test_route_a_stays_the_default():
-    assert default_provider(BOTH) == SOL and default_provider(DASH) == FAST
+def test_route_a_stays_the_default_engine():
+    assert route_a_default(BOTH) == SOL and route_a_default(DASH) == FAST
+    assert default_provider(BOTH) == "warm"
 
 
 def test_route_b_cores():
