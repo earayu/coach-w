@@ -233,4 +233,9 @@ public enum RunningSyncPlan: Equatable, Sendable {
         guard isEnabled else { return .connect }
         return historyImported == true ? .incremental : .history
     }
+
+    /// Whether a finished history import counts as done (COCH-50). Not when Health gave no runs
+    /// at all: reading may not have been allowed (HealthKit never says), and once it is, the
+    /// next sync has to bring in the whole history, not only the last day.
+    public static func historyImported(afterReading runs: Int) -> Bool { runs > 0 }
 }

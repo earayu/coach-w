@@ -32,9 +32,30 @@ struct HealthOnboardingView: View {
         .preferredColorScheme(.dark)
     }
 
+    /// Centred and roomy at normal sizes. At the largest accessibility sizes (iPhone SE, AX5)
+    /// the words scroll while the buttons stay pinned at the bottom, so 「开启 Apple 健康同步」
+    /// and 「先逛逛」 are always on screen.
     private var content: some View {
         VStack(spacing: 0) {
-            Spacer()
+            GeometryReader { proxy in
+                ScrollView {
+                    column
+                        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            footer
+                // still large, but never so large the buttons push each other off screen
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
+        }
+    }
+
+    private var column: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
             emblem
                 .padding(.bottom, 32)
             Text(FirstRunCopy.title)
@@ -46,23 +67,27 @@ struct HealthOnboardingView: View {
                 .multilineTextAlignment(.center)
                 .contentTransition(.numericText())
                 .padding(.bottom, 14)
-            Text(FirstRunCopy.detail)
+            Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(Theme.secondaryText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            Spacer()
-            footer
-                .padding(.bottom, 24)
+            Spacer(minLength: 24)
         }
         .padding(.horizontal, 28)
         .animation(.easeInOut(duration: 0.3), value: phase)
     }
 
     private var headline: String {
-        if case .celebrating(let runs) = phase { return FirstRunCopy.celebration(runs: runs) }
-        return FirstRunCopy.headline
+        switch phase {
+        case .celebrating(let runs): FirstRunCopy.celebration(runs: runs)
+        case .noRunsYet: FirstRunCopy.noRunsYet
+        default: FirstRunCopy.headline
+        }
+    }
+
+    private var detail: String {
+        phase == .noRunsYet ? FirstRunCopy.noRunsYetDetail : FirstRunCopy.detail
     }
 
     private var emblem: some View {
@@ -92,7 +117,7 @@ struct HealthOnboardingView: View {
     private var emblemSymbol: String {
         switch phase {
         case .celebrating: "checkmark"
-        case .syncing: "figure.run"
+        case .syncing, .noRunsYet: "figure.run"
         default: "heart.fill"
         }
     }
@@ -136,19 +161,22 @@ struct HealthOnboardingView: View {
                     .font(.subheadline.weight(.semibold))
                     .monospacedDigit()
                     .contentTransition(.numericText())
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, minHeight: 54)
                     .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityAddTraits(.updatesFrequently)
-                Button("先去看看，同步在后台继续", action: onSkip)
+                Button(FirstRunCopy.skipWhileSyncing, action: onSkip)
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .frame(minHeight: 44)
             }
-        case .celebrating:
+        case .celebrating, .noRunsYet:
             Text("正在打开你的数据…")
                 .font(.footnote)
                 .foregroundStyle(Theme.secondaryText)
                 .frame(minHeight: 112)
+                .frame(maxWidth: .infinity)
         case .signedOut, .checking, .hidden:
             EmptyView()
         }
@@ -157,5 +185,32 @@ struct HealthOnboardingView: View {
     private var progressText: String {
         if case .syncing(let progress) = phase { return FirstRunCopy.progress(progress) }
         return FirstRunCopy.connecting
+    }
+}
+
+/// Which accounts are done with the guide on this phone (COCH-50), in `UserDefaults`.
+@MainActor
+enum FirstRunRecord {
+    static func isCompleted(_ accountKey: String) -> Bool { load().contains(accountKey) }
+
+    static func mark(_ accountKey: String) {
+        var record = load()
+        record.mark(accountKey)
+        save(record)
+    }
+
+    /// Account deletion: an account signed up again later is a new runner.
+    static func forget(_ accountKey: String) {
+        var record = load()
+        record.forget(accountKey)
+        save(record)
+    }
+
+    private static func load() -> FirstRunCompletions {
+        FirstRunCompletions(stored: UserDefaults.standard.stringArray(forKey: FirstRunCompletions.defaultsKey) ?? [])
+    }
+
+    private static func save(_ record: FirstRunCompletions) {
+        UserDefaults.standard.set(record.stored, forKey: FirstRunCompletions.defaultsKey)
     }
 }

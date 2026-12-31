@@ -122,8 +122,9 @@ final class RunningPageSync {
     }
 
     /// The 「数据」 tab's one button: ask for Health access, keep syncing new runs from now on, and
-    /// bring in every past run right away.
-    func connectHealth() async {
+    /// bring in every past run right away. Says how this call's import ended (COCH-50).
+    @discardableResult
+    func connectHealth() async -> HealthImportResult {
         diag("running_page", "connect health tapped")
         let gen = accountGeneration
         do {
@@ -140,7 +141,7 @@ final class RunningPageSync {
         }
         // history first: an observer query registered now calls back at once, and its sync
         // would take `isSyncing` and make the import skip itself
-        await syncAllHistory()
+        let result = await syncAllHistory()
         // signed out while importing: sync stays off for the next account
         guard gen == accountGeneration else { return staleAccount("connect") }
         if !isEnabled {
@@ -148,6 +149,7 @@ final class RunningPageSync {
             UserDefaults.standard.set(true, forKey: "running_page_sync")
         }
         startObserving()
+        return result
     }
 
     /// The 「立即同步」 button: everything on the first go (or after an interrupted first import),
@@ -275,7 +277,10 @@ final class RunningPageSync {
                 state.anchor = anchor
                 finish(sent: sent, reason: reason)
             } catch {
-                guard gen == accountGeneration else { return staleAccount(reason) }
+                guard gen == accountGeneration else {
+                    staleAccount(reason)
+                    return
+                }
                 fail(error)
             }
         } while runAgain && gen == accountGeneration
@@ -283,11 +288,17 @@ final class RunningPageSync {
 
     /// Every run in Apple Health. Repeatable: what the server already has is skipped here, and
     /// the server merges by workout id anyway.
-    func syncAllHistory() async {
-        guard let settings, settings.isConfigured, !isSyncing else { return }
+    ///
+    /// Health answering with no runs at all leaves the history unimported: reading may simply
+    /// not have been allowed (HealthKit never says), and once it is, 「立即同步」 must bring in
+    /// everything, not only the last day (COCH-50).
+    @discardableResult
+    func syncAllHistory() async -> HealthImportResult {
+        guard let settings, settings.isConfigured else { return .cancelled }
+        guard !isSyncing else { return .busy }
         guard UIApplication.shared.isProtectedDataAvailable else {
             lastError = "手机锁屏时读不到健康数据，解锁后再试。"
-            return
+            return .failed
         }
         let gen = accountGeneration
         isSyncing = true
@@ -318,11 +329,13 @@ final class RunningPageSync {
                 self.progress = SyncProgress(stage: .uploading, done: done, total: pending.count)
             }
             try checkAccount(gen)
-            state.historyImported = true
+            if RunningSyncPlan.historyImported(afterReading: all.count) { state.historyImported = true }
             finish(sent: sent, reason: "history (\(workouts.count) runs)")
+            return all.isEmpty ? .empty : .imported(runs: workouts.count)
         } catch {
             guard gen == accountGeneration else { return staleAccount("history") }
-            fail(error)
+            // locked mid-import: the unlock notification carries on with it
+            return fail(error) ? .failed : .busy
         }
     }
 
@@ -347,8 +360,10 @@ final class RunningPageSync {
         guard generation == accountGeneration else { throw AccountChanged() }
     }
 
-    private func staleAccount(_ what: String) {
+    @discardableResult
+    private func staleAccount(_ what: String) -> HealthImportResult {
         diag("running_page", "account changed mid-sync, dropped (\(what))")
+        return .cancelled
     }
 
     private func finish(sent: Int, reason: String) {
@@ -360,14 +375,18 @@ final class RunningPageSync {
         diag("running_page", "synced \(sent) runs (\(reason))")
     }
 
-    private func fail(_ error: Error) {
+    /// Whether it was a real failure; false when the phone locked mid-sync, which picks up
+    /// again by itself.
+    @discardableResult
+    private func fail(_ error: Error) -> Bool {
         if let hk = error as? HKError, hk.code == .errorDatabaseInaccessible {
             // locked mid-sync: the unlock notification brings us back
             diag("running_page", "health data locked, sync deferred")
-            return
+            return false
         }
         lastError = error.localizedDescription
         diag("running_page", "sync failed: \(error.localizedDescription)")
+        return true
     }
 
     private func save() {

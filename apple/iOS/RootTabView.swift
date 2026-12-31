@@ -23,7 +23,9 @@ struct RootTabView: View {
     /// The account before an edit in Settings started, until the change settles.
     @State private var lastAccountKey: String?
     /// The first ten seconds after a brand-new sign-in (COCH-50).
-    @State private var guide = FirstRunGuide(isCompleted: UserDefaults.standard.bool(forKey: FirstRunGuide.defaultsKey))
+    @State private var guide = FirstRunGuide()
+    /// The guide's HealthKit, cache, import and timer work, cancelled on every account change.
+    @State private var guideTasks: [Task<Void, Never>] = []
     private let runningPage = RunningPageSync.shared
 
     var body: some View {
@@ -36,8 +38,8 @@ struct RootTabView: View {
                 // the tabs stay underneath the guide, so the dashboard is warm when it lifts
                 tabs
                     .overlay {
-                        if showsGuide {
-                            HealthOnboardingView(phase: guide.phase) {
+                        if let phase = guidePhaseOnScreen {
+                            HealthOnboardingView(phase: phase) {
                                 diag("phone-ui", "first-run connect health tapped")
                                 send(.connectTapped)
                             } onSkip: {
@@ -52,8 +54,8 @@ struct RootTabView: View {
         }
         .animation(.easeInOut(duration: 0.3), value: showsWelcome)
         // decided at once for a returning runner: no wait, no flash (COCH-50)
-        .onAppear { send(.account(guideFacts)) }
-        .onChange(of: settings.isConfigured) { _, _ in send(.account(guideFacts)) }
+        .onAppear { guideAccountChanged() }
+        .onChange(of: guideAccountKey) { _, _ in guideAccountChanged() }
         .onChange(of: runningPage.guideProgress) { _, progress in
             if let progress { send(.progress(progress)) }
         }
@@ -86,6 +88,7 @@ struct RootTabView: View {
     private var showsWelcome: Bool {
         #if DEBUG
         if ProcessInfo.processInfo.environment["COACHW_UI_PREVIEW"] != nil { return false }
+        if ProcessInfo.processInfo.environment["COACHW_FIRST_RUN_PREVIEW"] != nil { return false }
         #endif
         return !settings.isConfigured && !isWorkingOut
     }
@@ -116,44 +119,88 @@ struct RootTabView: View {
     // MARK: First-run guide
 
     /// Never over a workout in progress: the coach tab comes first.
-    private var showsGuide: Bool { guide.isPresented && !isWorkingOut }
+    private var showsGuide: Bool { guidePhaseOnScreen != nil }
 
-    /// What decides the guide without asking HealthKit: any run already on this phone, or sync
-    /// already on, means a returning runner.
+    private var guidePhaseOnScreen: FirstRunGuide.Phase? {
+        #if DEBUG
+        // `COACHW_FIRST_RUN_PREVIEW=prompt|syncing|empty`: the guide's screens, for layout checks
+        // (e.g. iPhone SE at the largest text size) without a fresh HealthKit state
+        switch ProcessInfo.processInfo.environment["COACHW_FIRST_RUN_PREVIEW"] {
+        case "prompt": return .prompt
+        case "syncing": return .syncing(.init(stage: .uploading, done: 42, total: 120))
+        case "empty": return .noRunsYet
+        default: break
+        }
+        #endif
+        return guide.isPresented && !isWorkingOut ? guide.phase : nil
+    }
+
+    /// The account the guide is for; nil while nobody is signed in.
+    private var guideAccountKey: String? { settings.isConfigured ? accountKey : nil }
+
+    /// What decides the guide without asking HealthKit or the disk: this account finished it
+    /// before, any run already on this phone, or sync already on, means a returning runner.
     private var guideFacts: FirstRunGuide.Facts {
-        FirstRunGuide.Facts(
-            isSignedIn: settings.isConfigured,
+        let key = guideAccountKey
+        return FirstRunGuide.Facts(
+            accountKey: key,
+            isCompleted: key.map(FirstRunRecord.isCompleted) ?? false,
             hasLocalRuns: runningPage.syncedCount > 0 || !store.records.isEmpty,
             syncEnabled: runningPage.isEnabled
         )
     }
 
-    private func send(_ event: FirstRunGuide.Event) {
-        for effect in guide.handle(event) {
+    /// Another account, or none: whatever the guide was doing for the previous one stops, and
+    /// its late answers are dropped by the generation they carry.
+    private func guideAccountChanged() {
+        if guide.accountKey != guideAccountKey {
+            guideTasks.forEach { $0.cancel() }
+            guideTasks.removeAll()
+        }
+        send(.account(guideFacts))
+    }
+
+    private func send(_ event: FirstRunGuide.Event, generation: Int? = nil) {
+        let effects = guide.handle(event, generation: generation)
+        let gen = guide.generation
+        for effect in effects {
             switch effect {
             case .checkHealthAccess:
-                Task {
+                guideTask {
                     let needed = await runningPage.healthAccessNeeded()
-                    send(.healthAccess(needsRequest: needed))
+                    send(.healthAccess(needsRequest: needed), generation: gen)
+                }
+            case .checkCachedDashboard:
+                guideTask {
+                    let hasRuns = await DashboardDataStore.shared.cachedDashboardHasRuns(for: settings)
+                    send(.cachedDashboard(hasRuns: hasRuns), generation: gen)
                 }
             case .connectHealth:
+                // not cancelled with the rest: RunningPageSync stops an import for a gone account
+                // itself, and cancelling would only turn a healthy import into an error; the
+                // generation drops a result that arrives for another account
                 Task {
-                    await runningPage.connectHealth()
-                    send(runningPage.lastError == nil ? .syncFinished(runs: runningPage.syncedCount) : .syncFailed)
+                    let result = await runningPage.connectHealth()
+                    send(.importFinished(result), generation: gen)
                 }
-            case .markCompleted:
-                UserDefaults.standard.set(true, forKey: FirstRunGuide.defaultsKey)
+            case .markCompleted(let key):
+                FirstRunRecord.mark(key)
                 diag("phone-ui", "first-run guide completed")
             case .showDataTab:
-                tab = .data
                 DashboardDataStore.shared.refresh(settings, force: true)
-            case .endCelebrationLater:
-                Task {
-                    try? await Task.sleep(for: FirstRunGuide.celebration)
-                    send(.celebrationEnded)
+                // a run that started meanwhile keeps the coach tab
+                if !isWorkingOut { tab = .data }
+            case .endClosingBeatLater:
+                guideTask {
+                    try? await Task.sleep(for: FirstRunGuide.closingBeat)
+                    send(.closingBeatEnded, generation: gen)
                 }
             }
         }
+    }
+
+    private func guideTask(_ work: @escaping @MainActor () async -> Void) {
+        guideTasks.append(Task { await work() })
     }
 
     /// Site and account, never the token: a refresh is not another account.

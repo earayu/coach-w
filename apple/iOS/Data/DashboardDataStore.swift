@@ -28,6 +28,8 @@ final class DashboardDataStore {
     private var started = false
     private var bootJSON: Data?
     private var refreshing: Task<Void, Never>?
+    /// Whether the current account's cache on disk lists any run, once the disk has been read.
+    private var cacheCheck: (owner: DashboardCacheOwner, hasRuns: Task<Bool, Never>)?
     private var refreshID: UUID?
     private var lastRefresh: Date?
     /// Foreground returns and tab switches inside this window reuse the last answer.
@@ -49,6 +51,7 @@ final class DashboardDataStore {
         bootJSON = nil
         boot = nil
         owner = nil
+        cacheCheck = nil
         started = true
         isReady = true
         generation += 1
@@ -76,9 +79,11 @@ final class DashboardDataStore {
         generation += 1
         isReady = next == nil
         let disk = disk
+        // the disk actor forgets the old account first, so a late write for it is refused
+        let read = Task { await disk.switchTo(next) }
+        cacheCheck = next.map { ($0, Task { await read.value?.hasRuns ?? false }) }
         Task { [weak self] in
-            // the disk actor forgets the old account first, so a late write for it is refused
-            let loaded = await disk.switchTo(next)
+            let loaded = await read.value
             guard let self, let next, self.owner == next else { return }
             if self.bootJSON == nil, let loaded {
                 self.bootJSON = loaded.json
@@ -94,6 +99,15 @@ final class DashboardDataStore {
             self.isReady = true
             self.refresh(settings)
         }
+    }
+
+    /// Whether `settings`' account has a cached dashboard on this phone that lists any run
+    /// (COCH-50: a returning runner skips the first-run guide). Answers as soon as the disk has
+    /// been read, never waiting for the network.
+    func cachedDashboardHasRuns(for settings: AppSettings) async -> Bool {
+        use(settings)
+        guard let owner = Self.owner(for: settings), let check = cacheCheck, check.owner == owner else { return false }
+        return await check.hasRuns.value
     }
 
     /// Fetches the dashboard in the background; skipped when one ran moments ago unless forced
@@ -139,6 +153,8 @@ private actor DashboardDisk {
     struct Loaded: Sendable {
         let json: Data
         let scripts: DashboardBridge.PreparedBootData
+        /// Worked out here, off the main thread, with the rest.
+        let hasRuns: Bool
     }
 
     private let cache: DashboardCache
@@ -155,7 +171,7 @@ private actor DashboardDisk {
             return nil
         }
         guard let scripts = DashboardBridge.prepareBootData(json: entry.json, origin: owner.origin) else { return nil }
-        return Loaded(json: entry.json, scripts: scripts)
+        return Loaded(json: entry.json, scripts: scripts, hasRuns: entry.hasRuns)
     }
 
     /// Checks a server answer and keeps it, unless `owner` is no longer the account on disk.
@@ -164,6 +180,6 @@ private actor DashboardDisk {
         let json = try DashboardAPI.decode(status: status, data: data)
         guard let scripts = DashboardBridge.prepareBootData(json: json, origin: owner.origin) else { return nil }
         try cache.write(json, for: owner)
-        return Loaded(json: json, scripts: scripts)
+        return Loaded(json: json, scripts: scripts, hasRuns: DashboardCache.Entry.hasRuns(json))
     }
 }

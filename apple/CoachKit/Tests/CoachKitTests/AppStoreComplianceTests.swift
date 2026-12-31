@@ -121,7 +121,8 @@ private func text(_ path: String) throws -> String {
             }
         }
     }
-    for line in [FirstRunCopy.title, FirstRunCopy.headline, FirstRunCopy.detail, FirstRunCopy.connect, FirstRunCopy.skip] {
+    for line in [FirstRunCopy.title, FirstRunCopy.headline, FirstRunCopy.detail, FirstRunCopy.connect, FirstRunCopy.skip,
+                 FirstRunCopy.skipWhileSyncing, FirstRunCopy.noRunsYet, FirstRunCopy.noRunsYetDetail] {
         for word in banned where contains(word: word, in: line.lowercased()) { hits.append("FirstRunCopy: \(line)") }
     }
     #expect(hits.isEmpty, "\(hits)")

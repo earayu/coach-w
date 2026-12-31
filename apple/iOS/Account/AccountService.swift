@@ -59,8 +59,11 @@ enum AccountService {
     /// did not confirm, and then nothing local is touched.
     static func deleteAccount(settings: AppSettings) async throws {
         let base = settings.apiBaseURL
+        let accountKey = settings.accountKey
         let (_, status) = try await settings.perform { try AuthAPI.deleteAccountRequest(base: base, credentials: $0) }
         try AuthAPI.checkDeleted(status: status)
+        // the same Apple ID signed up again is a new runner and gets the first-run guide
+        FirstRunRecord.forget(accountKey)
         settings.inviteCode = ""
         let count = await settings.auth.clear()
         await endAccount(settings: settings, count: count)
