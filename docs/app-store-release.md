@@ -188,7 +188,7 @@ The AI coach's advice is for everyday training only and is not medical advice.
 | 家庭共享 | 关 | 关 |
 
 - 审核截图：用付费墙页面（「设置」→「会员与语音额度」），截图里要能看到价格、周期、自动续订说明、「恢复购买」、隐私政策和使用条款链接。
-- 服务端需配置同样的两个产品 ID（COCH-45 的 billing 设置）。目前权益靠客户端提交交易确认：App 把 StoreKit 2 已验证交易的 JWS 发到 `POST /v1/me/subscription/apple`，服务端校验后写入权益，App 再用 `GET /v1/me/entitlement` 刷新；交易绑定当前 Coach W 账号，账号不符返回 403 / 409。提审前用沙盒账号走一遍：购买 → 权益生效 → 删除重装后先登录原账号再「恢复购买」→ 权益恢复。服务端还没有 App Store Server Notifications 回调，续费 / 退款靠 App 启动和登录时的 `Transaction.updates` / `currentEntitlements` 同步，无需在 App Store Connect 配置通知地址。
+- 服务端需配置同样的两个产品 ID（COCH-45 的 billing 设置）。目前权益靠客户端提交交易确认（`apple/iOS/Billing/Billing.swift`）：购买成功后，App 把已验证交易提交到 `POST /v1/me/subscription/apple`，直接使用它返回的权益（交易绑定当前 Coach W 账号，账号不符返回 403 / 409），服务端确认 Pro 后才 `finish()`；App 持续监听 `Transaction.updates`（续费、家长批准购买、在别处购买、退款）；启动或登录时通过 `GET /v1/me/entitlement` 查询服务端权益，并补送 `Transaction.unfinished` 里的未完成交易；「恢复购买」时提交 `currentEntitlements` 中的有效订阅；退款 / 撤销上报后再调用 `GET /v1/me/entitlement` 复核，确认服务端已降级才 `finish()`。提审前用沙盒账号走一遍：购买 → 权益生效 → 删除重装后先登录原账号再「恢复购买」→ 权益恢复。服务端还没有 App Store Server Notifications 回调，以上流程不依赖它，无需在 App Store Connect 配置 App Store Server Notifications。
 
 ## 6. 给审核员的 Review Notes 模板
 
