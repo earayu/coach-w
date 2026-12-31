@@ -66,6 +66,10 @@ final class VoiceSession: NSObject {
     var isUserSpeaking: Bool { machine.isUserSpeaking }
     var reconnects: Int { machine.reconnects }
     var isActive: Bool { machine.isActive }
+
+    /// When the server last said today's voice minutes are used up (429): the coach tab offers
+    /// Pro once, gently (COCH-46).
+    private(set) var quotaExhaustedAt: Date?
     /// The server ended the session on purpose (length cap, removed), as opposed to the user.
     var endedByServer: Bool { machine.phase == .failed(.sessionEndedByServer) }
     /// What the watch shows of the coach (spec 7.6).
@@ -341,6 +345,7 @@ final class VoiceSession: NSObject {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 log.error("voice token request failed: \(error.localizedDescription, privacy: .public)")
+                if case TokenError.quotaExhausted = error { self.quotaExhaustedAt = .now }
                 self.dispatch(.tokenFailed(
                     generation: gen, drop: Self.drop(for: error), message: error.localizedDescription
                 ))

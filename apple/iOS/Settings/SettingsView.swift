@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var confirmSignOut = false
     @State private var confirmDelete = false
     @State private var accountBusy: String?
+    @State private var showPaywall = false
+    private let billing = Billing.shared
     private let runningPage = RunningPageSync.shared
 
     var body: some View {
@@ -62,8 +64,10 @@ struct SettingsView: View {
                 } header: {
                     Text("AI 教练")
                 } footer: {
-                    Text("在手机或手表上开始跑步，教练就自动陪你；跑完陪你聊几句，安静 2 分钟后自己离开。关掉后只由手表记录和震动。换教练在「AI 教练」页左上角的「切换教练」，下次接通时生效。")
+                    Text("在手机或手表上开始跑步，教练就自动陪你；跑完陪你聊几句，安静 2 分钟后自己离开。关掉后只由手表记录和震动。换教练在「AI 教练」页左上角的「换教练」，下次接通时生效。")
                 }
+
+                membershipSection
 
                 Section {
                     Button {
@@ -94,6 +98,17 @@ struct SettingsView: View {
                     Text("上面是这台手机的随机编号，不含姓名，联系客服时点按复制。诊断日志只记录按钮和连接状态，不含心率、位置和聊天内容。")
                 }
 
+                Section {
+                    Link(destination: LegalLinks.privacyPolicy) {
+                        Label("隐私政策", systemImage: "hand.raised")
+                    }
+                    Link(destination: LegalLinks.termsOfUse) {
+                        Label("使用条款", systemImage: "doc.text")
+                    }
+                } header: {
+                    Text("关于")
+                }
+
                 #if DEBUG
                 developerSection
                 #endif
@@ -122,6 +137,10 @@ struct SettingsView: View {
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
+        .sheet(isPresented: $showPaywall) {
+            ProPaywallView(settings: settings)
+        }
+        .task { await billing.refreshEntitlement() }
         .confirmationDialog("退出登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { Task { await signOut() } }
             Button("取消", role: .cancel) {}
@@ -133,6 +152,35 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将永久删除你的账号，以及全部跑步数据、教练记忆和公开主页，无法恢复。Apple 健康里的记录不受影响。")
+        }
+    }
+
+    // MARK: Membership
+
+    private var membershipSection: some View {
+        Section {
+            Button {
+                diag("phone-ui", "membership opened from settings")
+                showPaywall = true
+            } label: {
+                HStack {
+                    Label(billing.isPro ? "Pro 会员" : "免费体验", systemImage: billing.isPro ? "crown.fill" : "waveform")
+                        .foregroundStyle(billing.isPro ? Theme.accent : .white)
+                    Spacer()
+                    if let entitlement = billing.entitlement {
+                        Text("今日还剩 \(entitlement.remainingWholeMinutes) 分钟")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.tertiaryText)
+                }
+            }
+        } header: {
+            Text("会员与语音额度")
+        } footer: {
+            Text("跑步数据、地图轨迹、年度热力图与高清海报永久免费；AI 语音陪跑每天可免费体验，Pro 解锁每日长时陪跑。")
         }
     }
 

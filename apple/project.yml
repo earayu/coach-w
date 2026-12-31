@@ -16,8 +16,8 @@ settings:
     CURRENT_PROJECT_VERSION: "18"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     GENERATE_INFOPLIST_FILE: YES
-    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w reads your runs and routes to show your running stats, and your live metrics so the coach can follow your run."
-    INFOPLIST_KEY_NSHealthUpdateUsageDescription: "coach-w saves workouts recorded on your Apple Watch to Health."
+    INFOPLIST_KEY_NSHealthShareUsageDescription: "coach-w 读取你的跑步记录、路线和跑步时的心率、配速，用来生成你的跑步统计与主页，并让 AI 教练了解你此刻的状态。"
+    INFOPLIST_KEY_NSHealthUpdateUsageDescription: "coach-w 把你用 Apple Watch 记录的跑步保存到「健康」。"
 
 packages:
   CoachKit:
@@ -45,11 +45,11 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - audio
-        NSMicrophoneUsageDescription: "coach-w uses the microphone so you can talk to your coach during a workout."
-        NSLocationWhenInUseUsageDescription: "coach-w uses your location so the coach can tell you where you are and what is nearby, like a toilet or a shop. The lookup runs on this iPhone with Apple Maps."
-        NSSpeechRecognitionUsageDescription: "coach-w turns what you said while the coach was offline into text, so the coach still hears it once you are back online."
-        NSPhotoLibraryAddUsageDescription: "coach-w saves the running posters you share to your photo library."
-        NSLocalNetworkUsageDescription: "coach-w connects to a coach server on your local network during development."
+        NSMicrophoneUsageDescription: "跑步时用麦克风和 AI 教练对话：问配速、聊状态，教练才能听见你说话。"
+        NSLocationWhenInUseUsageDescription: "跑步时你问教练「附近有没有洗手间、便利店」，coach-w 会用你的位置在这台 iPhone 上用 Apple 地图查一查。"
+        NSSpeechRecognitionUsageDescription: "信号不好时你对教练说的话，会在这台 iPhone 上转成文字，等网络恢复后再告诉教练。"
+        NSPhotoLibraryAddUsageDescription: "把你生成的跑步海报保存到相册，方便分享。"
+        NSLocalNetworkUsageDescription: "coach-w 只在连接同一 Wi-Fi 下的教练服务时使用本地网络。"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     entitlements:
@@ -88,7 +88,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         WKBackgroundModes:
           - workout-processing
-        NSLocationWhenInUseUsageDescription: "coach-w records your route during outdoor workouts and saves it to Health with the workout."
+        NSLocationWhenInUseUsageDescription: "户外跑步时记录你的路线，和这次跑步一起存进「健康」。"
     entitlements:
       path: Watch/CoachWWatch.entitlements
       properties:
@@ -111,6 +111,8 @@ schemes:
         CoachWWatch: all
     run:
       config: Debug
+      # local StoreKit testing without App Store Connect (COCH-46)
+      storeKitConfiguration: CoachW.storekit
   CoachWWatch:
     build:
       targets:

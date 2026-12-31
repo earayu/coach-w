@@ -12,11 +12,13 @@ struct SessionGrant: Decodable, Sendable {
 /// One voice provider reported by `POST /v1/providers`.
 struct ServerProvider: Decodable, Sendable, Identifiable, Equatable {
     let id: String
-    let title: String
-    let detail: String
+    let title: String?
+    let detail: String?
     let kind: String
     let configured: Bool
-    let missingEnv: String
+    /// Only runner-facing coaches have one (COCH-42).
+    let tagline: String?
+    let isDefault: Bool?
 }
 
 /// Available voice providers and server default from `POST /v1/providers`.
@@ -27,7 +29,12 @@ struct ProviderCatalog: Decodable, Sendable, Equatable {
     /// The coaches to offer, named by CoachKit so no vendor or model name reaches the screen.
     var coachChoices: [CoachChoice] {
         CoachChoice.list(
-            providers: providers.map { VoiceProviderInfo(id: $0.id, kind: $0.kind, configured: $0.configured) },
+            providers: providers.map {
+                VoiceProviderInfo(
+                    id: $0.id, kind: $0.kind, configured: $0.configured, title: $0.title ?? "",
+                    detail: $0.detail ?? "", tagline: $0.tagline ?? "", isDefault: $0.isDefault ?? false
+                )
+            },
             defaultID: defaultProvider
         )
     }
@@ -48,8 +55,8 @@ enum TokenError: LocalizedError {
         switch self {
         case .invalidBaseURL: "服务地址不对"
         case .unknownInvite: "登录已过期，请到设置里重新登录"
-        case .quotaExhausted: "今天的教练时长已经用完，明天再来"
-        case .providerUnavailable: "这位教练暂时不在，换「推荐教练」试试"
+        case .quotaExhausted: "今天的语音陪跑时长用完了，手表照常记录"
+        case .providerUnavailable: "这位教练暂时不在，换一位教练试试"
         case .server: "服务暂时不可用，请稍后再试"
         }
     }

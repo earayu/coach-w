@@ -8,8 +8,8 @@ import SwiftUI
 struct CoachHomeView<Records: View>: View {
     let voice: VoiceVisualState
     let isConfigured: Bool
-    /// What the coach is called, e.g. 「推荐教练」 or 「深度教练」; never a model name.
-    let coachTitle: String
+    /// The chosen coach's name, e.g. 「林教练」; never a model name.
+    let coachName: String
     /// Starting a run also brings the coach (spec 7.6).
     var coachJoinsWorkouts = true
     let lastError: String?
@@ -65,7 +65,7 @@ struct CoachHomeView<Records: View>: View {
                 HStack(spacing: 6) {
                     Image(systemName: "person.wave.2.fill")
                         .font(.caption.weight(.semibold))
-                    Text("切换教练")
+                    Text("换教练")
                         .font(.footnote.weight(.semibold))
                 }
                 .foregroundStyle(.white.opacity(0.9))
@@ -75,7 +75,7 @@ struct CoachHomeView<Records: View>: View {
                 .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
-            .accessibilityHint("当前是\(coachTitle)")
+            .accessibilityHint("当前是\(coachName)")
 
             Spacer()
 
@@ -130,11 +130,11 @@ struct CoachHomeView<Records: View>: View {
             } else if voice.isActive {
                 HStack(spacing: 6) {
                     Circle().fill(voice.color).frame(width: 6, height: 6)
-                    Text("\(coachTitle) · \(voice.label)")
+                    Text("\(coachName) · \(voice.label)")
                 }
                 .foregroundStyle(Theme.secondaryText)
             } else {
-                Text(coachJoinsWorkouts ? "\(coachTitle) · 随时陪跑" : "\(coachTitle) · 按需呼叫")
+                Text(coachJoinsWorkouts ? "\(coachName)陪跑 · 开跑就接通" : "\(coachName)陪跑 · 需要时呼叫")
                     .foregroundStyle(Theme.secondaryText)
             }
         }
@@ -259,7 +259,9 @@ private struct PressScaleStyle: ButtonStyle {
     }
 }
 
-/// 「切换教练」: pick the coach by how it coaches, never by model; and call it for a chat.
+/// 「换教练」 (COCH-46): a bottom sheet of coach cards, each with its name, style, a line in its
+/// own voice and how it coaches. The pick is remembered and applies the next time the coach
+/// connects. Never a model, vendor or test line: CoachKit filters those out.
 struct CoachPickerSheet: View {
     @Bindable var settings: AppSettings
     let catalog: CoachCatalog
@@ -268,77 +270,76 @@ struct CoachPickerSheet: View {
     let onOpenSettings: () -> Void
     @Environment(\.dismiss) private var dismiss
 
+    private var selectedID: String {
+        CoachChoice.selected(saved: settings.voiceProvider, in: catalog.choices).id
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                if settings.isConfigured {
-                    Section {
-                        ForEach(catalog.choices) { choice in
-                            Button {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if settings.isConfigured {
+                        Text("选一位陪你跑的教练")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.secondaryText)
+                            .padding(.horizontal, 4)
+                        ForEach(Array(catalog.choices.enumerated()), id: \.element.id) { index, choice in
+                            CoachCard(choice: choice, index: index, isSelected: choice.id == selectedID) {
                                 diag("phone-ui", "coach chosen")
-                                settings.voiceProvider = choice.id
-                            } label: {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(choice.title)
-                                            .font(.body.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                        Text(choice.detail)
-                                            .font(.caption)
-                                            .foregroundStyle(Theme.secondaryText)
-                                    }
-                                    Spacer()
-                                    if CoachChoice.effectiveID(saved: settings.voiceProvider, in: catalog.choices) == choice.id {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
+                                withAnimation(.spring(duration: 0.3)) { settings.voiceProvider = choice.id }
                             }
-                            .buttonStyle(.plain)
                         }
                         if catalog.isLoading, catalog.choices.count <= 1 {
-                            HStack {
+                            HStack(spacing: 10) {
                                 ProgressView()
-                                Text("正在找可用的教练…")
+                                Text("正在请教练们就位…")
                                     .font(.footnote)
                                     .foregroundStyle(Theme.secondaryText)
                             }
+                            .padding(.horizontal, 4)
                         }
-                    } footer: {
-                        Text("换教练后，下次接通时生效。")
-                    }
-
-                    if !isVoiceActive {
-                        Section {
+                        Text(isVoiceActive ? "换教练后，下次接通时生效。" : "换好后，开始跑步时就由这位教练陪你。")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.tertiaryText)
+                            .padding(.horizontal, 4)
+                        if !isVoiceActive {
                             Button {
                                 dismiss()
                                 onTalkNow()
                             } label: {
                                 Label("现在和教练聊聊", systemImage: "waveform")
                                     .font(.body.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
-                        } footer: {
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.accent)
+                            .padding(.top, 6)
                             Text("不跑步也能聊：问问训练安排，或者说说今天的状态。")
+                                .font(.caption)
+                                .foregroundStyle(Theme.tertiaryText)
+                                .padding(.horizontal, 4)
                         }
-                    }
-                } else {
-                    Section {
-                        Button("去登录") {
-                            // asks for Settings once this sheet has gone (the parent's onDismiss)
-                            onOpenSettings()
-                            dismiss()
+                    } else {
+                        VStack(spacing: 14) {
+                            Text("登录后，就能选择陪你跑的教练。")
+                                .foregroundStyle(Theme.secondaryText)
+                            Button("去登录") {
+                                // asks for Settings once this sheet has gone (the parent's onDismiss)
+                                onOpenSettings()
+                                dismiss()
+                            }
+                            .font(.body.weight(.semibold))
                         }
-                        .font(.body.weight(.semibold))
-                    } footer: {
-                        Text("登录后，就能选择陪你跑的教练。")
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 40)
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 24)
             }
-            .scrollContentBackground(.hidden)
             .background(Theme.canvas)
-            .navigationTitle("切换教练")
+            .navigationTitle("换教练")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -349,8 +350,90 @@ struct CoachPickerSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.canvas)
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .task { catalog.refresh(settings) }
+    }
+}
+
+/// One coach: a monogram, the name and style, a line in its voice, and how it coaches.
+private struct CoachCard: View {
+    let choice: CoachChoice
+    let index: Int
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    /// Each coach keeps its own color, by position in the server's list.
+    private static let palette: [(Color, Color)] = [
+        (Theme.accent, Color(hex: 0x4BE37A)),
+        (Theme.orange, Theme.red),
+        (Theme.teal, Theme.blue),
+        (Theme.yellow, Theme.orange),
+        (Theme.pink, Color(hex: 0xBF5AF2)),
+    ]
+
+    private var colors: (Color, Color) { Self.palette[index % Self.palette.count] }
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(alignment: .top, spacing: 14) {
+                Text(String(choice.name.prefix(1)))
+                    .font(.system(size: 22, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.black)
+                    .frame(width: 48, height: 48)
+                    .background(
+                        LinearGradient(colors: [colors.0, colors.1], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: Circle()
+                    )
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(choice.name)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        if !choice.style.isEmpty {
+                            Text(choice.style)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(colors.0)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(colors.0.opacity(0.14), in: Capsule())
+                        }
+                        if choice.isDefault, !choice.tagline.isEmpty {
+                            Text("推荐")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.secondaryText)
+                        }
+                    }
+                    if !choice.tagline.isEmpty {
+                        Text("「\(choice.tagline)」")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    Text(choice.detail)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Theme.accent : Theme.tertiaryText)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(isSelected ? colors.0.opacity(0.10) : Theme.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(isSelected ? colors.0.opacity(0.8) : .white.opacity(0.06), lineWidth: isSelected ? 1.5 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

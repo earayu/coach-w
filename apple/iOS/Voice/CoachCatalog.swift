@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 /// The coaches the server offers, fetched in the background at launch and when the account
-/// changes, so the coach tab and its 「切换教练」 sheet open with the list already there.
+/// changes, so the coach tab and its 「换教练」 sheet open with the list already there.
 @MainActor
 @Observable
 final class CoachCatalog {
@@ -16,10 +16,13 @@ final class CoachCatalog {
 
     private init() {}
 
-    /// The name of the coach that will come next time.
-    func title(for settings: AppSettings) -> String {
-        CoachChoice.title(for: settings.voiceProvider, in: choices)
+    /// The coach that will come next time.
+    func selected(for settings: AppSettings) -> CoachChoice {
+        CoachChoice.selected(saved: settings.voiceProvider, in: choices)
     }
+
+    /// The name of the coach that will come next time, e.g. 「林教练」.
+    func name(for settings: AppSettings) -> String { selected(for: settings).name }
 
     func refresh(_ settings: AppSettings, force: Bool = false) {
         let key = settings.accountKey
