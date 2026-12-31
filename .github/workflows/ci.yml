@@ -57,10 +57,38 @@ jobs:
           LIVEKIT_API_KEY: ci
           LIVEKIT_API_SECRET: ci-secret
           POSTGRES_PASSWORD: ci
+      - run: docker build -t coachw-caddy:ci web
+      - run: ./deploy/check-caddy.sh coachw-caddy:ci
       - run: docker build -t coachw-server:ci server
       - run: >-
           docker run --rm coachw-server:ci python -c
           "import coachw.api.app, coachw.agent.worker, coachw.db.migrate, coachw.api.migrate_running_page"
+  web:
+    # Playwright 1.59 cannot install Chromium on ubuntu-latest (26.04) yet
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run smoke
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-smoke
+          path: web/artifacts/
+          if-no-files-found: ignore
   coachkit:
     runs-on: macos-latest
     defaults:

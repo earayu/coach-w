@@ -8,8 +8,10 @@ Deployed and verified on 2026-11-22 on a 2 vCPU / 4 GB Hong Kong host (Ubuntu 24
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | the five services (`postgres:16-alpine` listens on 127.0.0.1 only, 384 MB limit, own `postgres_data` volume), all with host networking (as in LiveKit's VM guide; WebRTC needs the host's UDP ports) |
-| `Caddyfile` | TLS for `COACHW_DOMAIN`; `/v1/*` → token API, everything else → LiveKit signalling |
+| `docker-compose.yml` | the five services (Caddy is built from `../web/Dockerfile`) (`postgres:16-alpine` listens on 127.0.0.1 only, 384 MB limit, own `postgres_data` volume), all with host networking (as in LiveKit's VM guide; WebRTC needs the host's UDP ports) |
+| `Caddyfile` | TLS for `COACHW_DOMAIN`; `/v1/*` → token API; `/u/*`, `/app/*` → the running pages' `index.html`, `/web-assets/*` → their static files (hashed names cached for a year); everything else → LiveKit signalling |
+| `check-caddy.sh` | validates the Caddyfile in the built Caddy image and checks every route over HTTP (CI runs it) |
+| `../web/Dockerfile` | the Caddy image: `caddy:2.11.9` plus the built running pages (no Node at run time) |
 | `livekit.yaml` | production LiveKit config; keys, webhook key and public IP come from the environment |
 | `livekit.dev.yaml` | local config used by `scripts/dev.sh` |
 | `.env.example` | every setting; copy to `deploy/.env` on the host |
@@ -53,6 +55,7 @@ curl -X POST https://coach.example.com/v1/session \
   -H 'Content-Type: application/json' \
   -d '{"invite_code":"<code>","athlete_id":"'"$(uuidgen)"'"}'   # 200, server_url wss://coach.example.com
 curl -X POST https://coach.example.com/livekit/webhook          # 404: the webhook is internal
+curl -sI https://coach.example.com/u/<handle> | head -1         # 200: the running page (its data 404s until public)
 ```
 
 Voice smoke test against the host, from a Mac with the server deps (`cd server && uv sync`). It reads the agent log over SSH to check that `get_metrics` was called, and records the ICE path (`udp` or `tcp ...:7881`) in `artifacts/smoke_voice.json`:

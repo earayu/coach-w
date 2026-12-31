@@ -27,6 +27,7 @@ Qwen Realtime（DashScope）
 - **代码决定什么时候说，模型决定怎么说。** 导演、事件引擎和提示队列（优先级、冷却、过期、不打断用户）挑选时机；实时模型把每条提示说成自然的话。
 - **一个内核，多个运动档案。** `profiles/` 之外不写运动类型分支。
 - **可选的 running_page 同步。** 主人可以把 Apple 健康里的每次跑步发布到 [running_page](https://github.com/yihong0618/running_page) 主页：每次跑完 HealthKit 在后台唤醒 App，原始路线只存在服务器上，主页去掉每条路线的起点和终点后再公开（spec 11.1、`deploy/README.md`）。
+- **跑步主页。** 公开主页 `/u/{handle}` 和 App 内嵌页：年度总计、荧光轨迹地图、打卡热力图、路线卡片墙，一键生成 1080×1920 分享海报；全部在浏览器里用已隐私裁剪的路线绘制（spec 11.3、`web/`）。
 
 ## 仓库结构
 
@@ -34,14 +35,15 @@ Qwen Realtime（DashScope）
 apple/CoachKit/     Swift 包：线协议和与平台无关的逻辑
 apple/iOS, Watch/   iPhone 和 watchOS App（M1）
 server/             Python：教练 Agent、token API、运动档案
+web/                跑步主页（Preact + Vite），静态文件由 Caddy 提供
 protocol/fixtures/  线协议规范样例，两端共用
-deploy/             docker compose：Caddy、LiveKit、token API、教练 Agent
+deploy/             docker compose：Caddy（含主页静态文件）、LiveKit、token API、教练 Agent、PostgreSQL
 docs/               设计文档和准备清单
 ```
 
 ## 开发
 
-需要 macOS + Xcode（Swift 6）和 [uv](https://docs.astral.sh/uv/)。
+需要 macOS + Xcode（Swift 6）、[uv](https://docs.astral.sh/uv/) 和 Node 22+（`web/`）。
 
 ```sh
 ./scripts/check.sh      # 全部检查，提交前必须通过

@@ -598,13 +598,13 @@ docs/                文档
 - 一台 Linux 云主机（2 核 4G 起），公网 IPv4，一个域名。
 - 地域：中国内地服务器用域名对外提供 80/443 服务需 ICP 备案；未备案时选香港。DashScope 走北京节点。
 - 形态：`deploy/docker-compose.yml`，四个服务 Caddy、LiveKit Server（v1.13.11，与本机验证用的二进制同版本）、api、agent，全部 host 网络（与 LiveKit 官方 VM 方案一致：WebRTC 要直接用主机的 UDP 端口）。api 和 agent 共用 `server/Dockerfile` 构建的镜像。操作步骤见 `deploy/README.md`。
-- Caddy 给一个域名签 TLS：`/v1/*` 转 token API，其余转 LiveKit 信令（WebSocket）。webhook 路径不对外。
+- Caddy 给一个域名签 TLS：`/v1/*` 转 token API；`/u/*`、`/app/*`、`/web-assets/*` 是跑步主页的静态文件，打进 Caddy 镜像（11.3）；其余转 LiveKit 信令（WebSocket）。webhook 路径不对外。
 - 端口，按 LiveKit 官方文档（[Ports and firewall](https://docs.livekit.io/transport/self-hosting/ports-firewall/)、[Virtual machines](https://docs.livekit.io/transport/self-hosting/vm/)，2026-11-21 核对）：
 
 | 端口 | 用途 | 对外 |
 |---|---|---|
 | 80/TCP | Let's Encrypt 签发、跳转 HTTPS | 是 |
-| 443/TCP | Caddy：token API + LiveKit 信令 | 是 |
+| 443/TCP | Caddy：token API、跑步主页、LiveKit 信令 | 是 |
 | 7881/TCP | WebRTC over TCP（UDP 不通时） | 是 |
 | 50000–60000/UDP | WebRTC 媒体（每个参与者用两个端口） | 是 |
 | 7880/TCP | LiveKit API / 信令，只绑 127.0.0.1，经 Caddy 访问 | 否 |
@@ -659,12 +659,26 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 - **测试**：`tests/test_db.py`（表结构、约束、迁移幂等）、`tests/test_privacy.py`（裁剪、环线、8 字路线穿过起点、稀疏点跨家两侧、简化不切进隐私圈、随机路线的线段距离、polyline、抽稀上限）、`tests/test_dashboard.py`（统计、按年、权限边界、跨邀请码 403、GET 不建行、handle、重算裁剪）、`tests/test_running_page.py`（上传 / 导出兼容、多租户）、`tests/test_migrate_running_page.py`（112 条导入、无损、幂等）。需要 `COACHW_TEST_DATABASE_URL`（CI 用 `postgres:16-alpine` 服务）；本机没设时这些测试跳过，CI 里没设则失败。
 - **待验证**（14.2）：香港机上 112 条真实记录的导入与导出比对；`postgres` 容器在 2 核 4G 上和 LiveKit、Agent 一起时的内存。
 
+### 11.3 跑步主页与分享海报（2027-01-01，维护者要求，COCH-27）
+
+普通跑者从 Apple 健康同步跑步后，立刻有一个好看的跑步主页，并能一键生成分享长图。代码在 `web/`。
+
+- **两个页面**：公开主页 `/u/{handle}`（免登录，调 `GET /v1/u/{handle}/dashboard`；404、不合法的 handle 都显示同一句"该跑步主页未公开或不存在"，不合法的 handle 连请求都不发）；App 内嵌页 `/app/dashboard`（P1.3 的 iOS WebView 加载，调 `GET /v1/me/dashboard`）。两页共用同一套组件，年份用 `?year=YYYY`（只在公开页写回地址栏）。
+- **凭证不进 query string**（防日志、Referer）：App 在页面加载前注入 `window.__COACHW_AUTH__ = { inviteCode, athleteId }`（之后注入时再派发 `coachw:auth` 事件），或用 URL 片段 `#invite=…&athlete=…`（片段不发给服务器，读完立刻 `history.replaceState` 清掉）；读到后存进 `sessionStorage`，同一 WebView 刷新还能用。请求只用 `X-Invite-Code` / `X-Athlete-Id` 头，`credentials: omit`，页面 `<meta name="referrer" content="no-referrer">`。没有凭证时显示"请在 Coach W App 内打开"，不报错。
+- **只做跑步、手机优先**：390×844 竖屏是第一目标（无横向滚动，按钮 ≥ 36 px），桌面 1280×800 自适应。不做 GitHub / 博客链接、配置文案、宽表格。模块：年份切换 + 总距离与 6 个指标卡（次数、活跃天数、平均配速 `M'SS"`、平均心率、最长单次、最热月份）；轨迹地图；打卡热力图（周一开头，手机上横向滑动、默认滚到最近一周，点格子看当天公里数和次数）；月度跑量柱状图；路线海报墙（每次室外跑一张发光路线卡，点开生成单次海报）；跑步卡片列表（全部 / 室外 / 室内筛选，点一下在地图上高亮并显示单次指标）。
+- **地图不用底图**：解码服务端已裁剪的 `summary_polyline`（Google polyline 精度 5），Web 墨卡托投影后画在自绘的暗色网格画布上（叠加发光，选中的路线橙色高亮并标起终点）。不依赖任何地图服务和 API Key，中国内地和海外打开一样快，不会有加载失败的灰色瓦片；没有底图也就没有 WGS-84 → GCJ-02 偏移问题。路线按地点分组（中心相距 40 公里内算一组），默认显示跑得最多的一组，出差的路线在"区域 2"里，不会把常跑的城市缩成一个点。单指横向拖动平移（竖向留给页面滚动），双指缩放，鼠标拖动和滚轮，另有放大 / 缩小 / 全部按钮。室内跑和裁剪后没有路线的跑步不画，地图上写明。
+- **分享海报**：浏览器里用 Canvas 画 360×640 的版面，按 3 倍输出 1080×1920 PNG（测试也覆盖 2 倍）。两种：年度 / 总计（主要区域的全部路线、总公里数、6 个指标、年度热力图或最近 24 个月柱状图、`Coach W` 落款，公开页带主页地址）和单次（发光路线、距离、配速、时长、心率、爬升；室内跑画一条脉搏线）。只用解码后的折线和数字，不加载任何图片或字体，画布不会被跨域污染，`toBlob` 一定可用；只画服务端已裁剪的折线，不含 `athlete_id`，文件名只有日期或年份。弹窗预览后"保存 / 分享图片"：支持 `navigator.share({ files })` 时调起系统分享，否则下载，并提示长按图片保存。公开页有"复制主页链接"。
+- **托管**：Vite 构建成静态文件（`base` 为 `/web-assets/`），`web/Dockerfile` 两阶段把它打进 `caddy:2.11.9` 镜像的 `/srv/web`，compose 的 caddy 服务改为构建这个镜像。服务器上不跑 Node，内存增量只是 Caddy 读几个小文件。Caddy 只新接三个前缀：`/u/*`、`/app/*` → `index.html`（`no-cache`），`/web-assets/*` → 静态文件（带哈希的 `assets/` 缓存一年 `immutable`）；`/v1/*` 仍到 token API，`/`、`/rtc`、`/twirp` 等其余路径仍到 LiveKit，iOS 现网语音不受影响。`deploy/check-caddy.sh` 在构建好的镜像里校验 Caddyfile 并逐条请求这些路由（CI 跑）。
+- **测试**：`web/test/`（Vitest）：polyline 解码（Google 官方样例、截断、往返）、配速 / 时长格式、凭证从片段读取后清除与注入优先、API 错误映射（404 / 401 / 403 / 网络）、空数据 / 室内跑 / 404 / 无凭证页面、地点分组与点选、热力图日历、五种海报导出有效的 1080×1920 PNG（`@napi-rs/canvas`）。`npm run smoke`（Playwright Chromium）：按 Caddy 的路由起静态服务和假 API（`scripts/fixture.mjs` 合成 112 次跑步，路线是编的），在 390×844 和 1280×800 下走公开页、切年份、点列表和地图、生成单次 / 年度 / 总计海报、室内筛选、App 页（片段凭证被清掉、注入凭证）、无凭证、404、空数据，要求 0 console error、0 未捕获异常、0 横向溢出、没有凭证出现在 query string，海报是有效 PNG。
+- **待验证**（14.2）：iOS Safari 与 WKWebView 上的 `navigator.share({ files })` 和长按保存；真实数据和生产域名上的效果。
+
 ## 12. 参考项目与许可
 
 | 项目 | 许可 | 用法 |
 |---|---|---|
 | Apple 示例 multidevice workout | MIT（示例包内 LICENSE.txt，Copyright 2025 Apple Inc.） | 学结构，M1 自己重写；以后逐字复制时把版权声明写进 `NOTICE` |
 | voicelab | 本人代码 | 迁移 Qwen 适配与 Agent 骨架 |
+| running_page | MIT | 跑步主页（11.3）参考它的视觉（暗底、发光路线、路线卡片、打卡热力图），不复制代码；以后复制代码时保留 MIT 声明并写入 `NOTICE` |
 | aarc | Apache-2.0 | 学设计；逐字移植文件时保留版权头并写入 `NOTICE` |
 | pace-pilot | 未声明 | 只学思路，不复制代码 |
 
@@ -785,6 +799,7 @@ coach-w 往"普通跑者的跑步数据 + 分享主页 + 语音教练"演进的�
 
 ### 14.2 仍待验证
 
+- 跑步主页（11.3）：iOS Safari 与 WKWebView 里 `navigator.share({ files })` 调起系统分享、长按海报保存到相册；生产域名上 Caddy 新路由与 LiveKit 共存（CI 只在容器里验证了路由）；真实 112 条记录的观感。
 - Apple Watch Series 8 在 workout 中实际上报哪些跑步指标（功率、步幅、触地时间、垂直振幅）。
 - 镜像 workout 会话下，iPhone 锁屏后 App 是否持续运行并接收数据。
 - 从手表开始运动、手机锁屏时，被镜像会话在后台拉起的 iPhone App 能否开麦克风接通教练（7.6）。

@@ -1,0 +1,25 @@
+# web
+
+The running pages (`docs/spec.md` 11.3): a public page `/u/{handle}` and the page the iOS app
+opens in a WebView, `/app/dashboard`. Preact + Vite, built to static files that Caddy serves
+(`web/Dockerfile`, `deploy/Caddyfile`); no Node process runs on the server.
+
+```sh
+npm ci
+npm run dev        # http://localhost:5173/u/<handle>, /v1 proxied to a local ./scripts/dev.sh
+npm run check      # lint + typecheck + unit tests + production build
+npm run smoke      # after a build: headless Chromium on 390×844 and 1280×800 against a synthetic
+                   # 112-run dashboard (needs `npx playwright install chromium` once)
+```
+
+| Path | What |
+|---|---|
+| `src/App.tsx`, `src/route.ts` | which page a URL is |
+| `src/lib/auth.ts` | `/app/dashboard` credentials: injected `window.__COACHW_AUTH__`, or `#invite=…&athlete=…` (cleared at once), kept in `sessionStorage`; never in a query string |
+| `src/lib/api.ts` | the two dashboard endpoints |
+| `src/lib/polyline.ts`, `geo.ts`, `draw.ts` | decode `summary_polyline`, project, draw glowing routes on a canvas (no map tiles) |
+| `src/lib/poster.ts` | share posters (1080×1920 PNG), drawn from numbers and routes only |
+| `src/components/` | KPI cards, route map, heatmap, route cards, run list, poster dialog |
+| `scripts/fixture.mjs` | synthetic dashboard for tests and the smoke run (made-up routes) |
+
+Visual inspiration: running_page (MIT), see `THIRD_PARTY_NOTICES.md`.
